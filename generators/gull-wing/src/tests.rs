@@ -577,3 +577,88 @@ fn gull_wing_overall_height_max_is_distinct_from_body_height_max() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn gull_wing_span_max_preserves_worst_case_lateral_clearance_and_courtyard()
+-> Result<(), Vec<Problem>> {
+    // TSSOP-24 (TCA9548APWR PW0024A): span 6.2..6.6 mm -> nominal 6.4 mm, max Y 6.6 mm.
+    let mut tssop_nom = preset("gull-wing-tssop-24-4.4");
+    tssop_nom.push(kv("span", 6_400_000));
+    let g_nom = GullWing::generate(&request(Scope::Package, &tssop_nom))?;
+
+    let mut tssop = tssop_nom.clone();
+    tssop.push(kv("span_max", 6_600_000));
+    tssop.push(kv("body_length_max", 7_900_000));
+    tssop.push(kv("body_width_max", 4_500_000));
+    tssop.push(kv("overall_height_max", 1_200_000));
+    let g = GullWing::generate(&request(Scope::Package, &tssop))?;
+    assert_eq!(g.package.geometry.envelope_nm[1], 6_400_000);
+    assert_eq!(
+        g.package.geometry.max_envelope_nm,
+        Some([7_900_000, 6_600_000, 1_200_000])
+    );
+    // Nominal 3D model stays strictly identical to nominal generation!
+    assert_eq!(g.model, g_nom.model);
+    let min_y = g.footprint.courtyard.iter().map(|p| p[1]).min().unwrap_or(0);
+    let max_y = g.footprint.courtyard.iter().map(|p| p[1]).max().unwrap_or(0);
+    assert!(
+        max_y - min_y >= 6_600_000 + 500_000,
+        "courtyard y {} must enclose span_max 6.6 mm + margin",
+        max_y - min_y
+    );
+
+    // SOIC-8 (TL072CDR D0008A): span 5.80..6.19 mm -> nominal 5.995 mm, max Y 6.19 mm.
+    let mut soic = preset("gull-wing-soic-8-3.9");
+    soic.push(kv("span", 5_995_000));
+    soic.push(kv("span_max", 6_190_000));
+    let g_soic = GullWing::generate(&request(Scope::Package, &soic))?;
+    assert_eq!(g_soic.package.geometry.envelope_nm[1], 5_995_000);
+    assert_eq!(
+        g_soic.package.geometry.max_envelope_nm.map(|e| e[1]),
+        Some(6_190_000)
+    );
+
+    // MSOP-10 / VSSOP-10 (INA226 DGS0010A): span 4.75..5.05 mm -> nominal 4.90 mm, max Y 5.05 mm.
+    let mut msop = preset("gull-wing-msop-10");
+    msop.push(kv("span", 4_900_000));
+    msop.push(kv("span_max", 5_050_000));
+    let g_msop = GullWing::generate(&request(Scope::Package, &msop))?;
+    assert_eq!(g_msop.package.geometry.envelope_nm[1], 4_900_000);
+    assert_eq!(
+        g_msop.package.geometry.max_envelope_nm.map(|e| e[1]),
+        Some(5_050_000)
+    );
+
+    // Four-sided QFP with both span_max and span_x_max.
+    let mut qfp = preset("gull-wing-lqfp-48-7x7-0.5");
+    qfp.push(kv("span_max", 9_200_000));
+    qfp.push(kv("span_x_max", 9_300_000));
+    let g_qfp = GullWing::generate(&request(Scope::Package, &qfp))?;
+    assert_eq!(g_qfp.package.geometry.envelope_nm[0], 9_000_000);
+    assert_eq!(g_qfp.package.geometry.envelope_nm[1], 9_000_000);
+    assert_eq!(
+        g_qfp.package.geometry.max_envelope_nm.map(|e| [e[0], e[1]]),
+        Some([9_300_000, 9_200_000])
+    );
+
+    // Negative controls: span_max < span and span_x_max on 2-sided package refused.
+    let mut bad_span = preset("gull-wing-tssop-24-4.4");
+    bad_span.push(kv("span", 6_400_000));
+    bad_span.push(kv("span_max", 6_200_000));
+    let err = GullWing::generate(&request(Scope::Package, &bad_span))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter()
+            .any(|p| p.code == "param.inconsistent" && p.field.as_deref() == Some("span_max")),
+        "expected span_max refusal, got {err:?}"
+    );
+
+    let mut bad_two = preset("gull-wing-soic-8-3.9");
+    bad_two.push(kv("span_x_max", 6_100_000));
+    assert!(
+        GullWing::generate(&request(Scope::Package, &bad_two)).is_err(),
+        "expected span_x_max refusal on two-sided package"
+    );
+    Ok(())
+}

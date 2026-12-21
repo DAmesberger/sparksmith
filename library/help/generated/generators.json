@@ -13465,6 +13465,41 @@
           ]
         },
         {
+          "key": "span_max",
+          "label": "Maximum lead span across y",
+          "help": "Maximum tip-to-tip lead span across y from the drawing's tolerance; 0 uses span. The maximum clearance envelope and courtyard enclose this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "leads",
+          "tier": "advanced"
+        },
+        {
+          "key": "span_x_max",
+          "label": "Maximum lead span across x",
+          "help": "Four sides only: maximum tip-to-tip lead span across x from the drawing's tolerance; 0 uses span_x. The maximum clearance envelope and courtyard enclose this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "leads",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "sides",
+            "values": [
+              "four"
+            ]
+          }
+        },
+        {
           "key": "lead_width",
           "label": "Lead width",
           "type": {
@@ -15280,6 +15315,8 @@
       "generator/gull-wing#standoff",
       "generator/gull-wing#span",
       "generator/gull-wing#span_x",
+      "generator/gull-wing#span_max",
+      "generator/gull-wing#span_x_max",
       "generator/gull-wing#lead_width",
       "generator/gull-wing#lead_thickness",
       "generator/gull-wing#foot_length",
@@ -16197,6 +16234,35 @@
     ]
   },
   {
+    "id": "generator/gull-wing#span_max",
+    "title": "Maximum lead span across y",
+    "summary": "Maximum tip-to-tip lead span across y from the drawing's tolerance; 0 uses span. The maximum clearance envelope and courtyard enclose this.",
+    "since": "0.3.4",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "span_max",
+          "label": "Maximum lead span across y",
+          "help": "Maximum tip-to-tip lead span across y from the drawing's tolerance; 0 uses span. The maximum clearance envelope and courtyard enclose this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "leads",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
     "id": "generator/gull-wing#span_x",
     "title": "Lead span across x",
     "summary": "Four sides only: tip to tip across the short sides; 0 for two.",
@@ -16233,6 +16299,42 @@
             "foot_length",
             "lead_thickness"
           ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#span_x_max",
+    "title": "Maximum lead span across x",
+    "summary": "Four sides only: maximum tip-to-tip lead span across x from the drawing's tolerance; 0 uses span_x. The maximum clearance envelope and courtyard enclose this.",
+    "since": "0.3.4",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "span_x_max",
+          "label": "Maximum lead span across x",
+          "help": "Four sides only: maximum tip-to-tip lead span across x from the drawing's tolerance; 0 uses span_x. The maximum clearance envelope and courtyard enclose this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "leads",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "sides",
+            "values": [
+              "four"
+            ]
+          }
         }
       ],
       "presets": []

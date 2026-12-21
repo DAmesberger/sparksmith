@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "molded.wasm",
-    "sha256": "e2d3f212fea64572754b6e2baf3373531df1810c4c5ec284b251a832cc17bef1"
+    "sha256": "dee0159e1ad87fa0beb9492bf38c93c60b76b5e44575c9f7ec08be5195c5e5b1"
   },
   "name": "molded",
   "parts": [

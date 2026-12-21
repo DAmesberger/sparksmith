@@ -1023,8 +1023,18 @@ fn append_package_labels(
     for code in package_norm::extract_declared_package_codes(&pkg_meta.description) {
         push_package_label_if_new(packages, &code);
     }
-    for code in package_norm::extract_codes(&pkg_meta.description) {
-        push_package_label_if_new(packages, &code);
+    // Fall back to scraping free-text package codes from the description ONLY
+    // when structured sources (name, preset, generator params, or explicit
+    // `"Package code:"` lines) did not already establish a recognized package
+    // family — preventing generic generator headlines like `"SO-10 ..."` or
+    // `"SO-24 ..."` from polluting specific MSOP-10 / VSSOP-10 / TSSOP-24 parts.
+    let has_structured_family = packages
+        .iter()
+        .any(|label| !package_norm::extract_codes(label).is_empty());
+    if !has_structured_family {
+        for code in package_norm::extract_codes(&pkg_meta.description) {
+            push_package_label_if_new(packages, &code);
+        }
     }
 }
 

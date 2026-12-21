@@ -38,6 +38,7 @@
     "findings/block.rule_unmet.md",
     "findings/block.slot_unbound.md",
     "findings/board.acute_copper.md",
+    "findings/board.antenna_recessed.md",
     "findings/board.body_off_pads.md",
     "findings/board.check_limit.md",
     "findings/board.class_layer.md",

@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "rj45.wasm",
-    "sha256": "34ad23f5ab8a49bf5df414b8b710e5e1677bb95158d279aa6367f9af3c844459"
+    "sha256": "cb62dc7de5c710b7ac07253f094dfee199d64763807f2c593e9ff7e9624c12be"
   },
   "name": "rj45",
   "parts": [

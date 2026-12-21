@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "tactile.wasm",
-    "sha256": "938521403d4b1ccfdf94ec5d034256de66bcb3207dce67e5fc87ee346c4766c3"
+    "sha256": "7c5c5df1a37124e71b05003d7ed82fa80e44f440b89d6afc16fb4c6d53192123"
   },
   "name": "tactile",
   "parts": [

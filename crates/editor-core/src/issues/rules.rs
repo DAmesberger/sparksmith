@@ -211,6 +211,10 @@ pub(super) fn title(names: &Names<'_>, findings: &[&Finding]) -> String {
             "{}: body leads off their pads",
             list(&names_of(names, findings, |_| true))
         ),
+        "board.antenna_recessed" => format!(
+            "{}: RF antenna recessed from board edge",
+            list(&names_of(names, findings, |_| true))
+        ),
         "variant.substitute_unfit" => format!(
             "{}: variant part no longer fits its footprint",
             list(&names_of(names, findings, |o| {

@@ -22,6 +22,9 @@ use crate::ids::Id;
 use crate::instances;
 use crate::layout::board_edge::{BoardEdges, EdgeVerdict};
 use crate::layout::limits::{BoardRules, mm};
+use crate::layout::antenna::{
+    self, AntennaZone, SOLVER_FLUSH_GAP_MM, antenna_edge_gap_mm, footprint_antenna_zone,
+};
 use crate::layout::{CopperRing, LayoutCommand, board_placeable, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadSide};
@@ -197,6 +200,8 @@ pub(crate) struct LocalPartFootprint {
     pub(crate) area_um2: i64,
     /// Total physical pad count.
     pub(crate) pad_count: usize,
+    /// Edge-facing PCB antenna keepout zone in datum-local mm coordinates, if any.
+    pub(crate) antenna_zone: Option<AntennaZone>,
 }
 
 impl LocalPartFootprint {
@@ -318,6 +323,8 @@ impl LocalPartFootprint {
         let size = local_bounds.size();
         let area_um2 = ((size[0].max(0.0) * size[1].max(0.0)) * 1_000_000.0).round() as i64;
 
+        let antenna_zone = footprint_antenna_zone(footprint, &physical.package.definition);
+
         Some(Self {
             courtyards,
             body_ring,
@@ -326,6 +333,7 @@ impl LocalPartFootprint {
             local_bounds,
             area_um2,
             pad_count: footprint.pads.len(),
+            antenna_zone,
         })
     }
 
@@ -341,6 +349,7 @@ impl LocalPartFootprint {
             local_bounds,
             area_um2: 4_000_000,
             pad_count: 0,
+            antenna_zone: None,
         }
     }
 
@@ -659,7 +668,7 @@ impl IntentIndex {
             .is_some_and(|v| v.iter().any(|e| e.fixed))
     }
 
-    fn has_any_edge(&self, instance: Id) -> bool {
+    pub(crate) fn has_any_edge(&self, instance: Id) -> bool {
         self.edge_by_inst
             .get(&instance)
             .is_some_and(|v| !v.is_empty())
@@ -1970,6 +1979,20 @@ impl PlacedObstacles {
                         exempt_instances.extend(blk.members.iter().copied());
                     }
                 }
+                // Auto-exempt RF/PCB-antenna modules from overlapping antenna KeepClear
+                // areas so a module's own antenna keepout zone never shoves it off the
+                // board edge while all non-RF parts remain strictly excluded.
+                for inst in &project.instances {
+                    if antenna::is_antenna_keep_clear_area(
+                        project,
+                        board,
+                        area,
+                        &outer_mm,
+                        inst.id,
+                    ) {
+                        exempt_instances.insert(inst.id);
+                    }
+                }
                 obs.keep_clear_zones.push(KeepClearObstacle {
                     side,
                     bounds,
@@ -3053,9 +3076,10 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         .collect();
     let mut ordered_targets: Vec<Id> = target_ids.iter().copied().collect();
     ordered_targets.sort_by_key(|&id| {
+        let is_antenna_module = footprints.get(&id).is_some_and(|fp| fp.antenna_zone.is_some());
         let tier = if intents.has_fixed_edge(id) {
             0_u8
-        } else if intents.has_any_edge(id) {
+        } else if intents.has_any_edge(id) || is_antenna_module {
             1_u8
         } else if intents.has_area_or_block(id)
             || (near_anchors.contains(&id) && !intents.has_near(id))
@@ -3081,11 +3105,40 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         final_poses.remove(&id);
     }
 
-    let keep_clear_areas: Vec<&ResolvedArea> = intents
+    let keep_clear_areas: Vec<(Id, &ResolvedArea)> = intents
         .areas
-        .values()
-        .filter(|a| a.uses.contains(&AreaUse::KeepClear))
+        .iter()
+        .filter(|(_, a)| a.uses.contains(&AreaUse::KeepClear))
+        .map(|(&id, a)| (id, a))
         .collect();
+    let board_outer_ring = board.outer.flatten(OUTLINE_FLATTEN_MM);
+    let mut antenna_exempt_keep_clear_by_inst: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for lm in &project.floorplan.layers {
+        if !matches!(lm.layer, CopperLayer::Top | CopperLayer::Bottom) {
+            continue;
+        }
+        for area in &lm.areas {
+            if !area.uses.contains(&AreaUse::KeepClear) || area.uses.contains(&AreaUse::Parts) {
+                continue;
+            }
+            let Some(outer_nm) = area_polygon(project, lm, area) else {
+                continue;
+            };
+            let outer_mm: Vec<Point> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+            for &id in &target_ids {
+                if footprints
+                    .get(&id)
+                    .is_some_and(|fp| fp.antenna_zone.is_some())
+                    && antenna::is_antenna_keep_clear_area(project, &board, area, &outer_mm, id)
+                {
+                    antenna_exempt_keep_clear_by_inst
+                        .entry(id)
+                        .or_default()
+                        .insert(area.id);
+                }
+            }
+        }
+    }
 
     let mut placed_results: Vec<PlacedPartResult> = Vec::new();
     let mut operations: Vec<LayoutCommand> = Vec::new();
@@ -3167,6 +3220,35 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         } else {
             None
         };
+        if let Some(zone) = &fp.antenna_zone
+            && !intents.has_any_edge(id)
+        {
+            let cur_mm = anchor_pose.position.to_mm_f64();
+            let gap = antenna_edge_gap_mm(
+                &board_outer_ring,
+                zone,
+                cur_mm,
+                anchor_pose.rotation,
+                anchor_pose.side,
+            )
+            .unwrap_or(0.0);
+            if gap > SOLVER_FLUSH_GAP_MM {
+                let snapped = project_antenna_anchor_to_edge(
+                    cur_mm,
+                    fp,
+                    zone,
+                    anchor_pose.rotation,
+                    anchor_pose.side,
+                    &board_bounds,
+                    pad_edge_clearance,
+                );
+                if let Ok(snapped_nm) = PointNm::from_mm_f64_rounded(snapped)
+                    && point_inside_board(&board, snapped_nm)
+                {
+                    anchor_pose.position = snapped_nm;
+                }
+            }
+        }
         initial_anchors.insert(id, anchor_pose.position);
 
         let candidate_rotations = candidate_rotations_for(id, anchor_pose.rotation, &intents);
@@ -3203,6 +3285,11 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         let other_mst_segments =
             build_signal_mst_segments(&final_poses, &footprints, &net_weights, None, Some(id));
 
+        let empty_exempt = BTreeSet::new();
+        let antenna_exempt = antenna_exempt_keep_clear_by_inst
+            .get(&id)
+            .unwrap_or(&empty_exempt);
+
         let ctx = SearchContext {
             instance: id,
             fp,
@@ -3212,10 +3299,12 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
             board: &board,
             board_edges: &board_edges,
             board_bounds: &board_bounds,
+            board_outer_ring: &board_outer_ring,
             obstacles: &obstacles,
             intents: &intents,
             final_poses: &final_poses,
             keep_clear_areas: &keep_clear_areas,
+            antenna_exempt_keep_clear: antenna_exempt,
             neighbor_pads: &neighbor_pads,
             other_mst_segments: &other_mst_segments,
             net_weights: &net_weights,
@@ -3507,10 +3596,12 @@ struct SearchContext<'a> {
     board: &'a SolvedBoard,
     board_edges: &'a BoardEdges,
     board_bounds: &'a Bounds,
+    board_outer_ring: &'a [Point],
     obstacles: &'a PlacedObstacles,
     intents: &'a IntentIndex,
     final_poses: &'a BTreeMap<Id, Pose>,
-    keep_clear_areas: &'a [&'a ResolvedArea],
+    keep_clear_areas: &'a [(Id, &'a ResolvedArea)],
+    antenna_exempt_keep_clear: &'a BTreeSet<Id>,
     neighbor_pads: &'a BTreeMap<Id, Vec<Point>>,
     other_mst_segments: &'a [(Id, Id, Point, Id, Point)],
     net_weights: &'a NetWeights,
@@ -3534,6 +3625,7 @@ struct CandidateScore {
     intent_violations: u32,
     shortfall_um: i64,
     keep_clear_hits: u32,
+    antenna_recess_um: i64,
     corridor_dev_um: i64,
     cut_repulsion_um: i64,
     airwire_crossings: u32,
@@ -3620,14 +3712,30 @@ fn score_candidate(
         }
     }
 
-    // 4. Soft KeepClear floorplan areas (for exempt/fallback tracking).
+    // 4. Soft KeepClear floorplan areas (skipping auto-exempted antenna keepouts).
     let mut keep_clear_hits = 0_u32;
     let copper_layer = CopperLayer::from(ctx.side);
-    for area in ctx.keep_clear_areas {
-        if area.layer == copper_layer && area.contains_nm(pos) {
+    for &(area_id, area) in ctx.keep_clear_areas {
+        if area.layer == copper_layer
+            && !ctx.antenna_exempt_keep_clear.contains(&area_id)
+            && area.contains_nm(pos)
+        {
             keep_clear_hits += 1;
         }
     }
+
+    // 4a. Edge-radiating PCB antenna flushness penalty (prefers antenna flush with
+    //     an outer board edge pointing outward).
+    let antenna_recess_um = if let Some(zone) = &ctx.fp.antenna_zone
+        && !ctx.intents.has_fixed_edge(ctx.instance)
+        && let Some(gap) =
+            antenna_edge_gap_mm(ctx.board_outer_ring, zone, pos_mm, rot, ctx.side)
+        && gap > SOLVER_FLUSH_GAP_MM
+    {
+        ((gap - SOLVER_FLUSH_GAP_MM) * 1000.0).round() as i64
+    } else {
+        0_i64
+    };
 
     // 4b. Inline corridor-member spine adherence (quantized to 0.25 mm buckets so
     //     minor alignment shifts along the spine don't fight crossing elimination).
@@ -3699,6 +3807,7 @@ fn score_candidate(
         intent_violations: violations,
         shortfall_um: (shortfall_mm * 1000.0).round() as i64,
         keep_clear_hits,
+        antenna_recess_um,
         corridor_dev_um,
         cut_repulsion_um,
         airwire_crossings,
@@ -3708,6 +3817,49 @@ fn score_candidate(
         rot_idx,
         x_nm: pos.x_nm.get(),
         y_nm: pos.y_nm.get(),
+    }
+}
+
+/// Project an unlocked RF/PCB-antenna module's anchor flush to the outer board
+/// edge matching its outward radiation direction, clamped inside `board_bounds`.
+fn project_antenna_anchor_to_edge(
+    cur_mm: Point,
+    fp: &LocalPartFootprint,
+    zone: &AntennaZone,
+    rot: Angle,
+    side: Layer,
+    board_bounds: &Bounds,
+    pad_edge_clearance: f64,
+) -> Point {
+    let tr = LocalPartFootprint::pose_transform([0.0, 0.0], rot, side);
+    let rot_bounds = Bounds::of(fp.local_bounds.corners().into_iter().map(|c| tr.apply(c)))
+        .unwrap_or(fp.local_bounds);
+    let margin = pad_edge_clearance.max(0.35);
+    let min_x = board_bounds.min[0] - rot_bounds.min[0] + margin;
+    let max_x = board_bounds.max[0] - rot_bounds.max[0] - margin;
+    let min_y = board_bounds.min[1] - rot_bounds.min[1] + margin;
+    let max_y = board_bounds.max[1] - rot_bounds.max[1] - margin;
+    let clamp_x = |x: f64| {
+        if min_x <= max_x {
+            x.clamp(min_x, max_x)
+        } else {
+            0.5 * (board_bounds.min[0] + board_bounds.max[0])
+        }
+    };
+    let clamp_y = |y: f64| {
+        if min_y <= max_y {
+            y.clamp(min_y, max_y)
+        } else {
+            0.5 * (board_bounds.min[1] + board_bounds.max[1])
+        }
+    };
+    let dir = zone.world_outward(rot, side);
+    if dir[1].abs() >= dir[0].abs() {
+        let y = if dir[1] >= 0.0 { max_y } else { min_y };
+        [clamp_x(cur_mm[0]), clamp_y(y)]
+    } else {
+        let x = if dir[0] >= 0.0 { max_x } else { min_x };
+        [clamp_x(x), clamp_y(cur_mm[1])]
     }
 }
 

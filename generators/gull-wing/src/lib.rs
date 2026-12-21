@@ -45,7 +45,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// dimensions for courtyard sizing.
 /// 8: distinct `overall_height_max` (JEDEC dimension A, including standoff)
 /// and separate nominal `envelope_nm` vs worst-case `max_envelope_nm`.
-const VERSION: u32 = 8;
+/// 9: distinct `span_max` / `span_x_max` for worst-case tip-to-tip clearance
+/// and courtyard sizing while keeping nominal 3D models and `envelope_nm`.
+const VERSION: u32 = 9;
 
 /// Most leads on one side: the part files' lead looks are named up to
 /// this count, and four sides of it are the core's 512 leads of a form.
@@ -274,6 +276,18 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "lead_thickness",
         ]);
     span_x.help = Some("Four sides only: tip to tip across the short sides; 0 for two.".into());
+    let mut span_max = length("span_max", "Maximum lead span across y", 0, 0, "leads").advanced();
+    span_max.help = Some(
+        "Maximum tip-to-tip lead span across y from the drawing's tolerance; 0 uses span. The maximum clearance envelope and courtyard enclose this."
+            .into(),
+    );
+    let mut span_x_max = length("span_x_max", "Maximum lead span across x", 0, 0, "leads")
+        .advanced()
+        .visible_when_is("sides", &["four"]);
+    span_x_max.help = Some(
+        "Four sides only: maximum tip-to-tip lead span across x from the drawing's tolerance; 0 uses span_x. The maximum clearance envelope and courtyard enclose this."
+            .into(),
+    );
     let mut params = vec![
         land::mask_expansion_param(include!("../../standalone-mask-expansion-nm.json")),
         sides,
@@ -328,6 +342,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "lead_thickness",
         ]),
         span_x,
+        span_max,
+        span_x_max,
         length("lead_width", "Lead width", MIN_LENGTH_NM, 410_000, "leads")
             .advanced()
             .derived_from(&["pitch"]),
@@ -435,6 +451,9 @@ struct Dims {
     standoff: i64,
     span: i64,
     span_x: i64,
+    /// Maximum tip-to-tip lead spans from tolerance (0: use nominal span).
+    span_max: i64,
+    span_x_max: i64,
     lead_width: i64,
     lead_thickness: i64,
     foot_length: i64,
@@ -474,15 +493,23 @@ impl Dims {
         Box2::centred([0, 0], [length, self.span.max(self.body_width)])
     }
 
-    /// The maximum outline used to size the courtyard: encloses the nominal
-    /// outline as well as `body_length_max` and `body_width_max` when given.
+    /// The maximum outline used to size the courtyard and worst-case lateral
+    /// clearance envelope: encloses the nominal outline as well as
+    /// `body_length_max`, `body_width_max`, `span_max`, and `span_x_max`.
     fn courtyard_outline(&self) -> Box2 {
         let length = if self.four {
-            self.span_x.max(self.body_length).max(self.body_length_max)
+            self.span_x
+                .max(self.span_x_max)
+                .max(self.body_length)
+                .max(self.body_length_max)
         } else {
             self.body_length.max(self.body_length_max)
         };
-        let width = self.span.max(self.body_width).max(self.body_width_max);
+        let width = self
+            .span
+            .max(self.span_max)
+            .max(self.body_width)
+            .max(self.body_width_max);
         Box2::centred([0, 0], [length, width])
     }
 
@@ -551,6 +578,8 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         standoff: args.int("standoff").map_err(one)?,
         span: args.int("span").map_err(one)?,
         span_x: args.int("span_x").map_err(one)?,
+        span_max: args.int("span_max").map_err(one)?,
+        span_x_max: args.int("span_x_max").map_err(one)?,
         lead_width: args.int("lead_width").map_err(one)?,
         lead_thickness: args.int("lead_thickness").map_err(one)?,
         foot_length: args.int("foot_length").map_err(one)?,
@@ -642,11 +671,29 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         );
     } else {
         rule(
-            d.m == 0 && d.span_x == 0,
+            d.m == 0 && d.span_x == 0 && d.span_x_max == 0,
             "leads_short",
             "A two-sided package has no short-side leads or span (0).".into(),
         );
     }
+    rule(
+        d.span_max == 0 || d.span_max >= d.span,
+        "span_max",
+        format!(
+            "Maximum lead span {} mm is shorter than lead span {} mm.",
+            mm(d.span_max),
+            mm(d.span)
+        ),
+    );
+    rule(
+        d.span_x_max == 0 || (d.four && d.span_x_max >= d.span_x),
+        "span_x_max",
+        format!(
+            "Maximum x lead span {} mm is shorter than x lead span {} mm.",
+            mm(d.span_x_max),
+            mm(d.span_x)
+        ),
+    );
     rule(
         d.body_length_max == 0 || d.body_length_max >= d.body_length,
         "body_length_max",
@@ -989,10 +1036,11 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys: Vec<String> = (1..=d.leads()).map(|k| k.to_string()).collect();
     let size = outline.size();
+    let max_size = d.courtyard_outline().size();
     let nominal_envelope = [size[0], size[1], d.standoff + d.body_height];
     let max_envelope = [
-        size[0].max(d.body_length_max),
-        size[1].max(d.body_width_max),
+        max_size[0],
+        max_size[1],
         (d.standoff + d.body_height.max(d.body_height_max)).max(d.overall_height_max),
     ];
     let package = Package {

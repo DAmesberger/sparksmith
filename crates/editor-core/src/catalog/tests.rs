@@ -3408,6 +3408,78 @@ fn draft_part_description_and_declared_package_code_are_searchable() -> TestResu
         )?;
     }
 
+    let comp_pw = project.allocate_definition()?;
+    let sym_pw = project.allocate_definition()?;
+    let pkg_pw = project.allocate_definition()?;
+    let fp_pw = project.allocate_definition()?;
+    let bind_pw = project.allocate_definition()?;
+    for mut edit in build_multi_pin_definitions(
+        comp_pw,
+        sym_pw,
+        pkg_pw,
+        fp_pw,
+        bind_pw,
+        Revision::FIRST,
+        "TCA9548APWR",
+        "TCA9548APWR package",
+        24,
+        0.65,
+        [7.8, 6.4, 1.0],
+    )? {
+        if edit.id == pkg_pw {
+            edit.meta.provenance =
+                "Made by the generator ‘Gull-wing packages’ from the preset ‘TSSOP-24 4.4 mm’."
+                    .into();
+            edit.meta.description =
+                "SO-24 0.65 mm, 7.8 × 4.4 mm body (customised): envelope 7.8 × 6.4 × 1.0 mm."
+                    .into();
+        }
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
+    let comp_soic8 = project.allocate_definition()?;
+    let sym_soic8 = project.allocate_definition()?;
+    let pkg_soic8 = project.allocate_definition()?;
+    let fp_soic8 = project.allocate_definition()?;
+    let bind_soic8 = project.allocate_definition()?;
+    for mut edit in build_multi_pin_definitions(
+        comp_soic8,
+        sym_soic8,
+        pkg_soic8,
+        fp_soic8,
+        bind_soic8,
+        Revision::FIRST,
+        "TL072CDR",
+        "TL072CDR package",
+        8,
+        1.27,
+        [4.9, 5.995, 1.63],
+    )? {
+        if edit.id == pkg_soic8 {
+            edit.meta.provenance =
+                "Made by the generator ‘Gull-wing packages’ from the preset ‘SOIC-8 3.9 mm’."
+                    .into();
+            edit.meta.description =
+                "SO-8 1.27 mm, 4.9 × 3.9 mm body (customised): envelope 4.9 × 5.995 × 1.63 mm."
+                    .into();
+        }
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
     let mut engine = Engine::from_file(EditorFile {
         version: FILE_VERSION,
         project,
@@ -3495,11 +3567,88 @@ fn draft_part_description_and_declared_package_code_are_searchable() -> TestResu
             "expected INA226AIDGSR to match `{query}`: {hit:?}"
         );
     }
-    for unwanted in ["kind:part pkg:DGK", "kind:part pkg:SOIC-8", "kind:part pkg:NDE"] {
+    for unwanted in [
+        "kind:part pkg:DGK",
+        "kind:part pkg:SOIC-8",
+        "kind:part pkg:SOIC-10",
+        "kind:part pkg:SO-10",
+        "kind:part pkg:SOP-10",
+        "kind:part pkg:SOIC",
+        "kind:part pkg:SOP",
+        "kind:part pkg:NDE",
+    ] {
         let hit = search_with_drafts(&idx, unwanted, true)?;
         assert!(
             !hit.results.iter().any(|h| h.entry.lineage == part_dgs),
             "expected INA226AIDGSR NOT to match `{unwanted}`: {hit:?}"
+        );
+    }
+    let Outcome::DraftCreated { id: part_pw } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_pw,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "TCA9548APWR".into(),
+            binding: None,
+            description: Some("8-channel I2C switch".into()),
+            package_code: Some("PW".into()),
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for TCA9548APWR".into());
+    };
+    let Outcome::DraftCreated { id: part_soic8 } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_soic8,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "TL072CDR".into(),
+            binding: None,
+            description: Some("Dual low-noise JFET op-amp".into()),
+            package_code: Some("D".into()),
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for TL072CDR".into());
+    };
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    for query in [
+        "kind:part pkg:TSSOP-24",
+        "kind:part pkg:TSSOP",
+        "kind:part pkg:PW",
+    ] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert!(
+            hit.results.iter().any(|h| h.entry.lineage == part_pw),
+            "expected TCA9548APWR to match `{query}`: {hit:?}"
+        );
+    }
+    for unwanted in [
+        "kind:part pkg:SOIC-24",
+        "kind:part pkg:SO-24",
+        "kind:part pkg:SOP-24",
+        "kind:part pkg:SOIC",
+        "kind:part pkg:SOP",
+    ] {
+        let hit = search_with_drafts(&idx, unwanted, true)?;
+        assert!(
+            !hit.results.iter().any(|h| h.entry.lineage == part_pw),
+            "expected TCA9548APWR NOT to match `{unwanted}`: {hit:?}"
+        );
+    }
+    for query in [
+        "kind:part pkg:SOIC-8",
+        "kind:part pkg:SO-8",
+        "kind:part pkg:SOP-8",
+        "kind:part pkg:SOIC",
+        "kind:part pkg:SOP",
+    ] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert!(
+            hit.results.iter().any(|h| h.entry.lineage == part_soic8),
+            "expected true SOIC-8 TL072CDR to match `{query}`: {hit:?}"
         );
     }
     for query in ["kind:part pkg:NDE", "kind:part pkg:TO-220", "kind:part linear regulator"] {

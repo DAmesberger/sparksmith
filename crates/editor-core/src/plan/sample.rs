@@ -35,6 +35,7 @@ use crate::geometry::{Bounds, Point, distance, polygon_contains, polygons_overla
 use crate::ids::Id;
 use crate::instances;
 use crate::layout::autoroute::strategy::RoutingStrategy;
+use crate::layout::antenna;
 use crate::layout::{self, LayoutCommand, board_placeable, placed_keepouts};
 use crate::model::floorplan::{AreaUse, PlacementIntent, RoughPosition};
 use crate::model::{CopperLayer, Layer, Placement, Project};
@@ -144,10 +145,14 @@ pub struct FlowFixedPart {
 }
 
 /// Axis-aligned keepout box (mm) that movable components are pushed out of.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FlowKeepoutBox {
     pub min_mm: [f32; 2],
     pub max_mm: [f32; 2],
+    /// Indices into `FlowPlacementProblem::movable` exempt from repulsion
+    /// (e.g. an RF/PCB-antenna module whose own antenna occupies a floorplan
+    /// antenna keep-clear zone).
+    pub exempt_movable_indices: Vec<u32>,
 }
 
 /// Undirected netlist attraction edge between two part indices.
@@ -427,8 +432,11 @@ pub fn compute_particle_velocity(
         let mut bound_fx = 0.0_f32;
         let mut bound_fy = 0.0_f32;
 
-        // Keepouts push part center outside inflated box.
+        // Keepouts push part center outside inflated box (skipping exempt parts).
         for ko in &problem.keepouts {
+            if ko.exempt_movable_indices.contains(&(i as u32)) {
+                continue;
+            }
             let min_x = ko.min_mm[0] - si.half_w_mm - 0.25;
             let max_x = ko.max_mm[0] + si.half_w_mm + 0.25;
             let min_y = ko.min_mm[1] - si.half_h_mm - 0.25;
@@ -924,6 +932,70 @@ fn build_flow_problem(
             &all_fps,
         ) {
             intent_anchors.insert(id, ([pt[0] as f32, pt[1] as f32], 2.4));
+        } else if !intents_idx.has_any_edge(id)
+            && let Some(fp) = all_fps.get(&id)
+            && let Some(zone) = &fp.antenna_zone
+        {
+            // Pull unlocked RF/PCB-antenna modules flush to the board edge
+            // matching their outward radiation direction so HPWL forces never
+            // drag them into the interior.
+            let (cur_mm, rot, side) = project
+                .placement_of(id)
+                .map(|p| (p.position_mm(), p.rotation_mdeg, p.layer))
+                .or_else(|| {
+                    project
+                        .floorplan
+                        .rough_positions
+                        .iter()
+                        .find(|r| r.instance == id)
+                        .map(|r| (r.position.to_mm_f64(), r.rotation_mdeg, r.side))
+                })
+                .unwrap_or_else(|| {
+                    let base = intent_anchors
+                        .get(&id)
+                        .map_or(bb.center(), |(pt, _)| [f64::from(pt[0]), f64::from(pt[1])]);
+                    (base, Angle::ZERO, Layer::Top)
+                });
+            let tr = LocalPartFootprint::pose_transform([0.0, 0.0], rot, side);
+            let rot_bounds =
+                Bounds::of(fp.local_bounds.corners().into_iter().map(|c| tr.apply(c)))
+                    .unwrap_or(fp.local_bounds);
+            let margin = 0.5_f64;
+            let min_x = bb.min[0] - rot_bounds.min[0] + margin;
+            let max_x = bb.max[0] - rot_bounds.max[0] - margin;
+            let min_y = bb.min[1] - rot_bounds.min[1] + margin;
+            let max_y = bb.max[1] - rot_bounds.max[1] - margin;
+            let dir = zone.world_outward(rot, side);
+            let target = if dir[1].abs() >= dir[0].abs() {
+                let y = if dir[1] >= 0.0 { max_y } else { min_y };
+                [
+                    if min_x <= max_x {
+                        cur_mm[0].clamp(min_x, max_x)
+                    } else {
+                        bb.center()[0]
+                    },
+                    if min_y <= max_y {
+                        y.clamp(min_y, max_y)
+                    } else {
+                        bb.center()[1]
+                    },
+                ]
+            } else {
+                let x = if dir[0] >= 0.0 { max_x } else { min_x };
+                [
+                    if min_x <= max_x {
+                        x.clamp(min_x, max_x)
+                    } else {
+                        bb.center()[0]
+                    },
+                    if min_y <= max_y {
+                        cur_mm[1].clamp(min_y, max_y)
+                    } else {
+                        bb.center()[1]
+                    },
+                ]
+            };
+            intent_anchors.insert(id, ([target[0] as f32, target[1] as f32], 2.6));
         }
     }
 
@@ -1035,6 +1107,7 @@ fn build_flow_problem(
             keepouts.push(FlowKeepoutBox {
                 min_mm: [b.min[0] as f32, b.min[1] as f32],
                 max_mm: [b.max[0] as f32, b.max[1] as f32],
+                exempt_movable_indices: Vec::new(),
             });
         }
     }
@@ -1047,6 +1120,7 @@ fn build_flow_problem(
             keepouts.push(FlowKeepoutBox {
                 min_mm: [b.min[0] as f32, b.min[1] as f32],
                 max_mm: [b.max[0] as f32, b.max[1] as f32],
+                exempt_movable_indices: Vec::new(),
             });
         }
     }
@@ -1054,7 +1128,7 @@ fn build_flow_problem(
     // Respect surface-layer floorplan KeepClear / Isolation / Reserve / Quiet
     // areas (without `Parts` use) as keepout boxes, and surface-layer corridors
     // as exact-distance polylines exempting corridor-member parts (like D1).
-    collect_floorplan_flow_keepouts(project, &mut keepouts);
+    collect_floorplan_flow_keepouts(project, &board, movable_ids, &idx_by_instance, &mut keepouts);
     let corridors =
         collect_floorplan_flow_corridors(&corridor_obs, &idx_by_instance, movable.len());
 
@@ -1782,7 +1856,13 @@ fn score_candidate_project(
 /// `Reserve`/`Quiet` non-part areas as repulsion boxes (corridors are handled
 /// separately via exact segment-distance [`FlowCorridor`]s so corridor-member
 /// parts like `D1` are never repelled away from their own corridor!).
-fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutBox>) {
+fn collect_floorplan_flow_keepouts(
+    project: &Project,
+    board: &crate::model::SolvedBoard,
+    movable_ids: &[Id],
+    idx_by_instance: &BTreeMap<Id, u32>,
+    out: &mut Vec<FlowKeepoutBox>,
+) {
     let mut layers: Vec<&crate::model::floorplan::LayerMap> =
         project.floorplan.layers.iter().collect();
     layers.sort_by_key(|m| m.layer);
@@ -1805,13 +1885,24 @@ fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutB
             {
                 continue;
             }
-            if let Some(poly) = area_polygon(project, lm, area)
-                && let Some(b) = Bounds::of(poly.iter().map(|p| p.to_mm_f64()))
-            {
-                out.push(FlowKeepoutBox {
-                    min_mm: [b.min[0] as f32, b.min[1] as f32],
-                    max_mm: [b.max[0] as f32, b.max[1] as f32],
-                });
+            if let Some(poly) = area_polygon(project, lm, area) {
+                let poly_mm: Vec<Point> = poly.iter().map(|p| p.to_mm_f64()).collect();
+                if let Some(b) = Bounds::of(poly_mm.iter().copied()) {
+                    let mut exempt_movable_indices = Vec::new();
+                    for &inst_id in movable_ids {
+                        if antenna::is_antenna_keep_clear_area(
+                            project, board, area, &poly_mm, inst_id,
+                        ) && let Some(&m_idx) = idx_by_instance.get(&inst_id)
+                        {
+                            exempt_movable_indices.push(m_idx);
+                        }
+                    }
+                    out.push(FlowKeepoutBox {
+                        min_mm: [b.min[0] as f32, b.min[1] as f32],
+                        max_mm: [b.max[0] as f32, b.max[1] as f32],
+                        exempt_movable_indices,
+                    });
+                }
             }
         }
     }
@@ -1931,6 +2022,7 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
         }
     }
 
+    let board = project.board();
     let mut encroachments = 0usize;
     for lm in &project.floorplan.layers {
         let side = match lm.layer {
@@ -1961,7 +2053,10 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
                 continue;
             };
             for (inst, pl_side, rings) in &part_polys {
-                if *pl_side != side || area.members.parts.contains(inst) {
+                if *pl_side != side
+                    || area.members.parts.contains(inst)
+                    || antenna::is_antenna_keep_clear_area(project, &board, area, &poly, *inst)
+                {
                     continue;
                 }
                 let hits = rings.iter().any(|(rb, ring)| {

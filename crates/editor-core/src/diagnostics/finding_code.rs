@@ -78,6 +78,7 @@ declare_findings! {
     BlockRuleUnmet => ("block.rule_unmet", Error, None, "Blueprint rules not met"),
     BlockSlotUnbound => ("block.slot_unbound", Warning, None, "Blueprint slots unbound"),
     BoardAcuteCopper => ("board.acute_copper", Error, None, "Acute copper angles"),
+    BoardAntennaRecessed => ("board.antenna_recessed", Warning, None, "RF antenna recessed inside board"),
     BoardBodyOffPads => ("board.body_off_pads", Warning, None, "Body leads off their pads"),
     BoardCheckLimit => ("board.check_limit", Error, None, "Board checks incomplete"),
     BoardClassLayer => ("board.class_layer", Warning, None, "Net classes naming layers that moved or are gone"),

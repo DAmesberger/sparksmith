@@ -1215,4 +1215,383 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Helper: clone an existing instance's package/footprint/binding into a
+    /// distinct 18 × 25.5 mm RF-module definition carrying a 6 mm AllCopper `+Y`
+    /// antenna keepout, and rebind `inst_id` to it so other instances stay non-RF.
+    fn make_instance_rf_module(
+        proj: &mut crate::model::Project,
+        inst_id: Id,
+    ) -> crate::Result<()> {
+        use crate::library::FootprintKeepout;
+
+        let inst_idx = proj
+            .instances
+            .iter()
+            .position(|i| i.id == inst_id)
+            .ok_or_else(|| missing("rf target instance"))?;
+        let phys = proj.instances[inst_idx]
+            .physical
+            .ok_or_else(|| missing("rf target physical"))?;
+
+        let orig_fp = proj
+            .library
+            .footprints
+            .iter()
+            .find(|f| f.id == phys.footprint)
+            .cloned()
+            .ok_or_else(|| missing("orig footprint"))?;
+        let orig_bind = proj
+            .library
+            .bindings
+            .iter()
+            .find(|b| b.id == phys.binding)
+            .cloned()
+            .ok_or_else(|| missing("orig binding"))?;
+        let orig_pkg = proj
+            .library
+            .packages
+            .iter()
+            .find(|p| p.id == orig_fp.definition.package.id)
+            .cloned()
+            .ok_or_else(|| missing("orig package"))?;
+
+        let new_pkg_id = proj.allocate_definition()?;
+        let new_fp_id = proj.allocate_definition()?;
+        let new_bind_id = proj.allocate_definition()?;
+
+        let new_pkg_ref = crate::ids::PackageRef {
+            id: new_pkg_id,
+            revision: orig_pkg.revision,
+        };
+        let new_fp_ref = crate::ids::FootprintRef {
+            id: new_fp_id,
+            revision: orig_fp.revision,
+        };
+
+        let mut new_pkg = orig_pkg;
+        new_pkg.id = new_pkg_id;
+        new_pkg.definition.placement = Default::default();
+        new_pkg.definition.envelope_nm = [
+            Nm::from_mm_f64_rounded(18.0).unwrap_or(Nm::ZERO),
+            Nm::from_mm_f64_rounded(25.5).unwrap_or(Nm::ZERO),
+            Nm::from_mm_f64_rounded(3.1).unwrap_or(Nm::ZERO),
+        ];
+
+        let mut new_fp = orig_fp;
+        new_fp.id = new_fp_id;
+        new_fp.definition.package = new_pkg_ref;
+        new_fp.definition.datum = Default::default();
+        new_fp.definition.graphics.clear();
+        // Keep pads on the lower body well below the +Y antenna keepout.
+        for (idx, pad) in new_fp.definition.pads.iter_mut().enumerate() {
+            let y = -9.0 + (idx as f64) * 2.0;
+            pad.position = pnm(-8.0, y)?;
+        }
+        new_fp.definition.keepouts = vec![FootprintKeepout::rect(
+            "antenna",
+            [-9.0, 6.75],
+            [9.0, 12.75],
+        )];
+
+        let mut new_bind = orig_bind;
+        new_bind.id = new_bind_id;
+        new_bind.definition.package = new_pkg_ref;
+        new_bind.definition.footprints = vec![new_fp_ref];
+
+        let comp_ref = proj.instances[inst_idx].component;
+        let new_bind_ref = crate::ids::BindingRef {
+            id: new_bind_id,
+            revision: new_bind.revision,
+        };
+        if let Some(comp) = proj
+            .library
+            .components
+            .iter_mut()
+            .find(|c| c.id == comp_ref.id && c.revision == comp_ref.revision)
+        {
+            comp.definition.implementations.push(new_bind_ref);
+        }
+
+        proj.library.packages.push(new_pkg);
+        proj.library.packages.sort_by_key(|p| (p.id, p.revision));
+        proj.library.footprints.push(new_fp);
+        proj.library.footprints.sort_by_key(|f| (f.id, f.revision));
+        proj.library.bindings.push(new_bind);
+        proj.library.bindings.sort_by_key(|b| (b.id, b.revision));
+        proj.instances[inst_idx].physical = Some(PhysicalChoice {
+            binding: new_bind_id,
+            footprint: new_fp_id,
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn rf_antenna_module_stays_flush_at_board_edge_despite_antenna_keep_clear_area()
+    -> crate::Result<()> {
+        let mut engine = Engine::demo()?;
+        let extras = add_unplaced_resistors(&mut engine, 1)?;
+        let non_rf_id = extras[0];
+        let board_h = engine.project().board_size_mm()[1];
+        let ko_y0 = board_h - 6.5;
+
+        // Add floorplan `Antenna_Keepout` (`uses: [KeepClear]`, `function: "keepout"`,
+        // `members: []`) flush against the top edge — the exact setup that previously
+        // shoved U1 down into the board interior!
+        engine.apply(
+            engine.revision(),
+            Operation::Plan(PlanCommand::AreaAdd {
+                layer: CopperLayer::Top,
+                name: "Antenna_Keepout".into(),
+                points: vec![
+                    pt(20.5, ko_y0)?,
+                    pt(39.5, ko_y0)?,
+                    pt(39.5, board_h)?,
+                    pt(20.5, board_h)?,
+                ],
+                uses: vec![AreaUse::KeepClear],
+                function: Some("keepout".into()),
+                members: AreaMembers::default(),
+                pour_net: None,
+                purpose: String::new(),
+                rationale: None,
+            }),
+        )?;
+
+        let mut proj = engine.project().clone();
+        proj.placements.clear();
+        proj.tracks.clear();
+        proj.vias.clear();
+
+        let rf_id = proj
+            .instances
+            .iter()
+            .find(|i| i.id != non_rf_id && i.physical.is_some())
+            .ok_or_else(|| missing("rf instance"))?
+            .id;
+        make_instance_rf_module(&mut proj, rf_id)?;
+
+        // Place U_RF unlocked at top board edge and non-RF part inside the
+        // Antenna_Keepout box to prove non-RF parts are STILL pushed out!
+        proj.placements.push(crate::model::Placement {
+            instance: rf_id,
+            position: pnm(30.0, board_h - 13.5)?,
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        });
+        proj.placements.push(crate::model::Placement {
+            instance: non_rf_id,
+            position: pnm(28.0, board_h - 3.0)?,
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        });
+
+        let board = proj.board();
+        let zone = crate::layout::antenna::instance_antenna_zone(&proj, rf_id)
+            .ok_or_else(|| missing("rf antenna zone"))?;
+
+        // 1. `plan_legal_placement` with `relocate_unlocked: true` keeps U_RF flush
+        //    at the top edge AND pushes non_rf_id out of Antenna_Keepout!
+        let plan = plan_legal_placement(
+            &proj,
+            &PlaceRequest {
+                instances: vec![rf_id, non_rf_id],
+                relocate_unlocked: true,
+                dry_run: true,
+            },
+        )?;
+        let rf_res = plan
+            .placed
+            .iter()
+            .find(|p| p.instance == rf_id)
+            .ok_or_else(|| missing("rf placed"))?;
+        let rf_gap = crate::layout::antenna::antenna_edge_gap_on_board(
+            &board,
+            &zone,
+            rf_res.position.to_mm_f64(),
+            rf_res.rotation,
+            rf_res.side,
+        )
+        .ok_or_else(|| missing("rf gap"))?;
+        assert!(
+            rf_gap <= crate::layout::antenna::SOLVER_FLUSH_GAP_MM + 0.1,
+            "RF module must stay flush at top edge despite Antenna_Keepout; got pos={:?} gap={rf_gap:.2}mm",
+            rf_res.position.to_mm_f64()
+        );
+
+        let non_rf_res = plan
+            .placed
+            .iter()
+            .find(|p| p.instance == non_rf_id)
+            .ok_or_else(|| missing("non_rf placed"))?;
+        let non_rf_pos = non_rf_res.position.to_mm_f64();
+        let in_keepout = non_rf_pos[0] > 20.5
+            && non_rf_pos[0] < 39.5
+            && non_rf_pos[1] > ko_y0
+            && non_rf_pos[1] < board_h;
+        assert!(
+            !in_keepout,
+            "non-RF component must still be excluded from Antenna_Keepout; got {non_rf_pos:?}"
+        );
+
+        // 2. `sample_placements` ALSO keeps U_RF flush at the top edge across options!
+        let sampled = crate::plan::sample::sample_placements(
+            &proj,
+            &crate::plan::sample::SamplePlacementsRequest {
+                instances: vec![rf_id, non_rf_id],
+                relocate_unlocked: true,
+                batch_size: 24,
+                num_steps: 8,
+                seed: 7,
+            },
+            None,
+        )?;
+        assert!(!sampled.options.is_empty());
+        for opt in &sampled.options {
+            let opt_rf = opt
+                .plan
+                .placed
+                .iter()
+                .find(|p| p.instance == rf_id)
+                .ok_or_else(|| missing("sampled rf"))?;
+            let g = crate::layout::antenna::antenna_edge_gap_on_board(
+                &board,
+                &zone,
+                opt_rf.position.to_mm_f64(),
+                opt_rf.rotation,
+                opt_rf.side,
+            )
+            .ok_or_else(|| missing("sampled rf gap"))?;
+            assert!(
+                g <= crate::layout::antenna::MAX_RECESSED_MM,
+                "sampled option {} recessed RF module to {:?} (gap={g:.2}mm)",
+                opt.id,
+                opt_rf.position.to_mm_f64()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlocked_center_rf_module_warns_then_snaps_flush_to_board_edge() -> crate::Result<()> {
+        let engine = Engine::demo()?;
+        let mut proj = engine.project().clone();
+        proj.board_size = pnm(60.0, 45.0)?;
+        proj.board_shape = crate::model::board::BoardShape::Rectangle;
+        proj.placements.clear();
+        proj.tracks.clear();
+        proj.vias.clear();
+
+        let rf_id = proj
+            .instances
+            .iter()
+            .find(|i| i.physical.is_some())
+            .ok_or_else(|| missing("rf instance"))?
+            .id;
+        make_instance_rf_module(&mut proj, rf_id)?;
+        // Place dead center at (30, 20): antenna tip at 32.75 mm -> 12.25 mm recessed!
+        proj.placements.push(crate::model::Placement {
+            instance: rf_id,
+            position: pnm(30.0, 20.0)?,
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        });
+
+        let before = crate::layout::antenna::findings(&proj);
+        assert_eq!(before.len(), 1, "expected recessed warning: {before:?}");
+        assert_eq!(before[0].code, crate::layout::antenna::RECESSED);
+
+        // Legalizer with relocate_unlocked must pull U_RF flush to the top edge!
+        let plan = plan_legal_placement(
+            &proj,
+            &PlaceRequest {
+                instances: vec![rf_id],
+                relocate_unlocked: true,
+                dry_run: true,
+            },
+        )?;
+        let placed = plan
+            .placed
+            .iter()
+            .find(|p| p.instance == rf_id)
+            .ok_or_else(|| missing("rf placed"))?;
+        proj.placements[0].position = placed.position;
+        proj.placements[0].rotation_mdeg = placed.rotation;
+        proj.placements[0].layer = placed.side;
+
+        let after = crate::layout::antenna::findings(&proj);
+        assert!(
+            after.is_empty(),
+            "expected zero recessed warnings after flush placement at {:?}: {after:?}",
+            placed.position.to_mm_f64()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_antenna_recessed_warns_when_component_blocks_outward_face() -> crate::Result<()> {
+        let mut engine = Engine::demo()?;
+        let extras = add_unplaced_resistors(&mut engine, 1)?;
+        let blocker_id = extras[0];
+        let mut proj = engine.project().clone();
+        proj.board_size = pnm(50.0, 35.0)?;
+        proj.board_shape = crate::model::board::BoardShape::Rectangle;
+        proj.placements.clear();
+        proj.tracks.clear();
+        proj.vias.clear();
+
+        let rf_id = proj
+            .instances
+            .iter()
+            .find(|i| i.id != blocker_id && i.physical.is_some())
+            .ok_or_else(|| missing("rf instance"))?
+            .id;
+        make_instance_rf_module(&mut proj, rf_id)?;
+
+        // U_RF at y = 20.0 -> antenna tip at 32.75 mm -> gap = 2.25 mm (<= 2.5 mm!),
+        // but blocker sits right in front at (25.0, 34.0)!
+        proj.placements.push(crate::model::Placement {
+            instance: rf_id,
+            position: pnm(25.0, 20.0)?,
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: true,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        });
+        proj.placements.push(crate::model::Placement {
+            instance: blocker_id,
+            position: pnm(25.0, 34.0)?,
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: true,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        });
+
+        let warnings = crate::layout::antenna::findings(&proj);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected blocked-antenna warning even within 2.5 mm gap: {warnings:?}"
+        );
+        assert_eq!(warnings[0].code, crate::layout::antenna::RECESSED);
+        assert!(
+            warnings[0]
+                .message
+                .contains("between the antenna and the board edge"),
+            "unexpected message: {}",
+            warnings[0].message
+        );
+        Ok(())
+    }
 }

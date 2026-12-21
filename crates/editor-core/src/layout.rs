@@ -25,6 +25,7 @@ const EPS: f64 = 1e-8;
 /// on every side, and no board size or outline edit can strand a part.
 pub const WORKING_AREA_MM: [f64; 2] = [-1000.0, 2000.0];
 
+pub mod antenna;
 pub mod arrange;
 pub mod autoroute;
 pub mod blocks;
@@ -2063,10 +2064,12 @@ pub enum BoardCheck {
     /// Legend over pad openings and legend text off the board
     /// ([`legend_check`]).
     Legend,
+    /// Edge-radiating RF/PCB-antenna placement clearance ([`antenna`]).
+    Antenna,
 }
 
 impl BoardCheck {
-    pub const ALL: [BoardCheck; 20] = [
+    pub const ALL: [BoardCheck; 21] = [
         Self::Unplaced,
         Self::Clearance,
         Self::Connectivity,
@@ -2087,6 +2090,7 @@ impl BoardCheck {
         Self::ViaFills,
         Self::ViaClass,
         Self::Legend,
+        Self::Antenna,
     ];
 
     /// Whether the family reads the board's tracks or vias. A change to
@@ -2113,7 +2117,8 @@ impl BoardCheck {
             | Self::MaskColour
             | Self::ProfileFit
             | Self::MaskWeb
-            | Self::Legend => false,
+            | Self::Legend
+            | Self::Antenna => false,
         }
     }
 
@@ -2174,6 +2179,7 @@ impl BoardCheck {
             Self::ViaFills => via_fill::findings(project),
             Self::ViaClass => via_class::findings(project),
             Self::Legend => legend_check::findings(project),
+            Self::Antenna => antenna::findings(project),
         };
         (findings, false)
     }

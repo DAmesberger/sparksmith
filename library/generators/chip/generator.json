@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "chip.wasm",
-    "sha256": "b3c2e402a77153e4a50c44831ce5a4de9472db1d3456df93dc3e18b1b0a53f29"
+    "sha256": "14db5bd488666fe17ff3358791d96de52c5a7474b3d1e48ee5d052d1a9a7cd62"
   },
   "name": "chip",
   "parts": [

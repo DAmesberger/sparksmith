@@ -22,6 +22,7 @@ use super::power_flow::{PowerFlowPlan, power_flow_pose_energy};
 use crate::geometry::{Bounds, Point, distance, polygon_contains};
 use crate::ids::Id;
 use crate::layout::LayoutCommand;
+use crate::layout::antenna::{SOLVER_FLUSH_GAP_MM, antenna_edge_gap_mm};
 use crate::layout::board_edge::BoardEdges;
 use crate::layout::limits::BoardRules;
 use crate::model::Project;
@@ -257,6 +258,7 @@ struct EnergyBreakdown {
 struct SolverCtx<'a> {
     project: &'a Project,
     board: &'a SolvedBoard,
+    board_outer_ring: Vec<Point>,
     board_edges: &'a BoardEdges,
     board_bounds: &'a Bounds,
     intents: &'a IntentIndex,
@@ -608,6 +610,27 @@ impl<'a> SolverCtx<'a> {
             .power_flow
             .as_ref()
             .map_or(0.0, |pf| power_flow_pose_energy(pf, poses, self.footprints));
+        // Penalize any unlocked RF/PCB-antenna module whose outward antenna face
+        // sits recessed past `SOLVER_FLUSH_GAP_MM` inside the board edge.
+        let mut antenna_cost = 0.0_f64;
+        for (&inst_id, &pose) in poses {
+            if !self.movable_set.contains(&inst_id) {
+                continue;
+            }
+            if let Some(fp) = self.footprints.get(&inst_id)
+                && let Some(zone) = &fp.antenna_zone
+                && let Some(gap) = antenna_edge_gap_mm(
+                    &self.board_outer_ring,
+                    zone,
+                    pose.position.to_mm_f64(),
+                    pose.rotation,
+                    pose.side,
+                )
+                && gap > SOLVER_FLUSH_GAP_MM
+            {
+                antenna_cost += 45.0 * (gap - SOLVER_FLUSH_GAP_MM);
+            }
+        }
 
         let total = (f64::from(intent_violations) * W_INTENT)
             + (intent_shortfall * 50.0)
@@ -622,7 +645,8 @@ impl<'a> SolverCtx<'a> {
             + sep_force_cost
             + iso_cost
             + mating_cost
-            + power_cost;
+            + power_cost
+            + antenna_cost;
 
         EnergyBreakdown {
             total,
@@ -953,6 +977,7 @@ pub(crate) fn optimize_placed_poses(
     let ctx = SolverCtx {
         project,
         board,
+        board_outer_ring: board.outer.flatten(0.02),
         board_edges,
         board_bounds,
         intents,

@@ -883,6 +883,8 @@ mod tests {
             "body_length": {"min": "9.02 mm", "max": "10.16 mm"},
             "body_width": {"min": "6.10 mm", "max": "6.60 mm"},
             "body_height": {"nom": "1.17 mm", "max": "1.45 mm"},
+            "span": {"min": "6.2 mm", "max": "6.6 mm"},
+            "span_x": {"min": "11.8 mm", "max": "12.2 mm"},
             "standoff": {"min": "0.51 mm"}
         }"#;
         let given: BTreeMap<String, Given> = crate::decoded(raw, "bounds")?;
@@ -893,6 +895,10 @@ mod tests {
             "body_width_max",
             "body_height",
             "body_height_max",
+            "span",
+            "span_max",
+            "span_x",
+            "span_x_max",
             "standoff",
             "min_standoff",
         ]
@@ -909,6 +915,11 @@ mod tests {
             converted.params.get("body_height"),
             Some(&Param::Whole(1_170_000))
         );
+        assert_eq!(converted.params.get("span"), Some(&Param::Whole(6_400_000)));
+        assert_eq!(
+            converted.params.get("span_x"),
+            Some(&Param::Whole(12_000_000))
+        );
         // Maxima & min standoff auto-propagated for courtyard / clearance / tolerance checks.
         assert_eq!(
             converted.params.get("body_length_max"),
@@ -921,6 +932,14 @@ mod tests {
         assert_eq!(
             converted.params.get("body_height_max"),
             Some(&Param::Whole(1_450_000))
+        );
+        assert_eq!(
+            converted.params.get("span_max"),
+            Some(&Param::Whole(6_600_000))
+        );
+        assert_eq!(
+            converted.params.get("span_x_max"),
+            Some(&Param::Whole(12_200_000))
         );
         assert_eq!(
             converted.params.get("min_standoff"),

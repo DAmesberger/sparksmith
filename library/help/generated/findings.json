@@ -405,6 +405,21 @@
     }
   },
   {
+    "id": "finding/board.antenna_recessed",
+    "title": "RF antenna recessed inside board",
+    "summary": "RF antenna recessed inside board",
+    "since": "0.3.4",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "RF antenna recessed inside board",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/board.body_off_pads",
     "title": "Body leads off their pads",
     "summary": "Body leads off their pads",

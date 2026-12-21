@@ -64,7 +64,7 @@ fn build_step_fixture_bundle(parent: &Path) -> Fallible<Bundle> {
                 "verify inverted workflow loop"
             ],
             "needs": [
-                {"module": "library", "major": 3, "minor": 0},
+                {"module": "library", "major": 4, "minor": 1},
                 {"module": "assist", "major": 1, "minor": 0}
             ],
             "inputs": {
@@ -793,7 +793,7 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
         crate::fixtures::text_pdf(&[
             "EXR-6 PIN TABLE\nPIN NAME TYPE\n1 IN P\n2 GND P\n3 EN I\n4 NC -\n5 OUT O\n6 FB I/O",
             "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.4 MM BODY 2.9 MM BY 1.6 MM",
-            "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+            "ORDERING INFORMATION\nOrderable Part Number  Package  Carrier\nEXR-6DBVR  SOT-23-6  TAPE AND REEL",
         ]),
     )?;
     let project_path = dir.path().join("part.sparksmith");
@@ -892,6 +892,15 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
                     }
                 }
             }
+            StepOutcome::NeedsDecision {
+                decision,
+                recommended,
+                ..
+            } if recommended.is_empty() && decision.kind == "part.number" => SubmitAnswer {
+                action: Some("choose".into()),
+                values: Some(json!({"value": "EXR-6DBVR"})),
+                ..SubmitAnswer::default()
+            },
             StepOutcome::NeedsDecision { .. } | StepOutcome::NeedsItem { .. } => SubmitAnswer {
                 accept_recommended: true,
                 ..SubmitAnswer::default()
