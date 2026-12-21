@@ -332,9 +332,21 @@ fn pure_refusal() -> Vec<u8> {
     bytes
 }
 
+/// Per-store state: resource limits and a re-entrancy guard while the host is
+/// calling guest `sparksmith_alloc`.
+struct StoreState {
+    limits: StoreLimits,
+    in_alloc: bool,
+}
+
 /// `call` in an invoke of effect `none`: the fixed refusal, written into a
 /// buffer the module allocates; 0 when it allocates none.
-fn answer_pure(caller: &mut Caller<'_, StoreLimits>) -> Result<u64, wasmi::Error> {
+fn answer_pure(caller: &mut Caller<'_, StoreState>) -> Result<u64, wasmi::Error> {
+    if caller.data().in_alloc {
+        return Err(wasmi::Error::new(
+            "re-entrant host call during sparksmith_alloc",
+        ));
+    }
     let reply = pure_refusal();
     let Ok(len) = u32::try_from(reply.len()) else {
         return Ok(0);
@@ -345,7 +357,11 @@ fn answer_pure(caller: &mut Caller<'_, StoreLimits>) -> Result<u64, wasmi::Error
     else {
         return Ok(0);
     };
-    let ptr = alloc.typed::<u32, u32>(&*caller)?.call(&mut *caller, len)?;
+    let typed = alloc.typed::<u32, u32>(&*caller)?;
+    caller.data_mut().in_alloc = true;
+    let allocated = typed.call(&mut *caller, len);
+    caller.data_mut().in_alloc = false;
+    let ptr = allocated?;
     let Some(memory) = caller
         .get_export(v1::exports::MEMORY)
         .and_then(Extern::into_memory)
@@ -416,7 +432,7 @@ fn invalid_output(what: &str, error: &CodecError) -> Failure {
 
 /// A fresh instance and its memory.
 struct Call {
-    store: Store<StoreLimits>,
+    store: Store<StoreState>,
     instance: Instance,
     memory: Memory,
     limits: Limits,
@@ -496,12 +512,18 @@ impl Loaded<'_> {
             .tables(1)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = Store::new(&self.runtime.engine, store_limits);
-        store.limiter(|s| s);
+        let mut store = Store::new(
+            &self.runtime.engine,
+            StoreState {
+                limits: store_limits,
+                in_alloc: false,
+            },
+        );
+        store.limiter(|s| &mut s.limits);
         store
             .set_fuel(limits.fuel)
             .map_err(|e| call_failure(&e, &limits))?;
-        let mut linker = Linker::<StoreLimits>::new(&self.runtime.engine);
+        let mut linker = Linker::<StoreState>::new(&self.runtime.engine);
         if self.imports {
             // Effect `none`: the only effect this host serves.
             let link = |e: wasmi::errors::LinkerError| {
@@ -514,7 +536,7 @@ impl Loaded<'_> {
                 .func_wrap(
                     v1::imports::MODULE,
                     v1::imports::CALL,
-                    |mut caller: Caller<'_, StoreLimits>, _ptr: u32, _len: u32| {
+                    |mut caller: Caller<'_, StoreState>, _ptr: u32, _len: u32| {
                         answer_pure(&mut caller)
                     },
                 )
@@ -523,14 +545,14 @@ impl Loaded<'_> {
                 .func_wrap(
                     v1::imports::MODULE,
                     v1::imports::LOG,
-                    |_: Caller<'_, StoreLimits>, _level: u32, _ptr: u32, _len: u32| {},
+                    |_: Caller<'_, StoreState>, _level: u32, _ptr: u32, _len: u32| {},
                 )
                 .map_err(link)?;
             linker
                 .func_wrap(
                     v1::imports::MODULE,
                     v1::imports::CANCELLED,
-                    |_: Caller<'_, StoreLimits>| -> u32 { 0 },
+                    |_: Caller<'_, StoreState>| -> u32 { 0 },
                 )
                 .map_err(link)?;
         }
@@ -605,9 +627,10 @@ impl Loaded<'_> {
             )
         })?;
         let alloc = call.func::<u32, u32>(v1::exports::ALLOC)?;
-        let ptr = alloc
-            .call(&mut call.store, len)
-            .map_err(|e| call_failure(&e, &call.limits))?;
+        call.store.data_mut().in_alloc = true;
+        let allocated = alloc.call(&mut call.store, len);
+        call.store.data_mut().in_alloc = false;
+        let ptr = allocated.map_err(|e| call_failure(&e, &call.limits))?;
         if ptr == 0 {
             return Err(fail(
                 "generator.request_refused",

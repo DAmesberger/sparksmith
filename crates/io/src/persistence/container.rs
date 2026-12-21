@@ -19,6 +19,7 @@
 //! actual decompressed bytes.
 use super::{DiskIdentity, ProjectThumbnail, THUMBNAIL_JSON_PATH, THUMBNAIL_PNG_PATH};
 use crate::{Error, Result};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sparksmith_core::format::files::{
     FileBytes, FileKind, FileSet, MAX_COLLECTION_BYTES, MAX_DOCUMENT_BYTES, file_kind,
@@ -220,7 +221,7 @@ pub(crate) fn save_container(
     file: &EditorFile,
     expected: Option<super::DiskIdentity>,
 ) -> Result<super::DiskIdentity> {
-    super::replace_checked(stage(path, file)?, path, expected)
+    super::replace_checked(stage(path, file, expected)?, path, expected)
 }
 
 /// Encode ALL boards of `multi` and replace `path` while it holds `expected`.
@@ -229,21 +230,89 @@ pub(crate) fn save_multi_board_container(
     multi: &MultiBoardFile,
     expected: Option<super::DiskIdentity>,
 ) -> Result<super::DiskIdentity> {
-    super::replace_checked(stage_multi_board(path, multi)?, path, expected)
+    super::replace_checked(stage_multi_board(path, multi, expected)?, path, expected)
+}
+
+#[derive(Deserialize)]
+struct ManifestIdentity {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+/// Read `project_id` from an existing ZIP archive's `sparksmith-project.json`.
+/// Returns `None` if the manifest is missing, oversized, or unparseable;
+/// returns `Some(project_id)` when a valid manifest was parsed.
+fn existing_archive_project_id(archive: &mut ZipArchive<File>) -> Option<Option<String>> {
+    let mut entry = archive.by_name(MANIFEST_PATH).ok()?;
+    if entry.is_dir() || entry.is_symlink() || entry.encrypted() {
+        return None;
+    }
+    let limit = MAX_DOCUMENT_BYTES as u64;
+    if entry.size() > limit {
+        return None;
+    }
+    let bytes = read_bounded(&mut entry, limit, MANIFEST_PATH).ok()?;
+    let manifest: ManifestIdentity = serde_json::from_slice(&bytes).ok()?;
+    Some(manifest.project_id)
+}
+
+/// Whether an in-place save over an existing project at the same path may
+/// preserve entries not emitted by the current `FileSet` (`boards/<other>/*`,
+/// `assemblies/*`, `mechanical/*`, `cache/*`).
+///
+/// Save As (`expected.is_none()`) never grafts sibling entries from whatever
+/// unrelated project previously sat at `path`. When `expected.is_some()`,
+/// sibling entries are preserved only if the existing manifest's `project_id`
+/// matches the file being saved (or the existing manifest had no `project_id`
+/// yet, as for pre-first-save files opened directly from disk).
+pub(super) fn same_project_for_preservation(
+    existing_manifest_id: Option<Option<&str>>,
+    saving_project_id: Option<&str>,
+    expected: Option<DiskIdentity>,
+) -> bool {
+    if expected.is_none() {
+        return false;
+    }
+    let Some(existing_id) = existing_manifest_id else {
+        return false;
+    };
+    match (existing_id, saving_project_id) {
+        (Some(a), Some(b)) => a == b,
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
 }
 
 /// Encode `file` in a temporary file beside `path`, raw-copying unchanged
-/// packed assets when `path` is already a valid `.sparksmith` ZIP container.
-pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTempFile> {
+/// packed assets when `path` is already a valid `.sparksmith` ZIP container,
+/// and preserving sibling container sections only when `expected.is_some()` and
+/// the existing archive belongs to the same project.
+pub(crate) fn stage(
+    path: &Path,
+    file: &EditorFile,
+    expected: Option<super::DiskIdentity>,
+) -> Result<tempfile::NamedTempFile> {
     let tree = format::encode_tree(file)?;
     let active_board_prefix = format::active_board_prefix(file);
     check_total(&tree, None)?;
     let mut existing = try_open_existing_archive(path);
+    let preserve = {
+        let existing_id = existing.as_mut().and_then(existing_archive_project_id);
+        if same_project_for_preservation(
+            existing_id.as_ref().map(|o| o.as_deref()),
+            file.project.production.project_id.as_deref(),
+            expected,
+        ) {
+            PreserveMode::SingleBoard(active_board_prefix)
+        } else {
+            PreserveMode::None
+        }
+    };
     super::staged_with(path, super::Access::Shared, |target| {
         fill_reusing_mode(
             target,
             &tree,
-            PreserveMode::SingleBoard(active_board_prefix),
+            preserve,
             None,
             Method::Deflated,
             existing.as_mut(),
@@ -253,20 +322,33 @@ pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTem
 }
 
 /// Encode ALL boards of `multi` in a temporary file beside `path`, raw-copying
-/// unchanged packed assets and disposable `cache/*` entries while removing any
-/// deleted or renamed boards.
+/// unchanged packed assets and preserving disposable `cache/*` entries only for
+/// same-project in-place saves while removing any deleted or renamed boards.
 pub(crate) fn stage_multi_board(
     path: &Path,
     multi: &MultiBoardFile,
+    expected: Option<super::DiskIdentity>,
 ) -> Result<tempfile::NamedTempFile> {
     let tree = format::encode_multi_board_tree(multi)?;
     check_total(&tree, None)?;
     let mut existing = try_open_existing_archive(path);
+    let preserve = {
+        let existing_id = existing.as_mut().and_then(existing_archive_project_id);
+        if same_project_for_preservation(
+            existing_id.as_ref().map(|o| o.as_deref()),
+            multi.project_id.as_deref(),
+            expected,
+        ) {
+            PreserveMode::CompleteTree
+        } else {
+            PreserveMode::None
+        }
+    };
     super::staged_with(path, super::Access::Shared, |target| {
         fill_reusing_mode(
             target,
             &tree,
-            PreserveMode::CompleteTree,
+            preserve,
             None,
             Method::Deflated,
             existing.as_mut(),
@@ -744,7 +826,7 @@ pub(crate) fn write_multi_board(
         fill_reusing_mode(
             target,
             &tree,
-            PreserveMode::CompleteTree,
+            PreserveMode::None,
             recovery,
             assets,
             existing.as_mut(),
@@ -774,7 +856,6 @@ fn write_with_mode(
     replace: bool,
 ) -> Result<()> {
     let tree = format::encode_tree(file)?;
-    let active_board_prefix = format::active_board_prefix(file);
     check_total(&tree, recovery)?;
     // Only a recovery snapshot carries a recovery entry; it stays owner-only.
     let access = if recovery.is_some() {
@@ -788,10 +869,10 @@ fn write_with_mode(
         None
     };
     let temporary = super::staged_with(path, access, |target| {
-        fill_reusing(
+        fill_reusing_mode(
             target,
             &tree,
-            active_board_prefix,
+            PreserveMode::None,
             recovery,
             assets,
             existing.as_mut(),
@@ -883,6 +964,7 @@ pub fn encode_board_container_bytes(file: &EditorFile, board_id: &str) -> Result
 enum PreserveMode<'a> {
     SingleBoard(&'a str),
     CompleteTree,
+    None,
 }
 
 /// Write the container's entries to `target` in strict UTF-8 byte-sorted path
@@ -910,6 +992,7 @@ fn fill<W: Write + Seek>(
 /// sections (`assemblies/*`, `mechanical/*`, sibling `boards/<other>/*`, and
 /// `cache/*`) from `existing`. Returns the number of asset blobs raw-copied
 /// without re-deflation.
+#[cfg(test)]
 pub(crate) fn fill_reusing<W: Write + Seek>(
     target: &mut W,
     tree: &FileSet,
@@ -947,6 +1030,7 @@ fn fill_reusing_mode<W: Write + Seek>(
                     is_preserved_container_entry(&name, active_board_prefix)
                 }
                 PreserveMode::CompleteTree => name.starts_with("cache/"),
+                PreserveMode::None => false,
             };
             if tree.get(&name).is_none() && name != CONTAINER_RECOVERY && should_preserve {
                 preserved_bytes = add_total(preserved_bytes, entry.size())?;

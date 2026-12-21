@@ -1349,3 +1349,215 @@ fn mechanical_binary_cad_files_accepted_in_folder_and_zip() -> Result<()> {
     }
     Ok(())
 }
+
+/// R2 IO-P1-3: overwriting an existing multi-board/unified project with an
+/// unrelated single-board project (via Save As / `expected = None`, or with a
+/// mismatched `project_id`) must NOT silently graft foreign sibling boards,
+/// assemblies, mechanical files, or cache thumbnails into the saved file;
+/// normal in-place single-board edits of the SAME project must still preserve
+/// them.
+#[test]
+fn single_board_save_over_unrelated_project_does_not_graft_foreign_entries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    let alpha_id = "11111111-1111-4111-8111-111111111111";
+    let beta_id = "22222222-2222-4222-8222-222222222222";
+
+    // Build Project A (multi-board + assemblies + mechanical + cache, project_id = alpha_id).
+    let mut proj_a_main = Engine::demo()?.to_file();
+    proj_a_main.project.name = "Alpha".into();
+    proj_a_main.project.production.project_id = Some(alpha_id.into());
+
+    let mut proj_a_sensor = Engine::demo()?.to_file();
+    proj_a_sensor.project.name = "Alpha".into();
+    proj_a_sensor.project.production.project_id = Some(alpha_id.into());
+
+    let mut boards_a = std::collections::BTreeMap::new();
+    boards_a.insert("main".to_owned(), proj_a_main.clone());
+    boards_a.insert("sensor".to_owned(), proj_a_sensor);
+
+    let mut extra_a = std::collections::BTreeMap::new();
+    extra_a.insert(
+        "assemblies/system.json".to_owned(),
+        sparksmith_core::model::PreservedEntry::Text(std::sync::Arc::from(
+            br#"{"format":"sparksmith/assembly","version":1}"#.as_slice(),
+        )),
+    );
+    extra_a.insert(
+        "mechanical/shell.sc".to_owned(),
+        sparksmith_core::model::PreservedEntry::Binary(std::sync::Arc::from(
+            [0x00u8, 0xFF, b'S', b'C'].as_slice(),
+        )),
+    );
+
+    let multi_a = sparksmith_core::format::MultiBoardFile {
+        version: format::FILE_VERSION,
+        kind: sparksmith_core::model::ProjectKind::Project,
+        name: "Alpha".into(),
+        project_id: Some(alpha_id.into()),
+        min_reader_version: format::FILE_VERSION,
+        required_features: Vec::new(),
+        material_table: proj_a_main.project.material_table,
+        next_definition_id: proj_a_main.project.next_definition_id,
+        library: proj_a_main.project.library.clone(),
+        drafts: proj_a_main.drafts.clone(),
+        board_entries: vec![
+            sparksmith_core::model::BoardManifestEntry {
+                id: "main".into(),
+                name: "Main".into(),
+                path: "boards/main".into(),
+            },
+            sparksmith_core::model::BoardManifestEntry {
+                id: "sensor".into(),
+                name: "Sensor".into(),
+                path: "boards/sensor".into(),
+            },
+        ],
+        boards: boards_a,
+        assemblies: vec![sparksmith_core::model::AssemblyManifestEntry {
+            id: "system".into(),
+            name: "System".into(),
+            path: "assemblies/system.json".into(),
+        }],
+        mechanical: vec![sparksmith_core::model::MechanicalManifestEntry {
+            id: "shell".into(),
+            path: "mechanical/shell.sc".into(),
+        }],
+        extensions: std::collections::BTreeMap::new(),
+        extra_entries: extra_a,
+    };
+
+    // Distinct single-board Project B (different project_id).
+    let mut proj_b = Engine::demo()?.to_file();
+    proj_b.project.name = "Beta".into();
+    proj_b.project.production.project_id = Some(beta_id.into());
+
+    // Brand-new unsaved single-board Project C (no project_id).
+    let mut proj_c = Engine::demo()?.to_file();
+    proj_c.project.name = "Gamma".into();
+    proj_c.project.production.project_id = None;
+
+    let thumb = ProjectThumbnail {
+        metadata_json: br#"{"width":64,"height":64}"#.to_vec(),
+        png_bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    };
+
+    // 1. ZIP Save As (`expected = None`) of Project B over Project A must drop foreign entries.
+    let zip_path = dir.path().join("target.sparksmith");
+    write_multi_board_project(&zip_path, &multi_a)?;
+    write_project_thumbnail(&zip_path, &thumb)?;
+    save_project(&zip_path, &proj_b, None)?;
+
+    let zip_names = |p: &Path| -> Result<Vec<String>> {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(p)?)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let name = entry
+                .name()
+                .map_err(|e| Error::Invalid(e.to_string()))?
+                .into_owned();
+            names.push(name);
+        }
+        Ok(names)
+    };
+    let after_save_as = zip_names(&zip_path)?;
+    assert!(
+        !after_save_as.iter().any(|n| n.starts_with("boards/sensor/")
+            || n.starts_with("assemblies/")
+            || n.starts_with("mechanical/")
+            || n.starts_with("cache/")),
+        "Save As over unrelated ZIP must not preserve foreign entries: {after_save_as:?}"
+    );
+    assert_eq!(read_project(&zip_path)?, proj_b);
+
+    // 2. ZIP save with mismatched `project_id` even when `expected = Some(id_a)` must not graft.
+    write_multi_board_project(&zip_path, &multi_a)?;
+    write_project_thumbnail(&zip_path, &thumb)?;
+    let (_, id_a) = open_project(&zip_path)?;
+    save_project(&zip_path, &proj_b, Some(id_a))?;
+    let after_mismatch = zip_names(&zip_path)?;
+    assert!(
+        !after_mismatch.iter().any(|n| n.starts_with("boards/sensor/")
+            || n.starts_with("assemblies/")
+            || n.starts_with("mechanical/")
+            || n.starts_with("cache/")),
+        "mismatched project_id save must not preserve foreign ZIP entries: {after_mismatch:?}"
+    );
+
+    // 3. ZIP save of unsaved Project C (`project_id = None`) over identified Project A must not graft.
+    write_multi_board_project(&zip_path, &multi_a)?;
+    let (_, id_a2) = open_project(&zip_path)?;
+    save_project(&zip_path, &proj_c, Some(id_a2))?;
+    let after_none_id = zip_names(&zip_path)?;
+    assert!(
+        !after_none_id.iter().any(|n| n.starts_with("boards/sensor/")
+            || n.starts_with("assemblies/")
+            || n.starts_with("mechanical/")),
+        "project_id=None save over identified ZIP must not preserve foreign entries: {after_none_id:?}"
+    );
+
+    // 4. Positive case: normal in-place single-board edit of Project A STILL preserves siblings.
+    write_multi_board_project(&zip_path, &multi_a)?;
+    write_project_thumbnail(&zip_path, &thumb)?;
+    let (mut opened_a, id_same) = open_project(&zip_path)?;
+    opened_a.project.name = "Alpha Edited".into();
+    save_project(&zip_path, &opened_a, Some(id_same))?;
+    let after_same = zip_names(&zip_path)?;
+    assert!(
+        after_same.iter().any(|n| n.starts_with("boards/sensor/")),
+        "same-project in-place save must preserve sibling board: {after_same:?}"
+    );
+    assert!(
+        after_same.iter().any(|n| n == "assemblies/system.json"),
+        "same-project in-place save must preserve assembly: {after_same:?}"
+    );
+    assert!(
+        after_same.iter().any(|n| n == "mechanical/shell.sc"),
+        "same-project in-place save must preserve mechanical: {after_same:?}"
+    );
+    assert!(
+        after_same.iter().any(|n| n == THUMBNAIL_PNG_PATH),
+        "same-project in-place save must preserve cache thumbnail: {after_same:?}"
+    );
+
+    // 5. Folder Save As (`expected = None`) of Project B over Project A drops foreign entries,
+    //    while same-project in-place edit preserves them.
+    let folder_path = dir.path().join("target-folder.sparksmith");
+    create_multi_board_project_folder(&folder_path, &multi_a)?;
+    write_project_thumbnail(&folder_path, &thumb)?;
+    save_project(&folder_path, &proj_b, None)?;
+    assert!(
+        !folder_path.join("boards/sensor").exists(),
+        "Folder Save As must remove foreign sibling board"
+    );
+    assert!(
+        !folder_path.join("assemblies/system.json").exists(),
+        "Folder Save As must remove foreign assembly"
+    );
+    assert!(
+        !folder_path.join("mechanical/shell.sc").exists(),
+        "Folder Save As must remove foreign mechanical"
+    );
+    assert!(
+        !folder_path.join(THUMBNAIL_PNG_PATH).exists(),
+        "Folder Save As must remove foreign cache thumbnail"
+    );
+    assert_eq!(read_project(&folder_path)?, proj_b);
+
+    let folder_same = dir.path().join("same-folder.sparksmith");
+    create_multi_board_project_folder(&folder_same, &multi_a)?;
+    write_project_thumbnail(&folder_same, &thumb)?;
+    let (mut opened_folder_a, fid_same) = open_project(&folder_same)?;
+    opened_folder_a.project.name = "Alpha Folder Edited".into();
+    save_project(&folder_same, &opened_folder_a, Some(fid_same))?;
+    assert!(folder_same.join("boards/sensor/board.json").is_file());
+    assert!(folder_same.join("assemblies/system.json").is_file());
+    assert!(folder_same.join("mechanical/shell.sc").is_file());
+    assert!(folder_same.join(THUMBNAIL_PNG_PATH).is_file());
+
+    Ok(())
+}

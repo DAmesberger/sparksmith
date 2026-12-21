@@ -716,3 +716,95 @@ fn invalid_max_envelope_is_refused() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// R2 GEN-P0-2: a malicious plugin whose `sparksmith_alloc` re-entrantly calls
+/// the `sparksmith.call` host import during `answer_pure` must be refused
+/// immediately by a re-entrancy guard instead of recursing natively into the
+/// host stack or burning fuel.
+#[test]
+fn reentrant_host_call_from_sparksmith_alloc_is_refused_immediately() -> Result<(), String> {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let desc = codec::encode(&mixed()).map_err(|e| e.to_string())?;
+    let mut resp = vec![v1::STATUS_OK];
+    resp.extend(codec::encode(&generation()).map_err(|e| e.to_string())?);
+
+    // Case 1: Bounded re-entry (alloc calls `sparksmith.call` up to 3 times once
+    // `sparksmith_invoke` sets `$reenter = 1`). Without a re-entrancy guard this
+    // succeeds silently; with a guard the very first nested host call traps.
+    let bounded_wat = format!(
+        r#"(module
+          (import "sparksmith" "call" (func $call (param i32 i32) (result i64)))
+          (memory (export "memory") 2)
+          (global $reenter (mut i32) (i32.const 0))
+          (global $depth (mut i32) (i32.const 0))
+          (data (i32.const {DESCRIPTION_AT}) "{desc_data}")
+          (data (i32.const {RESPONSE_AT}) "{resp_data}")
+          (func (export "sparksmith_abi") (result i32) i32.const 1)
+          (func (export "sparksmith_alloc") (param i32) (result i32)
+            (if (i32.and (global.get $reenter) (i32.lt_u (global.get $depth) (i32.const 3)))
+              (then
+                (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
+                (drop (call $call (i32.const 0) (i32.const 0)))))
+            (i32.const {REQUEST_AT}))
+          (func (export "sparksmith_describe") (result i64) i64.const {describe})
+          (func (export "sparksmith_invoke") (param i32 i32) (result i64)
+            (global.set $reenter (i32.const 1))
+            (drop (call $call (i32.const 0) (i32.const 0)))
+            (i64.const {reply})))"#,
+        desc_data = data(&desc),
+        resp_data = data(&resp),
+        describe = packed(DESCRIPTION_AT, desc.len()),
+        reply = packed(RESPONSE_AT, resp.len()),
+    );
+    let bounded_wasm = wat::parse_str(&bounded_wat).map_err(|e| e.to_string())?;
+    let failure = match runtime.generate(&bounded_wasm, &request()) {
+        Ok(_) => return Err("re-entrant sparksmith_alloc -> sparksmith.call was not refused".into()),
+        Err(f) => f,
+    };
+    assert_eq!(code(&failure), "generator.trapped", "{failure}");
+    assert!(
+        failure.to_string().contains("re-entrant"),
+        "expected re-entrancy refusal message, got: {failure}"
+    );
+
+    // Case 2: Unbounded recursion (`sparksmith_alloc` unconditionally re-calls
+    // `sparksmith.call` once `$reenter == 1`). Must fail immediately with
+    // `generator.trapped` (NOT `generator.out_of_fuel` and NOT stack overflow).
+    let unbounded_wat = format!(
+        r#"(module
+          (import "sparksmith" "call" (func $call (param i32 i32) (result i64)))
+          (memory (export "memory") 2)
+          (global $reenter (mut i32) (i32.const 0))
+          (data (i32.const {DESCRIPTION_AT}) "{desc_data}")
+          (data (i32.const {RESPONSE_AT}) "{resp_data}")
+          (func (export "sparksmith_abi") (result i32) i32.const 1)
+          (func (export "sparksmith_alloc") (param i32) (result i32)
+            (if (global.get $reenter)
+              (then (drop (call $call (i32.const 0) (i32.const 0)))))
+            (i32.const {REQUEST_AT}))
+          (func (export "sparksmith_describe") (result i64) i64.const {describe})
+          (func (export "sparksmith_invoke") (param i32 i32) (result i64)
+            (global.set $reenter (i32.const 1))
+            (drop (call $call (i32.const 0) (i32.const 0)))
+            (i64.const {reply})))"#,
+        desc_data = data(&desc),
+        resp_data = data(&resp),
+        describe = packed(DESCRIPTION_AT, desc.len()),
+        reply = packed(RESPONSE_AT, resp.len()),
+    );
+    let unbounded_wasm = wat::parse_str(&unbounded_wat).map_err(|e| e.to_string())?;
+    let failure = match runtime.generate(&unbounded_wasm, &request()) {
+        Ok(_) => return Err("unbounded re-entrant alloc was not refused".into()),
+        Err(f) => f,
+    };
+    assert_eq!(code(&failure), "generator.trapped", "{failure}");
+    assert!(
+        failure.to_string().contains("re-entrant"),
+        "expected re-entrancy refusal message, got: {failure}"
+    );
+
+    // The same runtime still runs a valid module cleanly afterwards.
+    let good = Fixture::ok()?.wasm()?;
+    assert!(runtime.generate(&good, &request()).is_ok());
+    Ok(())
+}
