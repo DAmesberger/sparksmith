@@ -1587,7 +1587,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.24");
+        assert_eq!(workflow.version, "1.25");
         let fab = workflow
             .input("fab_profile")
             .ok_or_else(|| Error::Config("missing fab_profile input".into()))?;
@@ -1625,7 +1625,7 @@ mod build_board_tests {
             Need {
                 module: "rules".into(),
                 major: 3,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "plan".into(),

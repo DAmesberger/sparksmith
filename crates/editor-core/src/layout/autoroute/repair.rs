@@ -1917,24 +1917,7 @@ fn portal_obstacle(ls: &crate::layout::route_space::LayerSpace, obs_id: u32) -> 
 }
 
 fn repair_drc_keys(project: &Project) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for f in layout::checks(project, &Default::default()) {
-        if matches!(
-            f.code.as_str(),
-            "board.clearance"
-                | "board.overlap"
-                | "board.outside_outline"
-                | "board.edge_clearance"
-                | "keepout.track"
-                | "keepout.via"
-                | "board.via_class"
-                | "board.class_layer"
-        ) {
-            let key = format!("{}:{}", f.code.as_str(), f.message);
-            out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
-        }
-    }
-    out
+    super::board::copper_finding_keys(project)
 }
 
 fn round4(v: f64) -> f64 {

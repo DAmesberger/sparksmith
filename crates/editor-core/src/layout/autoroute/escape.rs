@@ -1981,35 +1981,7 @@ pub(crate) fn mm_to_nm(mm: f64) -> i64 {
 }
 
 fn fanout_drc_keys(project: &Project) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for f in layout::checks(project, &Default::default()) {
-        if matches!(
-            f.code.as_str(),
-            "board.clearance"
-                | "board.overlap"
-                | "board.outside_outline"
-                | "board.edge_clearance"
-                | "board.pad_hole_spacing"
-                | "board.via_in_pad_open"
-                | "board.via_drill"
-                | "board.via_annular"
-                | "board.via_drill_size"
-                | "board.via_annular_ring"
-                | "board.via_drill_clearance"
-                | "board.via_hole_spacing"
-                | "board.via_aspect_ratio"
-                | "board.via_span"
-                | "board.microvia_stack"
-                | "keepout.track"
-                | "keepout.via"
-                | "board.via_class"
-                | "board.class_layer"
-        ) {
-            let key = format!("{}:{}", f.code.as_str(), f.message);
-            out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
-        }
-    }
-    out
+    super::board::copper_finding_keys(project)
 }
 
 /// Default signal escape layers: the stackup minus inner reference planes

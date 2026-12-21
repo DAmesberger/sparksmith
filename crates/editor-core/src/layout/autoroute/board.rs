@@ -2812,8 +2812,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
     let tracks_added = edits.add.len();
     let vias_added = edits.vias.len();
-    let clean_pass =
-        rep.open_connections == 0 && findings_new.is_empty() && findings_after.is_empty();
+    let clean_pass = rep.open_connections == 0 && findings_new.is_empty();
 
     let mut summary_lines = rep.lines.clone();
     if !pin_swaps_applied.is_empty() {
@@ -4771,20 +4770,10 @@ fn stage4_trial_non_regressing(
 }
 
 /// Real copper/DRC error-level findings on `project` (for findings diff & clean pass).
-fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
+pub(super) fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for f in layout::checks(project, &Default::default()) {
-        if matches!(
-            f.code.as_str(),
-            "board.clearance"
-                | "board.overlap"
-                | "board.outside_outline"
-                | "board.edge_clearance"
-                | "keepout.track"
-                | "keepout.via"
-                | "board.via_class"
-                | "board.class_layer"
-        ) {
+        if f.code.is_routing_gate() {
             let key = format!("{}:{}", f.code.as_str(), f.message);
             out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
         }

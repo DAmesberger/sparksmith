@@ -792,3 +792,17 @@ fn instruction_limit_counts_characters_and_includes_live_guidance() -> Fallible<
     assert!(error.contains("method.md"), "{error}");
     Ok(())
 }
+
+#[test]
+fn mcp_instructions_omit_chat_only_subagent_tools() -> Fallible<()> {
+    let text = instructions(false)?;
+    assert!(
+        !text.contains("spawn_agents"),
+        "MCP instructions must not instruct non-MCP tool spawn_agents: {text}"
+    );
+    assert!(
+        !text.contains("apply_candidate"),
+        "MCP instructions must not instruct non-MCP tool apply_candidate: {text}"
+    );
+    Ok(())
+}

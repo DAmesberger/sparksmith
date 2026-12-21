@@ -1,6 +1,6 @@
 use crate::layout::outline::BoardCommand;
 use crate::library::{ComponentDefinition, Definition, DefinitionMeta};
-use crate::{Engine, LibraryCommand, Operation, Result};
+use crate::{Engine, LibraryCommand, Operation, Query, QueryResult, Result};
 use std::sync::Arc;
 
 #[test]
@@ -118,6 +118,106 @@ fn adopt_shared_library_newer_sibling_edit_protects_history_and_sibling_undo() -
             .iter()
             .any(|d| d.meta.name == "Main Draft D2"),
         "newer sibling draft D2 must not be clobbered"
+    );
+    Ok(())
+}
+
+fn search_draft_names(engine: &Engine, query: &str) -> Result<Vec<String>> {
+    match engine.query(Query::Search {
+        query: query.into(),
+        limit: Some(50),
+        include_drafts: true,
+        filters: Vec::new(),
+        natural_language: false,
+    })? {
+        QueryResult::Search(report) => Ok(report
+            .results
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect()),
+        other => Err(crate::Error::Invalid(format!(
+            "unexpected query result: {other:?}"
+        ))),
+    }
+}
+
+#[test]
+fn fork_draft_mutation_does_not_pollute_parent_catalog_cache() -> Result<()> {
+    let mut parent = Engine::demo()?;
+    let r0 = parent.revision();
+
+    // Fork creates a draft at revision r0 + 1 and queries the catalog, populating
+    // the fork's catalog cache at (opening, r0 + 1).
+    let mut fork = parent.fork();
+    fork.apply(
+        r0,
+        Operation::Library(LibraryCommand::NewDraft {
+            meta: DefinitionMeta {
+                name: "ForkOnlyPhantomPart".into(),
+                ..Default::default()
+            },
+            definition: Definition::Component(ComponentDefinition::default()),
+        }),
+    )?;
+    assert_eq!(fork.revision(), r0 + 1);
+    let fork_hits = search_draft_names(&fork, "ForkOnlyPhantomPart")?;
+    assert!(
+        fork_hits.iter().any(|n| n == "ForkOnlyPhantomPart"),
+        "fork must see its own draft: {fork_hits:?}"
+    );
+
+    // Parent applies an unrelated board edit, also advancing to revision r0 + 1.
+    parent.apply(
+        r0,
+        Operation::Board(BoardCommand::SetRectangle { size: [75.0, 45.0] }),
+    )?;
+    assert_eq!(parent.revision(), r0 + 1);
+
+    // Parent must NEVER see the fork's phantom draft through a poisoned cache!
+    let parent_hits = search_draft_names(&parent, "ForkOnlyPhantomPart")?;
+    assert!(
+        !parent_hits.iter().any(|n| n == "ForkOnlyPhantomPart"),
+        "fork draft polluted parent catalog cache: {parent_hits:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn adopt_shared_library_invalidates_catalog_cache() -> Result<()> {
+    let mut main = Engine::demo()?;
+    let mut sibling = Engine::demo()?;
+
+    // Warm main's catalog cache at its current (opening, revision).
+    let before_hits = search_draft_names(&main, "SiblingAdoptedDraft")?;
+    assert!(before_hits.is_empty());
+
+    // Sibling creates a draft and main adopts it without advancing revision.
+    let sr = sibling.revision();
+    sibling.apply(
+        sr,
+        Operation::Library(LibraryCommand::NewDraft {
+            meta: DefinitionMeta {
+                name: "SiblingAdoptedDraft".into(),
+                ..Default::default()
+            },
+            definition: Definition::Component(ComponentDefinition::default()),
+        }),
+    )?;
+    let rev_before = main.revision();
+    main.adopt_shared_library(
+        &sibling.project().library,
+        sibling.drafts(),
+        sibling.project().next_definition_id,
+        &sibling.project().name,
+        sibling.project().material_table,
+    );
+    assert_eq!(main.revision(), rev_before);
+
+    // Main's catalog search must observe the newly adopted draft immediately.
+    let after_hits = search_draft_names(&main, "SiblingAdoptedDraft")?;
+    assert!(
+        after_hits.iter().any(|n| n == "SiblingAdoptedDraft"),
+        "adopt_shared_library left stale catalog cache: {after_hits:?}"
     );
     Ok(())
 }

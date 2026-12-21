@@ -2098,7 +2098,7 @@ fn subagent_system_prompt() -> &'static str {
 fn subagent_user_prompt(task: &SubagentTaskSpec) -> String {
     let role_guidance = match task.role {
         AgentRole::Research => {
-            "Role: research — inspect the project, local libraries, and Sparksmith Hub (`query library.search` automatically searches Hub when local hits < 5, or pass `src:online` explicitly) plus generators/datasheets to answer the goal accurately. Always prefer existing verified Hub or local parts (`act library.place_from_folder {library, lineage}`) over generating new parts from scratch."
+            "Role: research — inspect the project, local libraries, and Sparksmith Hub (`query library.search` automatically searches Hub when local hits < 5, or pass `src:online` explicitly) plus generators/datasheets to answer the goal accurately. Always prefer existing verified Hub or local parts (`apply library.place_from_folder {expected_revision, library, lineage, position}`) over generating new parts from scratch."
         }
         AgentRole::PartAuthor => {
             "Role: part_author — verify pinouts, packages, footprints, and component specifications with precision."

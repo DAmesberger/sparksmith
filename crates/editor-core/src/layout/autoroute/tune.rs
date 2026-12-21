@@ -1089,16 +1089,7 @@ fn pair_skew_tolerance(
 fn tune_drc_keys(project: &Project) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for f in layout::checks(project, &Default::default()) {
-        if matches!(
-            f.code.as_str(),
-            "board.clearance"
-                | "board.overlap"
-                | "board.outside_outline"
-                | "board.edge_clearance"
-                | "keepout.track"
-                | "keepout.via"
-                | "pair.gap"
-        ) {
+        if f.code.is_tune_gate() {
             let key = format!("{}:{}", f.code.as_str(), f.message);
             out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
         }

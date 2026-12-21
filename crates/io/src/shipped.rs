@@ -277,6 +277,33 @@ static ROUTING_STRATEGY_CACHE: std::sync::Mutex<
     )>,
 > = std::sync::Mutex::new(None);
 
+/// Load optional external JSON models from `dir/manifest.json` using bounded
+/// reads, verifying every model file's SHA-256 digest before deserializing.
+///
+/// Returns `Ok(None)` cleanly when `dir/manifest.json` does not exist.
+pub fn load_routing_strategy_from_dir(
+    dir: &Path,
+) -> sparksmith_core::Result<Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy>> {
+    use sparksmith_core::layout::autoroute::strategy::{MAX_MODEL_FILE_BYTES, RoutingStrategy};
+
+    let manifest_path = dir.join("manifest.json");
+    let manifest_bytes =
+        match crate::library_folder::read_bounded(&manifest_path, MAX_MODEL_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(sparksmith_core::Error::Invalid(format!(
+                    "cannot read routing model manifest: {e}"
+                )));
+            }
+        };
+    RoutingStrategy::load_from_bytes(&manifest_bytes, |file| {
+        crate::library_folder::read_bounded(&dir.join(file), MAX_MODEL_FILE_BYTES).map_err(|e| {
+            sparksmith_core::Error::Invalid(format!("cannot read routing model file {file}: {e}"))
+        })
+    })
+}
+
 /// Load the optional SHA-256-verified learned routing strategy from
 /// `<shipped>/models/manifest.json` (`L3a`/`L3b`/`L4`/`L5`/`L6`), returning
 /// `None` cleanly when absent or unverifiable so classical routing stays active.
@@ -290,9 +317,7 @@ pub fn load_routing_strategy_from(
     {
         return cached.clone();
     }
-    let loaded = sparksmith_core::layout::autoroute::strategy::RoutingStrategy::load_from_dir(&dir)
-        .ok()
-        .flatten();
+    let loaded = load_routing_strategy_from_dir(&dir).ok().flatten();
     if let Ok(mut guard) = ROUTING_STRATEGY_CACHE.lock() {
         *guard = Some((dir, loaded.clone()));
     }
@@ -420,6 +445,53 @@ mod tests {
                 "expected shipped library/models/manifest.json to load verified routing models"
             );
         }
+    }
+
+    #[test]
+    fn load_routing_strategy_from_dir_handles_missing_and_verifies_sha256() -> Result<()> {
+        use sparksmith_core::layout::autoroute::strategy::{
+            CostSchedulePolicy, L6_NUM_FEATURES, ModelManifest, ModelManifestEntry, sha256_hex,
+        };
+
+        let temp = tempfile::tempdir()?;
+        assert!(matches!(load_routing_strategy_from_dir(temp.path()), Ok(None)));
+
+        let policy = CostSchedulePolicy {
+            version: 1,
+            input_dim: L6_NUM_FEATURES,
+            hidden_dim: 2,
+            w1: vec![vec![0.0; L6_NUM_FEATURES]; 2],
+            b1: vec![0.0; 2],
+            w2: vec![vec![0.0; 2]; 4],
+            b2: vec![0.0; 4],
+        };
+        let policy_bytes = serde_json::to_vec_pretty(&policy)?;
+        let hash = sha256_hex(&policy_bytes);
+        std::fs::write(temp.path().join("l6_cost_policy.json"), &policy_bytes)?;
+
+        let manifest = ModelManifest {
+            version: 1,
+            l3a_order: None,
+            l3b_portal_gnn: None,
+            l4_floorplan_gnn: None,
+            l5_flow_placer: None,
+            l6_cost_policy: Some(ModelManifestEntry {
+                file: "l6_cost_policy.json".into(),
+                sha256: hash,
+            }),
+        };
+        std::fs::write(
+            temp.path().join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        let loaded = load_routing_strategy_from_dir(temp.path());
+        assert!(matches!(loaded, Ok(Some(ref s)) if s.l6.is_some()));
+
+        let mut tampered = policy_bytes;
+        tampered.push(b' ');
+        std::fs::write(temp.path().join("l6_cost_policy.json"), &tampered)?;
+        assert!(load_routing_strategy_from_dir(temp.path()).is_err());
+        Ok(())
     }
 
     #[test]

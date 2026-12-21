@@ -1070,11 +1070,14 @@ pub struct Engine {
     sheet_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
-/// Cached pre-built catalog index keyed by document `(opening, revision)` and
-/// the exact live `Arc<SourceCatalog>` identities.
+/// Cached pre-built catalog index keyed by document `(opening, revision)`,
+/// exact live `Arc<Project>` / `Arc<Drafts>` identities, and the exact live
+/// `Arc<SourceCatalog>` identities.
 struct CachedCatalogIndex {
     opening: u64,
     revision: u64,
+    project: std::sync::Weak<Project>,
+    drafts: std::sync::Weak<library::Drafts>,
     sources: Vec<std::sync::Weak<catalog::SourceCatalog>>,
     index: Arc<catalog::Index>,
 }
@@ -2058,7 +2061,7 @@ impl Engine {
             check_settings: self.check_settings,
             copper: self.copper.clone(),
             checked: self.checked.clone(),
-            catalog_cache: self.catalog_cache.clone(),
+            catalog_cache: Arc::default(),
             generators: self.generators.clone(),
             context: self.context.clone(),
             // Only the batch's end is committed here, and measured then.
@@ -2139,7 +2142,7 @@ impl Engine {
             check_settings: self.check_settings,
             copper: self.copper.clone(),
             checked: self.checked.clone(),
-            catalog_cache: self.catalog_cache.clone(),
+            catalog_cache: Arc::default(),
             rerouted: self.rerouted.clone(),
             generators: self.generators.clone(),
             context: self.context.clone(),
@@ -2807,16 +2810,22 @@ impl Engine {
         &self,
         sources: &[Arc<catalog::SourceCatalog>],
     ) -> Result<Arc<catalog::Index>> {
+        fn weak_matches<T>(weak: &std::sync::Weak<T>, arc: &Arc<T>) -> bool {
+            weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc))
+        }
+
         if let Ok(guard) = self.catalog_cache.lock()
             && let Some(cached) = guard.as_ref()
             && cached.opening == self.opening
             && cached.revision == self.revision
+            && weak_matches(&cached.project, &self.document.project)
+            && weak_matches(&cached.drafts, &self.document.drafts)
             && cached.sources.len() == sources.len()
             && cached
                 .sources
                 .iter()
                 .zip(sources)
-                .all(|(w, s)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(s)))
+                .all(|(w, s)| weak_matches(w, s))
         {
             return Ok(Arc::clone(&cached.index));
         }
@@ -2829,6 +2838,8 @@ impl Engine {
             *guard = Some(CachedCatalogIndex {
                 opening: self.opening,
                 revision: self.revision,
+                project: Arc::downgrade(&self.document.project),
+                drafts: Arc::downgrade(&self.document.drafts),
                 sources: sources.iter().map(Arc::downgrade).collect(),
                 index: Arc::clone(&built),
             });
@@ -3509,6 +3520,9 @@ impl Engine {
                 let was = std::mem::replace(&mut document.project, Arc::clone(&now));
                 taken.push((was, now));
             }
+        }
+        if let Ok(mut guard) = self.catalog_cache.lock() {
+            *guard = None;
         }
         self.room.forget();
     }

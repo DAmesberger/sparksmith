@@ -399,3 +399,484 @@ declare_findings! {
     LayoutDimensionLimit => ("layout.dimension_limit", Warning, None, "Dimension limit"),
     BoardInternal => ("board.internal", Warning, None, "Internal"),
 }
+
+/// Classification of a [`FindingCode`] for layout/autorouting DRC gates.
+///
+/// Exhaustively matched in [`FindingCode::drc_gate_class`] so every newly
+/// added finding code forces a compile-time decision instead of drifting
+/// across hand-written string lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrcGateClass {
+    /// Core copper, clearance, keepout, via, and hole DRC findings gated by
+    /// autoroute, repair, fanout, polish, tune, and copper-impact passes.
+    RoutingGate,
+    /// Additional signal-integrity and copper-quality findings gated by
+    /// polish/gloss (with [`FindingCode::PairGap`] also gated by pair tuning).
+    PolishQuality,
+    /// Connectivity finding tracked by copper-impact diffs alongside
+    /// [`Self::RoutingGate`] and [`FindingCode::BoardViaDangling`].
+    CopperImpactOnly,
+    /// Not a layout routing DRC gate finding.
+    Other,
+}
+
+impl FindingCode {
+    /// Exhaustive classification of every [`FindingCode`] for routing DRC gates.
+    pub const fn drc_gate_class(self) -> DrcGateClass {
+        match self {
+            // Core copper, clearance, outline, keepout, via, and hole DRC gates.
+            Self::BoardClearance
+            | Self::BoardOverlap
+            | Self::BoardOutsideOutline
+            | Self::BoardEdgeClearance
+            | Self::KeepoutTrack
+            | Self::KeepoutVia
+            | Self::BoardViaClass
+            | Self::BoardClassLayer
+            | Self::BoardHoleClearance
+            | Self::BoardHoleSpacing
+            | Self::BoardPadHoleClearance
+            | Self::BoardPadHoleSpacing
+            | Self::BoardViaDrillSize
+            | Self::BoardViaAnnularRing
+            | Self::BoardViaDrillClearance
+            | Self::BoardViaHoleSpacing
+            | Self::BoardViaAspectRatio
+            | Self::BoardViaInPadOpen
+            | Self::BoardViaSpan
+            | Self::BoardMicroviaStack => DrcGateClass::RoutingGate,
+
+            // Polish / gloss quality and signal-integrity gates.
+            Self::BoardViaDangling
+            | Self::BoardTrackDangling
+            | Self::BoardAcuteCopper
+            | Self::ReferencePlaneSplit
+            | Self::ReferencePlaneGap
+            | Self::ImpedanceMismatch
+            | Self::LengthMismatch
+            | Self::PairUncoupled
+            | Self::PairGap
+            | Self::PairSkew => DrcGateClass::PolishQuality,
+
+            // Tracked in copper-impact diffs only.
+            Self::BoardUnrouted => DrcGateClass::CopperImpactOnly,
+
+            // All other diagnostics (schematic/ERC/library/assembly/silkscreen/etc.).
+            Self::AssemblyBothChanged
+            | Self::AssemblyCycle
+            | Self::AssemblyExtentCycle
+            | Self::AssemblyMissing
+            | Self::AssemblyNewer
+            | Self::AssemblyOlderBoard
+            | Self::AssemblyReferenceInexact
+            | Self::AssemblyReferenceLost
+            | Self::AssemblyStale
+            | Self::AssemblyUnexportedFace
+            | Self::AssetMissing
+            | Self::BindingDuplicateFootprintLineage
+            | Self::BindingFootprintCount
+            | Self::BindingFootprintPackage
+            | Self::BindingFootprintUnbound
+            | Self::BindingMappingDuplicate
+            | Self::BindingMappingMissing
+            | Self::BindingMappingRetained
+            | Self::BindingMappingUnknown
+            | Self::BindingUnavailableDuplicate
+            | Self::BindingUnavailableRequired
+            | Self::BindingUnavailableUnknown
+            | Self::BlockRuleForbid
+            | Self::BlockRuleNote
+            | Self::BlockRuleUnmet
+            | Self::BlockSlotUnbound
+            | Self::BoardAntennaRecessed
+            | Self::BoardBodyOffPads
+            | Self::BoardCheckLimit
+            | Self::BoardCopperSliver
+            | Self::BoardCourtyardClearance
+            | Self::BoardCourtyardOverlap
+            | Self::BoardDrillNotMade
+            | Self::BoardDrillNotStated
+            | Self::BoardDrillSize
+            | Self::BoardFabChoiceFinish
+            | Self::BoardFabChoiceThickness
+            | Self::BoardFiducialCopper
+            | Self::BoardFiducialSilk
+            | Self::BoardFiducialsSymmetric
+            | Self::BoardFiducialsTooFew
+            | Self::BoardInternal
+            | Self::BoardLegendEdge
+            | Self::BoardLegendOutside
+            | Self::BoardMaskColourNotOffered
+            | Self::BoardMaskWeb
+            | Self::BoardNpthAnnularRing
+            | Self::BoardParamIdle
+            | Self::BoardProfileLayers
+            | Self::BoardPthAnnularRing
+            | Self::BoardReferenceInexact
+            | Self::BoardReferenceLost
+            | Self::BoardShapeCurve
+            | Self::BoardShapeEdge
+            | Self::BoardShapeHole
+            | Self::BoardShapeInvalid
+            | Self::BoardShapeOpen
+            | Self::BoardShapeOutline
+            | Self::BoardShapeRange
+            | Self::BoardShapeUnsolved
+            | Self::BoardSilkOverPad
+            | Self::BoardSketchEdit
+            | Self::BoardTextHeight
+            | Self::BoardTrackWidth
+            | Self::BoardUnplaced
+            | Self::BoardViaFillTold
+            | Self::ComponentDesignatorPrefix
+            | Self::ComponentDuplicateBindingLineage
+            | Self::ComponentDuplicateFieldLineage
+            | Self::ComponentDuplicateSymbolLineage
+            | Self::ComponentFieldDefaultInvalid
+            | Self::ComponentMappingMissing
+            | Self::ComponentMappingUnknown
+            | Self::ComponentNoImplementation
+            | Self::ComponentNoRepresentation
+            | Self::ComponentPinMissing
+            | Self::ComponentPinUnknown
+            | Self::ComponentTerminalCount
+            | Self::ComponentTerminalName
+            | Self::ComponentTextFieldUnknown
+            | Self::ComponentValueTemplate
+            | Self::ConfigFunctionUnresolved
+            | Self::ConfigPinOption
+            | Self::ConfigRequirementUnmet
+            | Self::ConfigRuleNote
+            | Self::ConfigRuleUnmet
+            | Self::DefinitionBaseInvalid
+            | Self::DefinitionBounds
+            | Self::DefinitionLocalIdInvalid
+            | Self::DefinitionLocalIdReused
+            | Self::DefinitionLocalIdUnallocated
+            | Self::DefinitionName
+            | Self::DefinitionNextLocalDecreased
+            | Self::DefinitionRevisionsExhausted
+            | Self::DefinitionStaleBase
+            | Self::ErcBusMemberInvalid
+            | Self::ErcBusUnconnected
+            | Self::ErcBusWidthMismatch
+            | Self::ErcDriverConflict
+            | Self::ErcFloatingOutputEnable
+            | Self::ErcGlobalLabelSingle
+            | Self::ErcHarnessMismatch
+            | Self::ErcHierarchyMismatch
+            | Self::ErcInputOnlyNet
+            | Self::ErcLabelConflict
+            | Self::ErcLabelUnconnected
+            | Self::ErcOpenDrainContention
+            | Self::ErcOpenSourceContention
+            | Self::ErcPowerOutputConflict
+            | Self::ErcPowerPortUndriven
+            | Self::ErcUncheckedTerminal
+            | Self::ErcUndrivenPowerInput
+            | Self::ErcWireEndFree
+            | Self::FieldChoiceLabel
+            | Self::FieldDefaultInvalid
+            | Self::FieldRequiredStage
+            | Self::FieldValueType
+            | Self::FillBoardEdge
+            | Self::FillClearance
+            | Self::FillClearanceUnlisted
+            | Self::FillEmpty
+            | Self::FillIslandUnconnected
+            | Self::FillNetMissing
+            | Self::FillOverlap
+            | Self::FillSpokesRemoved
+            | Self::FillStale
+            | Self::FootprintAnchorMissing
+            | Self::FootprintApertureDuplicate
+            | Self::FootprintArray
+            | Self::FootprintCourtyardMissing
+            | Self::FootprintCourtyardOpen
+            | Self::FootprintDatum
+            | Self::FootprintDrag
+            | Self::FootprintEvaluatorRev
+            | Self::FootprintFlipped
+            | Self::FootprintGraphic
+            | Self::FootprintHoleKind
+            | Self::FootprintHoleOutsideLand
+            | Self::FootprintHoleShape
+            | Self::FootprintHoleUnclassified
+            | Self::FootprintInternal
+            | Self::FootprintKeepoutOpen
+            | Self::FootprintMaskWeb
+            | Self::FootprintOrientation
+            | Self::FootprintOverConstrained
+            | Self::FootprintOverrideOrphaned
+            | Self::FootprintOwnedCurve
+            | Self::FootprintPadCount
+            | Self::FootprintPadNumber
+            | Self::FootprintPadOutsideCourtyard
+            | Self::FootprintPadOverlap
+            | Self::FootprintPadShape
+            | Self::FootprintPadShapeUnclassified
+            | Self::FootprintPadSide
+            | Self::FootprintPadSize
+            | Self::FootprintPadTerminalUnknown
+            | Self::FootprintParamDuplicate
+            | Self::FootprintParamExpr
+            | Self::FootprintParamName
+            | Self::FootprintParamReserved
+            | Self::FootprintPasteWindow
+            | Self::FootprintPasteWindowOutsidePad
+            | Self::FootprintPasteWindowShape
+            | Self::FootprintPolarityMarkerUnknown
+            | Self::FootprintPolarityMissing
+            | Self::FootprintPolarityPadUnknown
+            | Self::FootprintSilkOverPad
+            | Self::FootprintSilkWidth
+            | Self::FootprintSketchEdit
+            | Self::FootprintSketchUnsupported
+            | Self::FootprintSolveFailed
+            | Self::FootprintSourcePadUnknown
+            | Self::FootprintTerminalForbidden
+            | Self::FootprintTerminalRequired
+            | Self::FootprintTerminalWithoutPad
+            | Self::FootprintTextHeight
+            | Self::FootprintTooLarge
+            | Self::FootprintUnderConstrained
+            | Self::FootprintUnresolvedKey
+            | Self::FunctionCombination
+            | Self::FunctionConstraintKey
+            | Self::FunctionCount
+            | Self::FunctionDefaultConflict
+            | Self::FunctionDesignDefault
+            | Self::FunctionDriveUnspecified
+            | Self::FunctionGpio
+            | Self::FunctionLabel
+            | Self::FunctionMux
+            | Self::FunctionMuxTable
+            | Self::FunctionOutputEnable
+            | Self::FunctionPinOption
+            | Self::FunctionResourceUnknown
+            | Self::GraphicDegenerate
+            | Self::GraphicFillBody
+            | Self::GraphicFillOpen
+            | Self::GraphicInvisible
+            | Self::GraphicPolygonSelfIntersecting
+            | Self::GraphicRadiusTooLarge
+            | Self::ImpedanceNoTolerance
+            | Self::ImpedanceUncoupled
+            | Self::ImportBoardJoinsNets
+            | Self::ImportBoardSplitsNet
+            | Self::InstanceCheckFailed
+            | Self::InstanceFieldRequired
+            | Self::InstanceNoConnectConnected
+            | Self::InstanceNoPhysicalChoice
+            | Self::InstanceRequiredTerminalNoConnect
+            | Self::InstanceTerminalUnaccounted
+            | Self::InstanceUnitUnplaced
+            | Self::InstanceUnmappedPad
+            | Self::InterfaceDatumInexact
+            | Self::InterfaceDatumLost
+            | Self::InterfaceUnpublished
+            | Self::KeepoutFill
+            | Self::KeepoutPad
+            | Self::LayoutDimension
+            | Self::LayoutDimensionConflict
+            | Self::LayoutDimensionLimit
+            | Self::LibraryAdvisory
+            | Self::LibrarySourceModified
+            | Self::LibraryUpdateAvailable
+            | Self::LibraryYanked
+            | Self::MarkingArtwork
+            | Self::MarkingDoesNotFit
+            | Self::MarkingOverlap
+            | Self::MarkingTemplate
+            | Self::MarkingUnrepresentable
+            | Self::ModelAsset
+            | Self::ModelBodyUnmapped
+            | Self::ModelBounds
+            | Self::ModelLeads
+            | Self::ModelLicence
+            | Self::PackageBodyBelowBoard
+            | Self::PackageChipTerminals
+            | Self::PackageDatum
+            | Self::PackageDesignation
+            | Self::PackageEnvelope
+            | Self::PackageLeadOffLand
+            | Self::PackageLeadUnseated
+            | Self::PackageLeads
+            | Self::PackagePort
+            | Self::PackageTerminalCount
+            | Self::PackageTerminalsUnmatched
+            | Self::PackageRowAlias
+            | Self::PackageRowGenerator
+            | Self::PackageRowProvenance
+            | Self::PartBindingMismatch
+            | Self::PartBindingUnlisted
+            | Self::PartComponentMismatch
+            | Self::PartHash
+            | Self::PartIdentity
+            | Self::PartLink
+            | Self::PartNewerComponent
+            | Self::PartOfferText
+            | Self::PartProvenanceBasis
+            | Self::PartReferenceText
+            | Self::PartSpecDuplicate
+            | Self::PartSpecField
+            | Self::PartSpecFieldMismatch
+            | Self::PartSpecMeaning
+            | Self::PartSpecMismatch
+            | Self::PartSpecUncomparable
+            | Self::PartSpecUnrated
+            | Self::PartSpecValue
+            | Self::PartStaleComponent
+            | Self::PartFileModel
+            | Self::PartFileValues
+            | Self::PinoutSplitTerminal
+            | Self::PinoutUncertain
+            | Self::PinoutUnreviewed
+            | Self::PurchasingNoPart
+            | Self::QuantityKindDefaultUnit
+            | Self::QuantityKindUnits
+            | Self::ReferenceMissing
+            | Self::ReferenceOwnerMismatch
+            | Self::ResourceKind
+            | Self::ResourceLabel
+            | Self::ResourceRoleCapacity
+            | Self::ResourceRoleCount
+            | Self::ResourceRoleLabel
+            | Self::ResourceSignal
+            | Self::RuleBounds
+            | Self::RuleBudget
+            | Self::RuleDefaultConflict
+            | Self::RuleReference
+            | Self::RuleRuntime
+            | Self::RuleScript
+            | Self::SymbolFieldMissing
+            | Self::SymbolGridSheet
+            | Self::SymbolPinDuplicate
+            | Self::SymbolPinOffGrid
+            | Self::SymbolUnitCount
+            | Self::SymbolUnitEmpty
+            | Self::SymbolUnitLabel
+            | Self::TextContentKind
+            | Self::TextEmpty
+            | Self::TextTooLong
+            | Self::TieAssembly
+            | Self::TieBody
+            | Self::TieBridge
+            | Self::TieBridgeContact
+            | Self::TieBridgeLands
+            | Self::TieCurrentExceeded
+            | Self::TieCurrentUnchecked
+            | Self::TieEnds
+            | Self::TieKelvinOffAnchor
+            | Self::TieLoop
+            | Self::TieOtherBridge
+            | Self::TiePackage
+            | Self::TieSameNet
+            | Self::TieSecondJoin
+            | Self::TieStarPoints
+            | Self::TieUnownedBridge
+            | Self::VariantSubstituteUnfit
+            | Self::VariantSubstituteUnmet
+            | Self::VariantSubstituteUnreviewed => DrcGateClass::Other,
+        }
+    }
+
+    /// True for core copper, clearance, keepout, via, and hole DRC findings
+    /// gated by autoroute, repair, fanout, polish, tune, and copper-impact.
+    pub const fn is_routing_gate(self) -> bool {
+        matches!(self.drc_gate_class(), DrcGateClass::RoutingGate)
+    }
+
+    /// True for findings gated by polish/gloss (all routing gates plus SI and
+    /// dangling/acute copper quality checks).
+    pub const fn is_polish_gate(self) -> bool {
+        matches!(
+            self.drc_gate_class(),
+            DrcGateClass::RoutingGate | DrcGateClass::PolishQuality
+        )
+    }
+
+    /// True for findings gated by differential-pair and length tuning.
+    pub const fn is_tune_gate(self) -> bool {
+        self.is_routing_gate() || matches!(self, Self::PairGap)
+    }
+
+    /// True for copper DRC findings tracked by interface copper-impact diffs.
+    pub const fn is_copper_impact_drc(self) -> bool {
+        self.is_routing_gate() || matches!(self, Self::BoardUnrouted | Self::BoardViaDangling)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_drc_gate_code_exists_in_registry_and_excludes_bogus_names() {
+        let routing: Vec<FindingCode> = FindingCode::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.is_routing_gate())
+            .collect();
+        let polish: Vec<FindingCode> = FindingCode::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.is_polish_gate())
+            .collect();
+        let tune: Vec<FindingCode> = FindingCode::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.is_tune_gate())
+            .collect();
+        let impact: Vec<FindingCode> = FindingCode::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.is_copper_impact_drc())
+            .collect();
+
+        assert!(!routing.is_empty());
+        for code in routing
+            .iter()
+            .chain(&polish)
+            .chain(&tune)
+            .chain(&impact)
+        {
+            assert!(
+                KNOWN_CODES.contains(&code.as_str()),
+                "gate code {} missing from KNOWN_CODES",
+                code.as_str()
+            );
+            assert_eq!(FindingCode::from_str(code.as_str()).ok(), Some(*code));
+        }
+
+        // Previously missing hole/via/class codes are now consistently gated.
+        for required in [
+            FindingCode::BoardHoleClearance,
+            FindingCode::BoardHoleSpacing,
+            FindingCode::BoardPadHoleClearance,
+            FindingCode::BoardPadHoleSpacing,
+            FindingCode::BoardViaDrillSize,
+            FindingCode::BoardViaAnnularRing,
+            FindingCode::BoardViaDrillClearance,
+            FindingCode::BoardViaHoleSpacing,
+            FindingCode::BoardViaAspectRatio,
+            FindingCode::BoardViaInPadOpen,
+            FindingCode::BoardViaSpan,
+            FindingCode::BoardMicroviaStack,
+            FindingCode::BoardViaClass,
+            FindingCode::BoardClassLayer,
+        ] {
+            assert!(required.is_routing_gate(), "{required} must be routing gate");
+            assert!(required.is_polish_gate(), "{required} must be polish gate");
+            assert!(required.is_tune_gate(), "{required} must be tune gate");
+            assert!(
+                required.is_copper_impact_drc(),
+                "{required} must be copper-impact DRC"
+            );
+        }
+
+        // Non-existent legacy string names from the old fanout list cannot resolve.
+        assert!(FindingCode::from_str("board.via_drill").is_err());
+        assert!(FindingCode::from_str("board.via_annular").is_err());
+    }
+}

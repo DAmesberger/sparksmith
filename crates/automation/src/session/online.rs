@@ -388,7 +388,7 @@ impl Session {
                         "id": r.id,
                         "review": r.review_label(),
                     })).collect::<Vec<_>>(),
-                    "place": "act library.place_from_folder {library, lineage} (the entry's source library and source_lineage)",
+                    "place": "apply library.place_from_folder {expected_revision, library, lineage, position} (the entry's source library and source_lineage)",
                 });
                 if let Some(iq) = interpreted_query {
                     online_meta["interpreted_query"] = json!(iq);
@@ -624,6 +624,17 @@ mod tests {
         assert_eq!(
             found["result"]["online"]["entries"][0]["review"],
             "not reviewed"
+        );
+        let place_hint = found["result"]["online"]["place"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            place_hint.starts_with("apply library.place_from_folder"),
+            "online place hint must use apply (edit op), got: {place_hint}"
+        );
+        assert!(
+            place_hint.contains("position") && place_hint.contains("expected_revision"),
+            "online place hint must include required position and expected_revision: {place_hint}"
         );
         let revision = session.engine().revision();
         let placed = call(

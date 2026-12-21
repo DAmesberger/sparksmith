@@ -391,22 +391,6 @@ fn changed_copper(prev: &Project, curr: &Project) -> (BTreeSet<Id>, BTreeSet<Id>
     (changed_nets, changed_track_ids)
 }
 
-fn is_copper_drc_code(code: &str) -> bool {
-    matches!(
-        code,
-        "board.unrouted"
-            | "board.clearance"
-            | "board.overlap"
-            | "board.outside_outline"
-            | "board.edge_clearance"
-            | "keepout.track"
-            | "keepout.via"
-            | "board.via_class"
-            | "board.class_layer"
-            | "board.via_dangling"
-    )
-}
-
 struct CopperFindingRow {
     code: String,
     message: String,
@@ -423,7 +407,7 @@ fn copper_findings_with_nets(project: &Project) -> Vec<CopperFindingRow> {
 
     let mut out = Vec::new();
     for finding in layout::checks(project, &Default::default()) {
-        if !is_copper_drc_code(finding.code.as_str()) {
+        if !finding.code.is_copper_impact_drc() {
             continue;
         }
         let mut nets = BTreeSet::new();

@@ -371,7 +371,7 @@ pub fn run_bench(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let strategy = RoutingStrategy::load_from_dir(&models_dir)?;
+    let strategy = sparksmith_io::shipped::load_routing_strategy_from_dir(&models_dir)?;
     let models_loaded = strategy.is_some();
     let cases = collect_cases(boards, seed, include_examples, &real_boards)?;
     let profile = load_routing_profile()?;
