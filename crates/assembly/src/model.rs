@@ -342,6 +342,51 @@ impl AssemblySpec {
     pub fn connection(&self, id: &str) -> Option<&AssemblyConnection> {
         self.connections.iter().find(|c| c.id() == id)
     }
+
+    /// Look up a net bridge by id.
+    pub fn net_bridge(&self, id: &str) -> Option<&NetBridge> {
+        self.net_bridges.iter().find(|b| b.id == id)
+    }
+
+    /// Allocate the lowest unused positive integer mate ID (`"{prefix}1"`, `"{prefix}2"`, ...).
+    pub fn next_mate_id(&self, prefix: &str) -> String {
+        next_unused_id(prefix, self.mates.iter().map(|m| m.id.as_str()))
+    }
+
+    /// Allocate the lowest unused positive integer connection ID (`"{prefix}1"`, `"{prefix}2"`, ...).
+    pub fn next_connection_id(&self, prefix: &str) -> String {
+        next_unused_id(prefix, self.connections.iter().map(AssemblyConnection::id))
+    }
+
+    /// Allocate the lowest unused positive integer net bridge ID (`"{prefix}1"`, `"{prefix}2"`, ...).
+    pub fn next_bridge_id(&self, prefix: &str) -> String {
+        next_unused_id(prefix, self.net_bridges.iter().map(|b| b.id.as_str()))
+    }
+
+    /// Allocate the lowest unused positive integer ID (`"{prefix}1"`, `"{prefix}2"`, ...)
+    /// across mates, connections, and net bridges.
+    pub fn next_id(&self, prefix: &str) -> String {
+        next_unused_id(
+            prefix,
+            self.mates
+                .iter()
+                .map(|m| m.id.as_str())
+                .chain(self.connections.iter().map(AssemblyConnection::id))
+                .chain(self.net_bridges.iter().map(|b| b.id.as_str())),
+        )
+    }
+}
+
+fn next_unused_id<'a>(prefix: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
+    let used: BTreeSet<&'a str> = existing.into_iter().collect();
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{prefix}{n}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
 }
 
 /// Rigid 3D pose in assembly coordinates: translation in integer nm and
@@ -1605,4 +1650,106 @@ fn check_board_ref(field: &str, board_id: &str, board_ids: &BTreeSet<&str>) -> R
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> AssemblySpec {
+        AssemblySpec::new(
+            "test-asm",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "ui".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: Some("ui".into()),
+                    project_path: None,
+                    grounded: false,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        )
+    }
+
+    fn dummy_mate(id: &str) -> AssemblyMate {
+        AssemblyMate {
+            id: id.into(),
+            port_a: PortRef::component("main", "J1", "mating"),
+            port_b: PortRef::component("ui", "J1", "mating"),
+            kind: MateKind::Rigid,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: Nm::ZERO,
+            suppressed: false,
+        }
+    }
+
+    #[test]
+    fn next_id_allocates_lowest_unused_after_deletion() {
+        let mut spec = sample_spec();
+        assert_eq!(spec.next_mate_id("mate_"), "mate_1");
+
+        spec.mates.push(dummy_mate("mate_1"));
+        spec.mates.push(dummy_mate("mate_2"));
+        assert_eq!(spec.next_mate_id("mate_"), "mate_3");
+
+        // Deleting mate_1 must allocate mate_1 (never colliding with mate_2).
+        spec.mates.retain(|m| m.id != "mate_1");
+        assert_eq!(spec.next_mate_id("mate_"), "mate_1");
+
+        // Deleting mate_2 from [mate_1, mate_2, mate_3] must allocate mate_2.
+        spec.mates.push(dummy_mate("mate_1"));
+        spec.mates.push(dummy_mate("mate_3"));
+        spec.mates.retain(|m| m.id != "mate_2");
+        assert_eq!(spec.next_mate_id("mate_"), "mate_2");
+
+        // Connections & bridges allocate lowest unused per kind.
+        spec.connections.push(AssemblyConnection::DirectMate {
+            id: "b2b_2".into(),
+            port_a: PortRef::component("main", "J1", "mating"),
+            port_b: PortRef::component("ui", "J1", "mating"),
+            pin_map: PinMapMode::OneToOne,
+            isolated: false,
+        });
+        assert_eq!(spec.next_connection_id("b2b_"), "b2b_1");
+
+        spec.net_bridges.push(NetBridge {
+            id: "bridge_2".into(),
+            connection_id: None,
+            board_a: "main".into(),
+            net_a: "A".into(),
+            board_b: "ui".into(),
+            net_b: "B".into(),
+            purpose: NetBridgePurpose::SignalAlias,
+            note: None,
+        });
+        assert_eq!(spec.next_bridge_id("bridge_"), "bridge_1");
+
+        // Cross-collection `next_id` avoids collisions across all three lists.
+        spec.mates.push(dummy_mate("item_1"));
+        spec.connections.push(AssemblyConnection::DirectMate {
+            id: "item_2".into(),
+            port_a: PortRef::component("main", "J1", "mating"),
+            port_b: PortRef::component("ui", "J1", "mating"),
+            pin_map: PinMapMode::OneToOne,
+            isolated: false,
+        });
+        assert_eq!(spec.next_id("item_"), "item_3");
+    }
 }

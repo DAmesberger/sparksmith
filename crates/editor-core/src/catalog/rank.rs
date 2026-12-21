@@ -402,25 +402,25 @@ impl RankIndex {
     /// Fuzzy MPN match using compact alphanumeric trigrams + bounded
     /// Damerau-Levenshtein (`"AP2112K32"` -> `"ap2112k33trg1"`).
     pub(super) fn fuzzy_mpn_matches(&self, compact_query: &str) -> Vec<String> {
-        if compact_query.len() < 5
+        let query_chars = compact_query.chars().count();
+        if query_chars < 5
             || !(compact_query.bytes().any(|b| b.is_ascii_digit())
                 && compact_query.bytes().any(|b| b.is_ascii_alphabetic()))
         {
             return Vec::new();
         }
-        let max_dist = if compact_query.len() >= 7 { 2 } else { 1 };
+        let max_dist = if query_chars >= 7 { 2 } else { 1 };
         let candidates = trigram_candidates(compact_query, &self.mpn_trigrams, &self.mpn_vocab, 48);
         let mut out = Vec::new();
         for cand in candidates {
-            // Compare against the prefix of `cand` of length `compact_query.len()`
+            // Compare against the prefix of `cand` of length `query_chars` characters
             // as well as the full compact MPN, so `"AP2112K32"` matches `"ap2112k33trg1"`.
-            let prefix_match = cand.len() >= compact_query.len()
-                && damerau_levenshtein_bounded(
-                    compact_query,
-                    &cand[..compact_query.len()],
-                    max_dist,
-                )
-                .is_some();
+            let prefix_match = cand
+                .char_indices()
+                .nth(query_chars)
+                .is_some_and(|(end, _)| {
+                    damerau_levenshtein_bounded(compact_query, &cand[..end], max_dist).is_some()
+                });
             let full_match = damerau_levenshtein_bounded(compact_query, cand, max_dist).is_some();
             if prefix_match || full_match {
                 out.push(cand.to_owned());
@@ -761,5 +761,71 @@ pub(super) fn combine_tiers(
         (Some(t), None) => t,
         (None, Some(v)) => v,
         (None, None) => MatchTier::Filter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Badges, Source};
+    use crate::ids::{DefinitionId, DefinitionKind, Revision};
+
+    fn test_entry(id: u64, name: &str, mpn: Option<&str>) -> CatalogEntry {
+        CatalogEntry {
+            source: Source::Project,
+            kind: DefinitionKind::Part,
+            lineage: DefinitionId(id),
+            revision: Some(Revision(1)),
+            name: name.to_owned(),
+            description: String::new(),
+            draft: false,
+            fields: Vec::new(),
+            packages: Vec::new(),
+            badges: Badges::default(),
+            used: 0,
+            manufacturer: None,
+            mpn: mpn.map(str::to_owned),
+            implements: None,
+            source_lineage: None,
+            update: None,
+            origin: None,
+            shapes: Vec::new(),
+            generated: None,
+            takes: Vec::new(),
+            recipe: None,
+            fits: Vec::new(),
+            reference_blocks: Vec::new(),
+            advisory: None,
+        }
+    }
+
+    #[test]
+    fn fuzzy_mpn_matches_handles_multibyte_utf8_without_panicking() {
+        let entries = vec![
+            test_entry(1, "STM32F4µC", Some("STM32F4µC")),
+            test_entry(2, "R100Ω0603", Some("R100Ω0603")),
+            test_entry(3, "C10µF16V", Some("C10µF16V")),
+            test_entry(4, "IC-Café123", Some("IC-Café123")),
+            test_entry(5, "AP2112K-3.3TRG1", Some("AP2112K-3.3TRG1")),
+        ];
+        let index = RankIndex::build(&entries);
+
+        // Byte index 8 lands inside 'µ' of "stm32f4µc" (10 bytes, 9 chars).
+        let hits = index.fuzzy_mpn_matches("stm32f41");
+        assert!(
+            hits.iter().any(|h| h == "stm32f4µc"),
+            "expected fuzzy MPN hit for stm32f4µc, got {hits:?}"
+        );
+
+        let _ = index.fuzzy_mpn_matches("r100x0603");
+        let _ = index.fuzzy_mpn_matches("c10uf16v");
+        let _ = index.fuzzy_mpn_matches("iccafe12");
+
+        // Standard ASCII prefix fuzzy match still works.
+        let ascii_hits = index.fuzzy_mpn_matches("ap2112k32");
+        assert!(
+            ascii_hits.iter().any(|h| h == "ap2112k33trg1"),
+            "expected ASCII fuzzy MPN hit, got {ascii_hits:?}"
+        );
     }
 }

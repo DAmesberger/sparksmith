@@ -578,3 +578,167 @@ fn multiboard_assembly_ports_mate_connect_bridge_and_check_roundtrip() -> Fallib
     assert!(val["nets"].as_u64().is_some_and(|n| n >= 1));
     Ok(())
 }
+
+#[test]
+fn auto_generated_assembly_ids_never_overwrite_existing_items_after_deletion() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (container_path, main_ref, ui_ref) = write_two_board_container(dir.path())?;
+
+    let mut session = Session::default();
+    session.set_shipped(sparksmith_io::shipped::ShippedLibrary::for_checkout()?);
+    let grant = Grant::new(Mode::AllowAll, [dir.path().to_path_buf()]);
+    let tools = Tools::new(session, grant)?;
+
+    let (failed, opened) = tools.call(
+        ACT,
+        json!({
+            "name": "project.open",
+            "params": {"expected_revision": 0, "path": container_path.display().to_string()},
+        }),
+    );
+    assert!(!failed, "project.open failed: {opened}");
+    let project = opened["project"]
+        .as_str()
+        .ok_or("project.open must return handle")?
+        .to_owned();
+
+    let main_hdr = format!("main:{main_ref}:hdr");
+    let ui_hdr = format!("ui:{ui_ref}:hdr");
+
+    // Seed existing items whose IDs are `mate_2`, `b2b_2`, `bridge_2` (as if `*_1` was deleted
+    // from `[mate_1, mate_2]`, `[b2b_1, b2b_2]`, `[bridge_1, bridge_2]`).
+    let (failed, m2) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.mate",
+            "params": {
+                "id": "mate_2",
+                "from": main_hdr,
+                "to": ui_hdr,
+                "kind": {"type": "rigid"},
+                "offset_nm": 1_000_000,
+            },
+        }),
+    );
+    assert!(!failed, "seed mate_2 failed: {m2}");
+    assert_eq!(m2["mate_count"], 1);
+
+    let (failed, c2) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.connect",
+            "params": {
+                "id": "b2b_2",
+                "from": main_hdr,
+                "to": ui_hdr,
+                "kind": "direct_mate",
+                "pin_map": {"mode": "one_to_one"},
+            },
+        }),
+    );
+    assert!(!failed, "seed b2b_2 failed: {c2}");
+    assert_eq!(c2["connection_count"], 1);
+
+    let (failed, b2) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.bridge_net",
+            "params": {
+                "id": "bridge_2",
+                "board_a": "main",
+                "net_a": "SPI_MOSI",
+                "board_b": "ui",
+                "net_b": "LCD_DIN",
+                "purpose": "signal_alias",
+                "note": "keep bridge_2",
+            },
+        }),
+    );
+    assert!(!failed, "seed bridge_2 failed: {b2}");
+    assert_eq!(b2["net_bridge_count"], 1);
+
+    // Now add a new mate/connection/bridge WITHOUT an explicit id.
+    // Previously `len + 1 == 2` collided with `*_2` and silently overwrote it!
+    let (failed, m_auto) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.mate",
+            "params": {
+                "from": main_hdr,
+                "to": ui_hdr,
+                "kind": {"type": "rigid"},
+                "suppressed": true,
+            },
+        }),
+    );
+    assert!(!failed, "auto-id assembly.mate failed: {m_auto}");
+    assert_eq!(m_auto["mate_count"], 2, "must not overwrite mate_2: {m_auto}");
+    assert_eq!(m_auto["mate"]["id"], "mate_1");
+
+    let (failed, c_auto) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.connect",
+            "params": {
+                "from": main_hdr,
+                "to": ui_hdr,
+                "kind": "direct_mate",
+                "pin_map": {"mode": "one_to_one"},
+            },
+        }),
+    );
+    assert!(!failed, "auto-id assembly.connect failed: {c_auto}");
+    assert_eq!(
+        c_auto["connection_count"], 2,
+        "must not overwrite b2b_2: {c_auto}"
+    );
+    assert_eq!(c_auto["connection"]["id"], "b2b_1");
+
+    let (failed, b_auto) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.bridge_net",
+            "params": {
+                "board_a": "main",
+                "net_a": "SPI_MOSI",
+                "board_b": "ui",
+                "net_b": "LCD_DIN",
+                "purpose": "signal_alias",
+            },
+        }),
+    );
+    assert!(!failed, "auto-id assembly.bridge_net failed: {b_auto}");
+    assert_eq!(
+        b_auto["net_bridge_count"], 2,
+        "must not overwrite bridge_2: {b_auto}"
+    );
+    assert_eq!(b_auto["net_bridge"]["id"], "bridge_1");
+
+    // Explicit id update still replaces only the explicitly named item (leaving mate_1 intact).
+    let (failed, m2_upd) = tools.call(
+        ACT,
+        json!({
+            "project": project,
+            "name": "assembly.mate",
+            "params": {
+                "id": "mate_2",
+                "from": main_hdr,
+                "to": ui_hdr,
+                "kind": {"type": "rigid"},
+                "offset_nm": 2_000_000,
+            },
+        }),
+    );
+    assert!(!failed, "explicit update of mate_2 failed: {m2_upd}");
+    assert_eq!(m2_upd["mate_count"], 2);
+    assert_eq!(m2_upd["mate"]["id"], "mate_2");
+    assert_eq!(m2_upd["mate"]["offset_nm"], 2_000_000);
+
+    Ok(())
+}
