@@ -371,6 +371,13 @@ pub struct ProjectAiPreferences {
     pub can_edit: bool,
 }
 
+/// `PUT /v1/account/ai/preferences` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAccountAiPreferences {
+    pub ai_mode: AiPrivacyMode,
+}
+
 /// `PUT /v1/projects/{publisher}/{project}/ai/preferences` request (1.8).
 ///
 /// Serializes `None` as `"ai_mode": null` (inherit account preference), and
@@ -401,7 +408,7 @@ where
 
 #[cfg(test)]
 mod privacy_label_tests {
-    use super::AiPrivacyMode;
+    use super::{AiPrivacyMode, UpdateAccountAiPreferences};
 
     #[test]
     fn privacy_mode_display_labels_are_canonical_and_wire_strings_unchanged()
@@ -422,6 +429,28 @@ mod privacy_label_tests {
             let decoded: AiPrivacyMode = serde_json::from_str(&encoded)?;
             assert_eq!(decoded, mode);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn update_account_ai_preferences_serializes_only_ai_mode_and_rejects_unknown_fields()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (mode, expected_json) in [
+            (AiPrivacyMode::EuSovereign, r#"{"ai_mode":"eu-sovereign"}"#),
+            (AiPrivacyMode::EuHybrid, r#"{"ai_mode":"eu-hybrid"}"#),
+            (AiPrivacyMode::Frontier, r#"{"ai_mode":"frontier"}"#),
+        ] {
+            let body = UpdateAccountAiPreferences { ai_mode: mode };
+            let encoded = serde_json::to_string(&body)?;
+            assert_eq!(encoded, expected_json);
+            let decoded: UpdateAccountAiPreferences = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, body);
+        }
+        // Hub rejects unknown fields like `allowed_modes` or `plan_locked_sovereign`.
+        let with_allowed = r#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign"]}"#;
+        assert!(serde_json::from_str::<UpdateAccountAiPreferences>(with_allowed).is_err());
+        let with_lock = r#"{"ai_mode":"eu-hybrid","plan_locked_sovereign":false}"#;
+        assert!(serde_json::from_str::<UpdateAccountAiPreferences>(with_lock).is_err());
         Ok(())
     }
 }

@@ -2276,8 +2276,9 @@ impl App {
             .unwrap_or_else(|| DesignPhase::infer_from_context(&context_summary));
         self.assistant.conversation.active_phase = Some(inferred_phase);
         config.initial_phase = Some(inferred_phase);
-        config.ai_mode = Some(self.assistant.conversation.ai_privacy_mode);
-        config.hub_project = self.assistant.conversation.hub_project.clone();
+        let (effective_ai_mode, effective_hub_project) = self.effective_ai_request_policy();
+        config.ai_mode = Some(effective_ai_mode);
+        config.hub_project = effective_hub_project;
         let prev_undone = self.assistant.conversation.harness_turn > 0
             && (self.assistant.conversation.last_turn_undone
                 || self
@@ -2513,10 +2514,11 @@ impl App {
                 .online()
                 .map(|o| self.generators.online.source(o.client()))
         });
+        let (effective_ai_mode, effective_hub_project) = self.effective_ai_request_policy();
         let start = worker::QuickAskStart {
             profile: choice.model.profile,
-            ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
-            hub_project: self.assistant.conversation.hub_project.clone(),
+            ai_mode: Some(effective_ai_mode),
+            hub_project: effective_hub_project,
             engine_snapshot: self.engine.fork(),
             sources: Some(quick_ask_sources),
             online: quick_ask_online,
@@ -2572,10 +2574,11 @@ impl App {
 
         let wake_ctx = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        let (effective_ai_mode, effective_hub_project) = self.effective_ai_request_policy();
         let start = worker::QuickAskStart {
             profile: choice.model.profile,
-            ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
-            hub_project: self.assistant.conversation.hub_project.clone(),
+            ai_mode: Some(effective_ai_mode),
+            hub_project: effective_hub_project,
             engine_snapshot: self.engine.fork(),
             sources: None,
             online: None,

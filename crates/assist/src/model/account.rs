@@ -116,34 +116,43 @@ pub fn format_eur(neur: i64) -> String {
 /// keep their existing wording.
 pub fn explain_ai_error(status: u16, code: Option<&str>, server_message: &str) -> Option<String> {
     let clean = server_message.trim();
+    let credit_message = || {
+        if clean.is_empty() {
+            "Not enough Sparksmith AI credit for this request. Add credit on your account page, or switch to another provider in Settings › AI."
+                .to_owned()
+        } else {
+            format!(
+                "{clean} Add credit on your account page, or switch to another provider in Settings › AI."
+            )
+        }
+    };
     match code {
         Some(codes::AI_NOT_SIGNED_IN) => Some(
             "Sign in to your Sparksmith account in Settings › Libraries to use built-in AI."
                 .to_owned(),
         ),
-        Some(codes::AI_NO_CREDIT) => Some(
-            "Your Sparksmith AI credit balance is €0.00. Add credit on your account page, or switch to another provider in Settings › AI."
-                .to_owned(),
-        ),
+        Some(codes::AI_NO_CREDIT) => Some(credit_message()),
         Some(codes::AI_PLAN) => {
             Some("Your Sparksmith account plan does not include built-in AI.".to_owned())
         }
+        Some(codes::AI_PLAN_MODE_LOCKED) => Some(if clean.is_empty() {
+            "Your Sparksmith account plan locks built-in AI to EU Sovereign.".to_owned()
+        } else {
+            clean.to_owned()
+        }),
         Some(codes::ACCOUNT_SUSPENDED) => Some(if clean.is_empty() {
             "Your Sparksmith account is suspended and cannot use built-in AI.".to_owned()
         } else {
             format!("Your Sparksmith account is suspended: {clean}")
         }),
-        Some(codes::AI_UNAVAILABLE | "ai.upstream") => Some(
+        Some(codes::AI_UNAVAILABLE | codes::AI_UPSTREAM | codes::AI_UPSTREAM_CREDITS) => Some(
             "Sparksmith AI is temporarily unavailable; nothing was charged. Try again shortly."
                 .to_owned(),
         ),
         Some(codes::RATE_LIMITED) if status == 429 => {
             Some("Sparksmith AI is temporarily busy. Try again shortly.".to_owned())
         }
-        _ if status == 402 => Some(
-            "Your Sparksmith AI credit balance is €0.00. Add credit on your account page, or switch to another provider in Settings › AI."
-                .to_owned(),
-        ),
+        _ if status == 402 => Some(credit_message()),
         _ => None,
     }
 }
@@ -268,10 +277,13 @@ pub fn update_ai_preferences(
     let agents = Agents::new(endpoint.is_loopback());
     let bearer = format!("Bearer {}", token.expose());
     let token_clean = token.clone();
-    let payload = AccountAiPreferences {
-        ai_mode,
-        plan_locked_sovereign: false,
-        allowed_modes: Vec::new(),
+    let contract_mode = match ai_mode {
+        AiPrivacyMode::EuSovereign => sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign,
+        AiPrivacyMode::EuHybrid => sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
+        AiPrivacyMode::Frontier => sparksmith_hub_contract::ai::AiPrivacyMode::Frontier,
+    };
+    let payload = sparksmith_hub_contract::ai::UpdateAccountAiPreferences {
+        ai_mode: contract_mode,
     };
     let running = agents
         .start(move |agent, said| {
@@ -740,12 +752,55 @@ mod tests {
                 .to_ascii_lowercase()
                 .starts_with("put /v1/account/ai/preferences ")
         );
+        let put_body_sent = seen[1]
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.trim())
+            .unwrap_or_default();
+        let put_json_val: serde_json::Value = serde_json::from_str(put_body_sent)?;
+        assert_eq!(put_json_val, json!({"ai_mode": "frontier"}));
+        let strict_put: sparksmith_hub_contract::ai::UpdateAccountAiPreferences =
+            serde_json::from_str(put_body_sent)?;
+        assert_eq!(
+            strict_put.ai_mode,
+            sparksmith_hub_contract::ai::AiPrivacyMode::Frontier
+        );
         assert!(
             seen[2]
                 .to_ascii_lowercase()
                 .starts_with("get /v1/projects/acme/board/ai/preferences ")
         );
         Ok(())
+    }
+
+    #[test]
+    fn http_402_preserves_server_message_instead_of_claiming_zero_balance() {
+        let partial = explain_ai_error(
+            402,
+            Some(codes::AI_NO_CREDIT),
+            "This request may cost more than the €0.18 you have free.",
+        );
+        let msg = partial.unwrap_or_default();
+        assert!(
+            msg.contains("This request may cost more than the €0.18 you have free."),
+            "expected server message preserved, got {msg:?}"
+        );
+        assert!(
+            !msg.contains("€0.00"),
+            "must not falsely claim €0.00 balance when user has credit: {msg:?}"
+        );
+
+        let untyped_402 = explain_ai_error(402, None, "Hold requires €0.25; €0.10 free.");
+        let untyped_msg = untyped_402.unwrap_or_default();
+        assert!(
+            untyped_msg.contains("Hold requires €0.25; €0.10 free."),
+            "got {untyped_msg:?}"
+        );
+        assert!(!untyped_msg.contains("€0.00"), "got {untyped_msg:?}");
+
+        let empty_402 = explain_ai_error(402, Some(codes::AI_NO_CREDIT), "");
+        let empty_msg = empty_402.unwrap_or_default();
+        assert!(empty_msg.contains("Not enough Sparksmith AI credit"), "got {empty_msg:?}");
+        assert!(!empty_msg.contains("€0.00"), "got {empty_msg:?}");
     }
 
     #[test]
@@ -759,9 +814,9 @@ mod tests {
             ),
             (
                 "402 Payment Required",
-                r#"{"error":{"code":"ai.no_credit","message":"0 cents free","type":"sparksmith_error"}}"#,
+                r#"{"error":{"code":"ai.no_credit","message":"This request may cost more than the €0.12 you have free.","type":"sparksmith_error"}}"#,
                 402u16,
-                "credit balance is €0.00",
+                "This request may cost more than the €0.12 you have free.",
             ),
             (
                 "403 Forbidden",

@@ -31,6 +31,32 @@ impl SupplySecret {
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
+
+    /// `text` with every occurrence of this secret (raw and URL-percent-encoded)
+    /// replaced by `[redacted]`.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let mut out = text.replace(&self.0, "[redacted]");
+        let encoded = percent_encode_query_value(&self.0);
+        if encoded != self.0 {
+            out = out.replace(&encoded, "[redacted]");
+        }
+        out
+    }
+}
+
+/// RFC 3986 percent-encoding for a query parameter value (unreserved chars pass
+/// through unchanged; all other bytes are `%XX`).
+pub(crate) fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Source of BYO supply credentials (env vars + OS keyring, or in-memory for tests).

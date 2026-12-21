@@ -100,6 +100,8 @@ pub mod codes {
     pub const ENTRY_EXISTS: &str = "entry.exists";
     /// 409: a public entry stays public and cannot be deleted; withdraw it.
     pub const ENTRY_PUBLIC: &str = "entry.public";
+    /// 404: the named project does not exist or is not visible to the caller.
+    pub const PROJECT_NOT_FOUND: &str = "project.not_found";
     /// 409: the upload's parent is not the project's latest revision: the
     /// project changed on another machine. Nothing was overwritten.
     pub const PROJECT_DIVERGED: &str = "project.diverged";
@@ -135,6 +137,20 @@ pub mod codes {
     /// 502: the AI provider could not be reached or answered nonsense;
     /// nothing was charged. Trying again later may work.
     pub const AI_UNAVAILABLE: &str = "ai.unavailable";
+    /// 400: the `X-Sparksmith-Project` header did not parse as a valid project ref.
+    pub const AI_INVALID_PROJECT: &str = "ai.invalid_project";
+    /// 502: an upstream AI inference provider returned an error; nothing was charged.
+    pub const AI_UPSTREAM: &str = "ai.upstream";
+    /// 502: an upstream AI provider reported exhausted upstream credits.
+    pub const AI_UPSTREAM_CREDITS: &str = "ai.upstream_credits";
+    /// 502/503: the credit authorization or settlement service could not complete.
+    pub const AI_CREDITS_ERROR: &str = "ai.credits_error";
+    /// 400: the requested AI model is unknown or unsupported for the chosen mode.
+    pub const AI_MODEL: &str = "ai.model";
+    /// 404/409: the credit reservation id is unknown or expired at settlement.
+    pub const AI_RESERVATION_UNKNOWN: &str = "ai.reservation_unknown";
+    /// 403: the account's plan locks AI routing to EU Sovereign.
+    pub const AI_PLAN_MODE_LOCKED: &str = "ai.plan_mode_locked";
 
     // Cooperative editing (contract 1.7).
 

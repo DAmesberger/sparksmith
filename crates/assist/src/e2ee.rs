@@ -29,7 +29,7 @@ use sparksmith_hub_contract::e2ee::{
     E2eeEnvelope, E2eeRevisionEnvelopes, MAX_RECOVERY_PASSPHRASE_UTF16_UNITS,
     MIN_RECOVERY_PASSPHRASE_UTF16_UNITS, ProjectE2eePolicy, RECOVERY_PASSPHRASE_SALT_BYTES,
     RecipientKind, RecoverySlot, RecoverySlotKind, WrappedDek, WrappedDekList, aad,
-    account_recovery_context, account_recovery_slot_aad, revision_aad, revision_aad_for_asset,
+    account_recovery_context, account_recovery_slot_aad, revision_aad_for_asset,
 };
 use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
@@ -534,12 +534,13 @@ pub fn decrypt_blob(
 }
 
 /// Encrypt one board revision asset (`file`, `top`, `bottom`, `model`, or `bom`)
-/// using a fresh random 96-bit nonce and the canonical contract 1.14 AAD from
-/// [`sparksmith_hub_contract::e2ee::revision_aad`].
+/// using a fresh random 96-bit nonce and the canonical board+asset AAD from
+/// [`sparksmith_hub_contract::e2ee::revision_aad_for_asset`].
 pub fn encrypt_revision_asset(
     dek: &ProjectDek,
     publisher: &str,
     project: &str,
+    board: &str,
     asset: E2eeBlobAsset,
     key_epoch: u32,
     plaintext: &[u8],
@@ -550,6 +551,7 @@ pub fn encrypt_revision_asset(
         dek,
         publisher,
         project,
+        board,
         asset,
         key_epoch,
         &nonce_bytes,
@@ -557,10 +559,12 @@ pub fn encrypt_revision_asset(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encrypt_revision_asset_with_nonce(
     dek: &ProjectDek,
     publisher: &str,
     project: &str,
+    board: &str,
     asset: E2eeBlobAsset,
     key_epoch: u32,
     nonce_bytes: &[u8; NONCE_LEN],
@@ -569,7 +573,7 @@ fn encrypt_revision_asset_with_nonce(
     let kind = asset.blob_kind();
     let cipher = Aes256Gcm::new_from_slice(dek.as_bytes())
         .map_err(|_| E2eeError::InvalidKey("invalid AES-256 key length".into()))?;
-    let aad_str = revision_aad_for_asset(publisher, project, asset, key_epoch);
+    let aad_str = revision_aad_for_asset(publisher, project, board, asset, key_epoch);
     let nonce = Nonce::from_slice(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
@@ -595,12 +599,13 @@ fn encrypt_revision_asset_with_nonce(
 
 /// Decrypt one board revision asset (`file`, `top`, `bottom`, `model`, or `bom`),
 /// strictly checking that `envelope.blob_kind` matches `asset.blob_kind()` and
-/// verifying the canonical contract 1.14 AAD from
-/// [`sparksmith_hub_contract::e2ee::revision_aad`].
+/// verifying the canonical board+asset AAD from
+/// [`sparksmith_hub_contract::e2ee::revision_aad_for_asset`].
 pub fn decrypt_revision_asset(
     dek: &ProjectDek,
     publisher: &str,
     project: &str,
+    board: &str,
     asset: E2eeBlobAsset,
     envelope: &E2eeEnvelope,
     ciphertext: &[u8],
@@ -630,7 +635,7 @@ pub fn decrypt_revision_asset(
     }
     let cipher = Aes256Gcm::new_from_slice(dek.as_bytes())
         .map_err(|_| E2eeError::InvalidKey("invalid AES-256 key length".into()))?;
-    let aad_str = revision_aad(publisher, project, envelope.blob_kind, envelope.key_epoch);
+    let aad_str = revision_aad_for_asset(publisher, project, board, asset, envelope.key_epoch);
     let nonce = Nonce::from_slice(&nonce_raw);
     cipher
         .decrypt(
@@ -666,12 +671,13 @@ impl EncryptedProjectBundle {
 }
 
 /// Encrypt a `.sparksmith` file and its preview/BOM blobs locally with `dek`,
-/// authenticating every asset with canonical contract 1.14
-/// [`sparksmith_hub_contract::e2ee::revision_aad`] and independent 96-bit nonces.
+/// authenticating every asset with canonical board+asset
+/// [`sparksmith_hub_contract::e2ee::revision_aad_for_asset`] and independent 96-bit nonces.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_revision_bundle(
     dek: &ProjectDek,
     project: &ProjectRef,
+    board: &str,
     key_epoch: u32,
     project_bytes: &[u8],
     model_glb: &[u8],
@@ -685,16 +691,25 @@ pub fn encrypt_revision_bundle(
         dek,
         publisher,
         proj,
+        board,
         E2eeBlobAsset::File,
         key_epoch,
         project_bytes,
     )?;
-    let (top_envelope, top_png_ciphertext) =
-        encrypt_revision_asset(dek, publisher, proj, E2eeBlobAsset::Top, key_epoch, top_png)?;
+    let (top_envelope, top_png_ciphertext) = encrypt_revision_asset(
+        dek,
+        publisher,
+        proj,
+        board,
+        E2eeBlobAsset::Top,
+        key_epoch,
+        top_png,
+    )?;
     let (bottom_envelope, bottom_png_ciphertext) = encrypt_revision_asset(
         dek,
         publisher,
         proj,
+        board,
         E2eeBlobAsset::Bottom,
         key_epoch,
         bottom_png,
@@ -703,6 +718,7 @@ pub fn encrypt_revision_bundle(
         dek,
         publisher,
         proj,
+        board,
         E2eeBlobAsset::Model,
         key_epoch,
         model_glb,
@@ -711,6 +727,7 @@ pub fn encrypt_revision_bundle(
         dek,
         publisher,
         proj,
+        board,
         E2eeBlobAsset::Bom,
         key_epoch,
         bom_json,
@@ -2380,6 +2397,7 @@ mod tests {
             &dek,
             "maker",
             "blinky",
+            "main",
             E2eeBlobAsset::File,
             1,
             &[0x00; NONCE_LEN],
@@ -2389,6 +2407,7 @@ mod tests {
             &dek,
             "maker",
             "blinky",
+            "main",
             E2eeBlobAsset::Top,
             1,
             &[0x01; NONCE_LEN],
@@ -2398,6 +2417,7 @@ mod tests {
             &dek,
             "maker",
             "blinky",
+            "main",
             E2eeBlobAsset::Bottom,
             1,
             &[0x02; NONCE_LEN],
@@ -2407,6 +2427,7 @@ mod tests {
             &dek,
             "maker",
             "blinky",
+            "main",
             E2eeBlobAsset::Model,
             1,
             &[0x03; NONCE_LEN],
@@ -2416,6 +2437,7 @@ mod tests {
             &dek,
             "maker",
             "blinky",
+            "main",
             E2eeBlobAsset::Bom,
             1,
             &[0x04; NONCE_LEN],
@@ -2432,20 +2454,24 @@ mod tests {
         assert_eq!(built, golden);
         assert_eq!(serde_json::to_string(&built)?, golden_json);
         assert_eq!(
-            revision_aad("maker", "blinky", E2eeBlobKind::Project, 1),
-            "sparksmith-e2ee-v1|maker/blinky|revision|project|1"
+            revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::File, 1),
+            "sparksmith-e2ee-v2|maker/blinky|board:main|revision|file|project|1"
         );
         assert_eq!(
-            revision_aad("maker", "blinky", E2eeBlobKind::PreviewPng, 1),
-            "sparksmith-e2ee-v1|maker/blinky|revision|preview_png|1"
+            revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Top, 1),
+            "sparksmith-e2ee-v2|maker/blinky|board:main|revision|top|preview_png|1"
         );
         assert_eq!(
-            revision_aad("maker", "blinky", E2eeBlobKind::PreviewGlb, 1),
-            "sparksmith-e2ee-v1|maker/blinky|revision|preview_glb|1"
+            revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Bottom, 1),
+            "sparksmith-e2ee-v2|maker/blinky|board:main|revision|bottom|preview_png|1"
         );
         assert_eq!(
-            revision_aad("maker", "blinky", E2eeBlobKind::Bom, 1),
-            "sparksmith-e2ee-v1|maker/blinky|revision|bom|1"
+            revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Model, 1),
+            "sparksmith-e2ee-v2|maker/blinky|board:main|revision|model|preview_glb|1"
+        );
+        assert_eq!(
+            revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Bom, 1),
+            "sparksmith-e2ee-v2|maker/blinky|board:main|revision|bom|bom|1"
         );
 
         // Decrypt every asset independently using its own envelope.
@@ -2454,6 +2480,7 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::File,
                 &built.project,
                 &proj_ct
@@ -2465,6 +2492,7 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::Top,
                 built.for_asset(E2eeBlobAsset::Top).ok_or("top")?,
                 &top_ct,
@@ -2476,6 +2504,7 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::Bottom,
                 built.for_asset(E2eeBlobAsset::Bottom).ok_or("bottom")?,
                 &bot_ct,
@@ -2487,6 +2516,7 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::Model,
                 built.for_asset(E2eeBlobAsset::Model).ok_or("model")?,
                 &model_ct,
@@ -2498,6 +2528,7 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::Bom,
                 built.for_asset(E2eeBlobAsset::Bom).ok_or("bom")?,
                 &bom_ct,
@@ -2505,12 +2536,13 @@ mod tests {
             br#"{"format":1,"lines":[]}"#
         );
 
-        // Cross-slot substitution (using project envelope to decrypt top PNG or BOM) MUST fail.
+        // Cross-slot substitution (including Top <-> Bottom sharing PreviewPng!) MUST fail.
         assert!(
             decrypt_revision_asset(
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::Top,
                 &built.project,
                 &top_ct
@@ -2522,11 +2554,53 @@ mod tests {
                 &dek,
                 "maker",
                 "blinky",
+                "main",
                 E2eeBlobAsset::File,
                 &built.project,
                 &bom_ct
             )
             .is_err()
+        );
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                "main",
+                E2eeBlobAsset::Bottom,
+                built.for_asset(E2eeBlobAsset::Top).ok_or("top")?,
+                &top_ct,
+            )
+            .is_err(),
+            "swapping Top ciphertext+envelope into Bottom slot MUST fail AEAD decryption"
+        );
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                "main",
+                E2eeBlobAsset::Top,
+                built.for_asset(E2eeBlobAsset::Bottom).ok_or("bottom")?,
+                &bot_ct,
+            )
+            .is_err(),
+            "swapping Bottom ciphertext+envelope into Top slot MUST fail AEAD decryption"
+        );
+
+        // Cross-board substitution (`main` <-> `sensor`) MUST fail AEAD decryption.
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                "sensor",
+                E2eeBlobAsset::File,
+                &built.project,
+                &proj_ct,
+            )
+            .is_err(),
+            "swapping main board ciphertext into sensor board MUST fail AEAD decryption"
         );
 
         // Full `encrypt_revision_bundle` generates 5 distinct random nonces and passes check().
@@ -2534,14 +2608,16 @@ mod tests {
             publisher: PublisherSlug::parse("maker").ok_or("pub")?,
             project: EntryName::parse("blinky").ok_or("proj")?,
         };
-        let bundle =
-            encrypt_revision_bundle(&dek, &pref, 2, b"proj", b"glb", b"top", b"bot", b"{}")?;
+        let bundle = encrypt_revision_bundle(
+            &dek, &pref, "sensor", 2, b"proj", b"glb", b"top", b"bot", b"{}",
+        )?;
         bundle.envelopes.check()?;
         assert_eq!(
             decrypt_revision_asset(
                 &dek,
                 "maker",
                 "blinky",
+                "sensor",
                 E2eeBlobAsset::Bom,
                 bundle
                     .envelopes
@@ -2550,6 +2626,22 @@ mod tests {
                 &bundle.bom_ciphertext,
             )?,
             b"{}"
+        );
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                "main",
+                E2eeBlobAsset::Bom,
+                bundle
+                    .envelopes
+                    .for_asset(E2eeBlobAsset::Bom)
+                    .ok_or("bom")?,
+                &bundle.bom_ciphertext,
+            )
+            .is_err(),
+            "decrypting sensor bundle under main board slug MUST fail"
         );
         Ok(())
     }

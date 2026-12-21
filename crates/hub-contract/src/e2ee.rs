@@ -242,14 +242,18 @@ impl fmt::Display for E2eeBlobAsset {
 }
 
 /// Deterministic canonical AEAD AAD string for one [`E2eeBlobAsset`] of a board
-/// revision (1.14).
+/// revision, binding both the board slug and the exact asset slot.
 pub fn revision_aad_for_asset(
     publisher: &str,
     project: &str,
+    board: &str,
     asset: E2eeBlobAsset,
     key_epoch: u32,
 ) -> String {
-    revision_aad(publisher, project, asset.blob_kind(), key_epoch)
+    format!(
+        "sparksmith-e2ee-v2|{publisher}/{project}|board:{board}|{E2EE_REVISION_SCOPE}|{asset}|{}|{key_epoch}",
+        asset.blob_kind()
+    )
 }
 
 /// Metadata header describing an encrypted blob stored or relayed by Hub (1.9).
@@ -265,7 +269,7 @@ pub struct E2eeEnvelope {
 }
 
 impl E2eeEnvelope {
-    /// Validate envelope version and nonce bounds.
+    /// Validate envelope version and canonical 96-bit Base64 nonce.
     pub fn check(&self) -> Result<()> {
         if self.version != E2EE_ENVELOPE_VERSION {
             return Err(Error::Invalid(format!(
@@ -273,7 +277,9 @@ impl E2eeEnvelope {
                 self.version
             )));
         }
-        check_non_empty_field(&self.nonce_b64, MAX_E2EE_FIELD_BYTES, "nonce_b64")
+        check_non_empty_field(&self.nonce_b64, MAX_E2EE_FIELD_BYTES, "nonce_b64")?;
+        let _ = decode_exact_b64::<E2EE_NONCE_BYTES>(&self.nonce_b64, "nonce_b64")?;
+        Ok(())
     }
 }
 
@@ -409,7 +415,9 @@ pub struct WrappedDek {
 }
 
 impl WrappedDek {
-    /// Validate that all key-wrapping fields are present and within bounds.
+    /// Validate that all key-wrapping fields are present, within bounds, and
+    /// canonical exact-length Base64 (`32`-byte X25519 pubkey, `12`-byte nonce,
+    /// `48`-byte AES-256-GCM wrapped 32-byte DEK).
     pub fn check(&self) -> Result<()> {
         check_non_empty_field(&self.recipient_id, MAX_E2EE_FIELD_BYTES, "recipient_id")?;
         check_non_empty_field(
@@ -417,12 +425,20 @@ impl WrappedDek {
             MAX_E2EE_FIELD_BYTES,
             "ephemeral_x25519_pub_b64",
         )?;
+        let _ = decode_exact_b64::<E2EE_KEY_BYTES>(
+            &self.ephemeral_x25519_pub_b64,
+            "ephemeral_x25519_pub_b64",
+        )?;
         check_non_empty_field(&self.nonce_b64, MAX_E2EE_FIELD_BYTES, "nonce_b64")?;
+        let _ = decode_exact_b64::<E2EE_NONCE_BYTES>(&self.nonce_b64, "nonce_b64")?;
         check_non_empty_field(
             &self.wrapped_key_b64,
             MAX_E2EE_FIELD_BYTES,
             "wrapped_key_b64",
-        )
+        )?;
+        let _ =
+            decode_exact_b64::<E2EE_WRAPPED_32B_BYTES>(&self.wrapped_key_b64, "wrapped_key_b64")?;
+        Ok(())
     }
 }
 
@@ -490,10 +506,11 @@ pub struct ProjectE2eePolicy {
 }
 
 impl ProjectE2eePolicy {
-    /// Validate optional escrow public key bounds.
+    /// Validate optional escrow public key bounds and canonical 32-byte Base64.
     pub fn check(&self) -> Result<()> {
         if let Some(escrow) = &self.org_escrow_pubkey_b64 {
             check_non_empty_field(escrow, MAX_E2EE_FIELD_BYTES, "org_escrow_pubkey_b64")?;
+            let _ = decode_exact_b64::<E2EE_KEY_BYTES>(escrow, "org_escrow_pubkey_b64")?;
         }
         Ok(())
     }

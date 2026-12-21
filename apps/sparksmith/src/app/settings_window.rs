@@ -2351,7 +2351,6 @@ impl super::App {
         }
         let ai_account_action = self.settings_window.ai.take_account_action();
         if let Some(chosen) = self.settings_window.ai.take_ai_mode_change() {
-            self.assistant.conversation.ai_privacy_mode = chosen;
             let hub_mode = match chosen {
                 sparksmith_assist::model::AiPrivacyMode::EuSovereign => {
                     sparksmith_assist::hub_review::AiPrivacyMode::EuSovereign

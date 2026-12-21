@@ -12,6 +12,8 @@ pub struct Endpoint {
     base: String,
     https: bool,
     loopback: bool,
+    host: String,
+    port: u16,
 }
 
 impl Endpoint {
@@ -36,10 +38,14 @@ impl Endpoint {
         if uri.query().is_some() || text.contains('#') {
             return Err(bad("a query or fragment does not belong in the base URL"));
         }
+        let host = authority.host().to_ascii_lowercase();
+        let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
         Ok(Self {
             base: text.trim_end_matches('/').to_owned(),
             https,
-            loopback: is_loopback_host(authority.host()),
+            loopback: is_loopback_host(&host),
+            host,
+            port,
         })
     }
 
@@ -85,6 +91,40 @@ impl Endpoint {
                 self.base
             )))
         }
+    }
+
+    /// Whether two endpoints share the exact same scheme, host, and port.
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.https == other.https && self.host == other.host && self.port == other.port
+    }
+
+    /// Refuse sending a Sparksmith account bearer token to an arbitrary host.
+    /// Only the configured Sparksmith AI relay (`ai.sparksmith.io`), the
+    /// configured Hub/registry HTTPS origin (`registry_url`), or an explicit
+    /// loopback address (for local tests/dev) may receive the account token.
+    pub fn check_sparksmith_account_allowed(&self, registry_url: &str) -> Result<()> {
+        self.check_key_allowed()?;
+        if self.is_loopback() {
+            return Ok(());
+        }
+        if let Ok(default_ai) = Self::parse(crate::model::account::SPARKSMITH_AI_BASE_URL)
+            && default_ai.https
+            && self.same_origin(&default_ai)
+        {
+            return Ok(());
+        }
+        if let Ok(registry) = Self::parse(registry_url)
+            && registry.https
+            && self.same_origin(&registry)
+        {
+            return Ok(());
+        }
+        Err(Error::Config(format!(
+            "refusing to send the Sparksmith account token to {}: only {} or the configured Sparksmith Hub origin ({}) or loopback is allowed",
+            self.base,
+            crate::model::account::SPARKSMITH_AI_BASE_URL,
+            registry_url.trim(),
+        )))
     }
 }
 
@@ -164,5 +204,46 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(refused.contains("plain HTTP"), "{refused}");
+    }
+
+    #[test]
+    fn sparksmith_account_token_refuses_arbitrary_hosts() -> Result<()> {
+        let hub = "https://hub.sparksmith.io";
+        for allowed in [
+            "https://ai.sparksmith.io/v1",
+            "https://AI.SPARKSMITH.IO:443/v1",
+            "https://hub.sparksmith.io/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(
+                Endpoint::parse(allowed)?
+                    .check_sparksmith_account_allowed(hub)
+                    .is_ok(),
+                "expected allowed: {allowed}"
+            );
+        }
+        for refused in [
+            "https://evil.example.com/v1",
+            "https://ai.sparksmith.io.evil.com/v1",
+            "https://ai.sparksmith.io:8443/v1",
+            "http://ai.sparksmith.io/v1",
+            "https://api.openai.com/v1",
+        ] {
+            assert!(
+                Endpoint::parse(refused)?
+                    .check_sparksmith_account_allowed(hub)
+                    .is_err(),
+                "expected refused: {refused}"
+            );
+        }
+        // Custom staging Hub origin is allowed when configured as registry_url.
+        assert!(
+            Endpoint::parse("https://staging.hub.sparksmith.io/v1")?
+                .check_sparksmith_account_allowed("https://staging.hub.sparksmith.io")
+                .is_ok()
+        );
+        Ok(())
     }
 }

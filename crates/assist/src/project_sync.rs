@@ -1703,12 +1703,13 @@ impl ProjectSyncClient {
                 (dek, next_epoch)
             };
 
-            // S5: Encrypt all 5 assets independently with canonical `revision_aad`.
+            // S5: Encrypt all 5 assets independently with canonical board+asset AAD.
             let bom_json = serde_json::to_vec(&req.bom)
                 .map_err(|e| SyncError::Config(format!("could not encode BOM JSON: {e}")))?;
             let bundle = encrypt_revision_bundle(
                 &dek,
                 &req.project_ref,
+                req.board.as_str(),
                 key_epoch,
                 req.file_bytes,
                 req.model_glb,
@@ -1929,6 +1930,7 @@ impl ProjectSyncClient {
             &dek,
             project.publisher.as_str(),
             project.project.as_str(),
+            board.as_str(),
             E2eeBlobAsset::File,
             &env,
             &raw,
@@ -3183,6 +3185,7 @@ mod tests {
                 &dek,
                 "alice",
                 "new-secret",
+                "main",
                 E2eeBlobAsset::File,
                 &assets.project,
                 &decoded.file
@@ -3194,6 +3197,7 @@ mod tests {
                 &dek,
                 "alice",
                 "new-secret",
+                "main",
                 E2eeBlobAsset::Top,
                 assets.top.as_ref().ok_or("top env")?,
                 &decoded.top
@@ -3205,6 +3209,7 @@ mod tests {
                 &dek,
                 "alice",
                 "new-secret",
+                "main",
                 E2eeBlobAsset::Bottom,
                 assets.bottom.as_ref().ok_or("bottom env")?,
                 &decoded.bottom
@@ -3216,6 +3221,7 @@ mod tests {
                 &dek,
                 "alice",
                 "new-secret",
+                "main",
                 E2eeBlobAsset::Model,
                 assets.model.as_ref().ok_or("model env")?,
                 &decoded.model
@@ -3227,6 +3233,7 @@ mod tests {
             &dek,
             "alice",
             "new-secret",
+            "main",
             E2eeBlobAsset::Bom,
             assets.bom.as_ref().ok_or("bom env")?,
             &enc_bom,
@@ -3362,6 +3369,7 @@ mod tests {
             &dek1,
             "alice",
             "encrypted-hist",
+            "main",
             E2eeBlobAsset::File,
             1,
             plaintext,
@@ -3597,6 +3605,7 @@ mod tests {
                 &escrow_dek,
                 "acme",
                 "escrowed-ctrl",
+                "main",
                 E2eeBlobAsset::File,
                 &assets.project,
                 &decoded.file
@@ -3608,6 +3617,7 @@ mod tests {
                 &escrow_dek,
                 "acme",
                 "escrowed-ctrl",
+                "main",
                 E2eeBlobAsset::Model,
                 assets.model.as_ref().ok_or("model env")?,
                 &decoded.model
@@ -3702,6 +3712,7 @@ mod tests {
                 &escrow_dek2,
                 "acme",
                 "escrowed-ctrl",
+                "main",
                 E2eeBlobAsset::File,
                 &assets2.project,
                 &decoded2.file
@@ -4772,6 +4783,7 @@ mod tests {
                 &escrow_dek,
                 "acme-hw",
                 "sensor-node",
+                "main",
                 E2eeBlobAsset::File,
                 &assets.project,
                 &decoded.file

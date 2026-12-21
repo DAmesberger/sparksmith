@@ -1186,8 +1186,17 @@ mod tests {
             Some(0),
             &recipients,
         )?;
-        let bundle =
-            encrypt_revision_bundle(&dek, &pref, 1, &file_bytes, b"glb", b"top", b"bot", b"{}")?;
+        let bundle = encrypt_revision_bundle(
+            &dek,
+            &pref,
+            "main",
+            1,
+            &file_bytes,
+            b"glb",
+            b"top",
+            b"bot",
+            b"{}",
+        )?;
         let cipher_sha = SyncHash::parse(&sparksmith_io::odb_archive::sha256_hex(
             &bundle.project_ciphertext,
         ))

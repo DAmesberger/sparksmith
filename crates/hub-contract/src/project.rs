@@ -1160,6 +1160,10 @@ impl Bom {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharePage {
     pub project: ProjectRef,
+    /// Board slug shown on the share page (defaults to `"main"` when omitted
+    /// by older senders, always serialized on the wire).
+    #[serde(default = "BoardSlug::main")]
+    pub board: BoardSlug,
     pub title: Text<MAX_TITLE>,
     /// The revision shown.
     pub revision: RevisionInfo,

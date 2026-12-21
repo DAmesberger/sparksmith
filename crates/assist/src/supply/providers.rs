@@ -8,8 +8,9 @@
 //!   credentials are configured.
 //! - Uses exact integer-micro decimal parsing ([`parse_price_to_micros`]) with
 //!   zero floating-point money math.
-use super::credentials::{CredentialStore, SupplySecret};
+use super::credentials::{CredentialStore, SupplySecret, percent_encode_query_value};
 use super::{ProviderQuoteBatch, SupplyProvider, SupplyProviderError};
+use crate::model::Endpoint;
 use serde_json::{Value, json};
 use sparksmith_core::bom::supply::{
     Currency, LifecycleStatus, OfferQuote, PriceBreak, SupplyLookupResult, SupplyQuery,
@@ -77,27 +78,69 @@ fn json_price_to_micros(value: &Value) -> Option<u64> {
     }
 }
 
-fn build_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .max_redirects(2)
-        .build();
-    ureq::Agent::new_with_config(config)
+fn validate_endpoint(provider: &str, url: &str) -> Result<Endpoint, SupplyProviderError> {
+    let endpoint = Endpoint::parse(url)
+        .map_err(|e| SupplyProviderError::Http(format!("{provider} endpoint invalid: {e}")))?;
+    endpoint
+        .check_key_allowed()
+        .map_err(|e| SupplyProviderError::Http(format!("{provider} endpoint refused: {e}")))?;
+    Ok(endpoint)
 }
 
-fn map_ureq_error(provider: &str, err: ureq::Error) -> SupplyProviderError {
+fn build_agent(loopback: bool) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .https_only(!loopback)
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .max_redirects(0);
+    if loopback {
+        config = config.proxy(None);
+    }
+    ureq::Agent::new_with_config(config.build())
+}
+
+fn redact_supply_text(text: &str, secrets: &[&SupplySecret]) -> String {
+    let mut cleaned = text.to_owned();
+    for secret in secrets {
+        cleaned = secret.redact(&cleaned);
+    }
+    // Belt-and-suspenders: scrub any `apiKey=...` query value even if transformed.
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(pos) = rest.to_ascii_lowercase().find("apikey=") {
+        let value_start = pos + "apikey=".len();
+        out.push_str(&rest[..value_start]);
+        out.push_str("[redacted]");
+        let after = &rest[value_start..];
+        let end = after
+            .find(['&', ' ', '"', '\'', ')', ']', '\r', '\n'])
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn map_ureq_error(
+    provider: &str,
+    err: ureq::Error,
+    secrets: &[&SupplySecret],
+) -> SupplyProviderError {
     match err {
         ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
             SupplyProviderError::Offline(format!("{provider} could not be reached"))
         }
-        other => SupplyProviderError::Http(format!("{provider} request failed: {other}")),
+        other => {
+            let clean = redact_supply_text(&other.to_string(), secrets);
+            SupplyProviderError::Http(format!("{provider} request failed: {clean}"))
+        }
     }
 }
 
 fn read_json_response(
     provider: &str,
     response: ureq::http::Response<ureq::Body>,
+    secrets: &[&SupplySecret],
 ) -> Result<Value, SupplyProviderError> {
     let status = response.status().as_u16();
     let retry_after = response
@@ -105,12 +148,20 @@ fn read_json_response(
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
+    if (300..400).contains(&status) {
+        return Err(SupplyProviderError::Http(format!(
+            "{provider} returned redirect HTTP {status}; redirects are refused to protect credentials"
+        )));
+    }
     let text = response
         .into_body()
         .with_config()
         .limit(MAX_RESPONSE_BYTES)
         .read_to_string()
-        .map_err(|e| SupplyProviderError::Http(format!("{provider} body read failed: {e}")))?;
+        .map_err(|e| {
+            let clean = redact_supply_text(&e.to_string(), secrets);
+            SupplyProviderError::Http(format!("{provider} body read failed: {clean}"))
+        })?;
 
     if status == 429 {
         return Err(SupplyProviderError::RateLimited {
@@ -128,8 +179,10 @@ fn read_json_response(
             "{provider} returned HTTP {status}"
         )));
     }
-    serde_json::from_str(&text)
-        .map_err(|e| SupplyProviderError::Parse(format!("{provider} returned invalid JSON: {e}")))
+    serde_json::from_str(&text).map_err(|e| {
+        let clean = redact_supply_text(&e.to_string(), secrets);
+        SupplyProviderError::Parse(format!("{provider} returned invalid JSON: {clean}"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -169,19 +222,21 @@ impl DigiKeyProvider {
 
     fn fetch_token(
         &self,
-        agent: &ureq::Agent,
         client_id: &SupplySecret,
         client_secret: &SupplySecret,
     ) -> Result<SupplySecret, SupplyProviderError> {
+        let endpoint = validate_endpoint(self.name(), &self.token_url)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [client_id, client_secret];
         let resp = agent
-            .post(&self.token_url)
+            .post(endpoint.base())
             .send_form([
                 ("client_id", client_id.expose()),
                 ("client_secret", client_secret.expose()),
                 ("grant_type", "client_credentials"),
             ])
-            .map_err(|e| map_ureq_error(self.name(), e))?;
-        let json = read_json_response(self.name(), resp)?;
+            .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+        let json = read_json_response(self.name(), resp, &secrets)?;
         json.get("access_token")
             .and_then(Value::as_str)
             .and_then(SupplySecret::new)
@@ -213,8 +268,10 @@ impl SupplyProvider for DigiKeyProvider {
         let Some((client_id, client_secret)) = self.creds() else {
             return Err(SupplyProviderError::Unconfigured);
         };
-        let agent = build_agent();
-        let token = self.fetch_token(&agent, &client_id, &client_secret)?;
+        let endpoint = validate_endpoint(self.name(), &self.base_url)?;
+        let token = self.fetch_token(&client_id, &client_secret)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [&token, &client_id, &client_secret];
         let now = SupplyCache::now_unix();
         let mut batches = Vec::with_capacity(queries.len());
         for query in queries {
@@ -224,12 +281,12 @@ impl SupplyProvider for DigiKeyProvider {
                 "Offset": 0,
             });
             let resp = agent
-                .post(&self.base_url)
+                .post(endpoint.base())
                 .header("Authorization", &format!("Bearer {}", token.expose()))
                 .header("X-DIGIKEY-Client-Id", client_id.expose())
                 .send_json(body)
-                .map_err(|e| map_ureq_error(self.name(), e))?;
-            let json = read_json_response(self.name(), resp)?;
+                .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+            let json = read_json_response(self.name(), resp, &secrets)?;
             let offers = parse_digikey_response(&json, &query.mpn, now);
             batches.push(ProviderQuoteBatch {
                 query: query.clone(),
@@ -384,11 +441,14 @@ impl SupplyProvider for MouserProvider {
         let Some(api_key) = self.api_key() else {
             return Err(SupplyProviderError::Unconfigured);
         };
-        let agent = build_agent();
+        let endpoint = validate_endpoint(self.name(), &self.base_url)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [&api_key];
+        let encoded_key = percent_encode_query_value(api_key.expose());
         let now = SupplyCache::now_unix();
         let mut batches = Vec::with_capacity(queries.len());
         for query in queries {
-            let url = format!("{}?apiKey={}", self.base_url, api_key.expose());
+            let url = format!("{}?apiKey={encoded_key}", endpoint.base());
             let body = json!({
                 "SearchByPartRequest": {
                     "mouserPartNumber": query.mpn,
@@ -398,8 +458,8 @@ impl SupplyProvider for MouserProvider {
             let resp = agent
                 .post(&url)
                 .send_json(body)
-                .map_err(|e| map_ureq_error(self.name(), e))?;
-            let json = read_json_response(self.name(), resp)?;
+                .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+            let json = read_json_response(self.name(), resp, &secrets)?;
             let offers = parse_mouser_response(&json, &query.mpn, now);
             batches.push(ProviderQuoteBatch {
                 query: query.clone(),
@@ -568,7 +628,9 @@ impl SupplyProvider for LcscProvider {
         let Some((api_key, api_secret)) = self.creds() else {
             return Err(SupplyProviderError::Unconfigured);
         };
-        let agent = build_agent();
+        let endpoint = validate_endpoint(self.name(), &self.base_url)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [&api_key, &api_secret];
         let now = SupplyCache::now_unix();
         let mut batches = Vec::with_capacity(queries.len());
         for query in queries {
@@ -578,12 +640,12 @@ impl SupplyProvider for LcscProvider {
                 "currentPage": 1,
             });
             let resp = agent
-                .post(&self.base_url)
+                .post(endpoint.base())
                 .header("X-LCSC-Key", api_key.expose())
                 .header("X-LCSC-Secret", api_secret.expose())
                 .send_json(body)
-                .map_err(|e| map_ureq_error(self.name(), e))?;
-            let json = read_json_response(self.name(), resp)?;
+                .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+            let json = read_json_response(self.name(), resp, &secrets)?;
             let offers = parse_lcsc_response(&json, &query.mpn, now);
             batches.push(ProviderQuoteBatch {
                 query: query.clone(),
@@ -717,20 +779,22 @@ impl NexarProvider {
 
     fn fetch_token(
         &self,
-        agent: &ureq::Agent,
         client_id: &SupplySecret,
         client_secret: &SupplySecret,
     ) -> Result<SupplySecret, SupplyProviderError> {
+        let endpoint = validate_endpoint(self.name(), &self.token_url)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [client_id, client_secret];
         let resp = agent
-            .post(&self.token_url)
+            .post(endpoint.base())
             .send_form([
                 ("client_id", client_id.expose()),
                 ("client_secret", client_secret.expose()),
                 ("grant_type", "client_credentials"),
                 ("scope", "supply.domain"),
             ])
-            .map_err(|e| map_ureq_error(self.name(), e))?;
-        let json = read_json_response(self.name(), resp)?;
+            .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+        let json = read_json_response(self.name(), resp, &secrets)?;
         json.get("access_token")
             .and_then(Value::as_str)
             .and_then(SupplySecret::new)
@@ -760,8 +824,10 @@ impl SupplyProvider for NexarProvider {
         let Some((client_id, client_secret)) = self.creds() else {
             return Err(SupplyProviderError::Unconfigured);
         };
-        let agent = build_agent();
-        let token = self.fetch_token(&agent, &client_id, &client_secret)?;
+        let endpoint = validate_endpoint(self.name(), &self.graphql_url)?;
+        let token = self.fetch_token(&client_id, &client_secret)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let secrets = [&token, &client_id, &client_secret];
         let now = SupplyCache::now_unix();
         const QUERY_DOC: &str = r#"
             query SupplyLookup($mpn: String!) {
@@ -793,11 +859,11 @@ impl SupplyProvider for NexarProvider {
                 "variables": { "mpn": query.mpn },
             });
             let resp = agent
-                .post(&self.graphql_url)
+                .post(endpoint.base())
                 .header("Authorization", &format!("Bearer {}", token.expose()))
                 .send_json(body)
-                .map_err(|e| map_ureq_error(self.name(), e))?;
-            let json = read_json_response(self.name(), resp)?;
+                .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+            let json = read_json_response(self.name(), resp, &secrets)?;
             let offers = parse_nexar_response(&json, &query.mpn, now);
             batches.push(ProviderQuoteBatch {
                 query: query.clone(),
@@ -983,18 +1049,21 @@ impl SupplyProvider for HostedProxyProvider {
         &self,
         queries: &[SupplyQuery],
     ) -> Result<Vec<ProviderQuoteBatch>, SupplyProviderError> {
-        let Some(endpoint) = self.endpoint() else {
+        let Some(endpoint_raw) = self.endpoint() else {
             return Err(SupplyProviderError::Unconfigured);
         };
-        let agent = build_agent();
-        let mut req = agent.post(&endpoint);
-        if let Some(token) = self.credentials.get(Self::TOKEN_ENV, Self::TOKEN_KEY) {
-            req = req.header("Authorization", &format!("Bearer {}", token.expose()));
+        let endpoint = validate_endpoint(self.name(), &endpoint_raw)?;
+        let agent = build_agent(endpoint.is_loopback());
+        let token = self.credentials.get(Self::TOKEN_ENV, Self::TOKEN_KEY);
+        let secrets: Vec<&SupplySecret> = token.iter().collect();
+        let mut req = agent.post(endpoint.base());
+        if let Some(tok) = &token {
+            req = req.header("Authorization", &format!("Bearer {}", tok.expose()));
         }
         let resp = req
             .send_json(json!({ "queries": queries }))
-            .map_err(|e| map_ureq_error(self.name(), e))?;
-        let json = read_json_response(self.name(), resp)?;
+            .map_err(|e| map_ureq_error(self.name(), e, &secrets))?;
+        let json = read_json_response(self.name(), resp, &secrets)?;
         parse_proxy_response(&json)
     }
 }
@@ -1015,4 +1084,146 @@ pub fn parse_proxy_response(
             offers: r.offers,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::supply::credentials::MemoryCredentials;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn query() -> SupplyQuery {
+        SupplyQuery {
+            mpn: "RC0603FR-0710KL".into(),
+            manufacturer: Some("Yageo".into()),
+            quantity_needed: Some(1),
+        }
+    }
+
+    #[test]
+    fn supply_client_refuses_redirects_and_never_forwards_credentials() -> TestResult {
+        // Trap server that must NEVER be contacted via redirect.
+        let trap = TcpListener::bind("127.0.0.1:0")?;
+        let trap_addr = trap.local_addr()?;
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits_bg = Arc::clone(&trap_hits);
+        let trap_handle = std::thread::spawn(move || {
+            if let Some(mut s) =
+                crate::http::test_server::accept_within(&trap, Duration::from_millis(400))
+            {
+                trap_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0")?;
+        let origin_addr = origin.local_addr()?;
+        let redirect_reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let origin_handle = std::thread::spawn(move || {
+            if let Some(mut s) =
+                crate::http::test_server::accept_within(&origin, crate::http::test_server::WAIT)
+            {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(redirect_reply.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let creds = Arc::new(MemoryCredentials::default());
+        creds.insert(MouserProvider::API_KEY_KEY, "mouser-secret-key-9999");
+        let mouser = MouserProvider {
+            credentials: creds,
+            base_url: format!("http://{origin_addr}/api/v1/search/partnumber"),
+        };
+
+        let err = mouser
+            .fetch(&[query()])
+            .err()
+            .ok_or("expected 302 redirect to be refused")?;
+        let msg = err.to_string();
+        assert!(msg.contains("redirect"), "unexpected error: {msg}");
+        assert!(
+            !msg.contains("mouser-secret-key-9999"),
+            "Mouser secret leaked in redirect error: {msg}"
+        );
+
+        let _ = origin_handle.join();
+        let _ = trap_handle.join();
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive credentials"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mouser_redacts_api_key_in_transport_and_parse_errors() -> TestResult {
+        let secret = SupplySecret::new("mouser-top-secret+key&1").ok_or("secret")?;
+        let raw = format!(
+            "transport failed for https://api.mouser.com/api/v1/search/partnumber?apiKey={} and raw {}",
+            percent_encode_query_value(secret.expose()),
+            secret.expose()
+        );
+        let scrubbed = redact_supply_text(&raw, &[&secret]);
+        assert!(!scrubbed.contains("mouser-top-secret"), "{scrubbed}");
+        assert!(!scrubbed.contains("%2B"), "{scrubbed}");
+        assert!(scrubbed.contains("apiKey=[redacted]"), "{scrubbed}");
+
+        // Malformed HTTP response over loopback: ensure error never leaks apiKey.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = std::thread::spawn(move || {
+            if let Some(mut s) =
+                crate::http::test_server::accept_within(&listener, crate::http::test_server::WAIT)
+            {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"NOT_HTTP_GARBAGE\r\n");
+                let _ = s.flush();
+            }
+        });
+        let creds = Arc::new(MemoryCredentials::default());
+        creds.insert(MouserProvider::API_KEY_KEY, secret.expose());
+        let mouser = MouserProvider {
+            credentials: creds,
+            base_url: format!("http://{addr}/api/v1/search/partnumber"),
+        };
+        let err = mouser
+            .fetch(&[query()])
+            .err()
+            .ok_or("expected malformed HTTP failure")?;
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("mouser-top-secret"),
+            "Mouser API key leaked in transport error: {msg}"
+        );
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_proxy_refuses_plaintext_non_loopback_http() -> TestResult {
+        let creds = Arc::new(MemoryCredentials::default());
+        creds.insert(HostedProxyProvider::TOKEN_KEY, "proxy-bearer-secret");
+        let proxy = HostedProxyProvider::with_url(creds, "http://example.com/v1/supply/lookup");
+        let err = proxy
+            .fetch(&[query()])
+            .err()
+            .ok_or("expected plaintext remote HTTP proxy to be refused")?;
+        let msg = err.to_string();
+        assert!(msg.contains("plain HTTP"), "unexpected error: {msg}");
+        assert!(
+            !msg.contains("proxy-bearer-secret"),
+            "proxy bearer token leaked: {msg}"
+        );
+        Ok(())
+    }
 }

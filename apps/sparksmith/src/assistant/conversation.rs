@@ -433,8 +433,14 @@ pub struct Conversation {
     pub active_phase: Option<DesignPhase>,
     /// Live step progress checklist for Mission Control.
     pub mission_checklist: Vec<MissionStep>,
-    /// Selected AI privacy routing mode when connected to `ai.sparksmith.io`.
+    /// User/account requested AI privacy routing mode when connected to
+    /// `ai.sparksmith.io`. Never overwritten by a one-turn relay fallback.
     pub ai_privacy_mode: AiPrivacyMode,
+    /// Last AI privacy routing mode actually served by `ai.sparksmith.io`
+    /// (`x-sparksmith-mode` response header), kept separate from
+    /// [`Self::ai_privacy_mode`] so one-turn fallbacks never mutate the
+    /// requested mode.
+    pub served_ai_mode: Option<AiPrivacyMode>,
     /// True when the linked Hub project hard-locks `eu-sovereign`.
     pub locked_sovereign: bool,
     /// True when the signed-in account's plan locks AI routing to `eu-sovereign`.
@@ -484,6 +490,7 @@ impl Default for Conversation {
             active_phase: None,
             mission_checklist: Vec::new(),
             ai_privacy_mode: AiPrivacyMode::default(),
+            served_ai_mode: None,
             locked_sovereign: false,
             plan_locked_sovereign: false,
             allowed_ai_modes: Vec::new(),
@@ -504,6 +511,17 @@ impl Default for Conversation {
 }
 
 impl Conversation {
+    /// The user/account requested AI privacy routing mode (never mutated by
+    /// one-turn relay fallbacks).
+    pub fn requested_mode(&self) -> AiPrivacyMode {
+        self.ai_privacy_mode
+    }
+
+    /// The AI privacy mode actually served on the most recent relay turn, if any.
+    pub fn served_mode(&self) -> Option<AiPrivacyMode> {
+        self.served_ai_mode
+    }
+
     /// A fresh id for a card.
     pub fn next_id(&mut self) -> u64 {
         let id = self.next_id;
@@ -650,7 +668,7 @@ impl Conversation {
                     self.active_phase = Some(phase);
                 }
                 if let Some(mode) = meta.mode.as_deref().and_then(AiPrivacyMode::parse_header) {
-                    self.ai_privacy_mode = mode;
+                    self.served_ai_mode = Some(mode);
                 }
                 self.relay_telemetry = Some(meta);
             }
