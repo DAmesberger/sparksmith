@@ -103,28 +103,7 @@ impl App {
                     envelope.as_ref(),
                     None,
                 ) {
-                    Ok(bytes) => {
-                        let tmp_path = std::env::temp_dir()
-                            .join(format!("sparksmith-diff-{short}.sparksmith"));
-                        match std::fs::write(&tmp_path, &bytes)
-                            .map_err(|e| format!("could not stage revision file: {e}"))
-                            .and_then(|()| {
-                                sparksmith_io::read_project(&tmp_path)
-                                    .map_err(|e| format!("could not decode revision: {e}"))
-                            }) {
-                            Ok(ef) => {
-                                let _ = std::fs::remove_file(&tmp_path);
-                                DiffBaselineDone::Loaded {
-                                    label,
-                                    project: Box::new(ef.project),
-                                }
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&tmp_path);
-                                DiffBaselineDone::Failed(e)
-                            }
-                        }
-                    }
+                    Ok(bytes) => decode_diff_baseline_bytes(label, &bytes),
                     Err(e) => DiffBaselineDone::Failed(e.to_string()),
                 },
                 Err(e) => DiffBaselineDone::Failed(e.to_string()),
@@ -331,13 +310,67 @@ impl App {
     }
 }
 
+/// Decode a downloaded (and possibly E2EE-decrypted) project revision directly
+/// from in-memory bytes without ever writing plaintext to `std::env::temp_dir()`.
+fn decode_diff_baseline_bytes(label: String, bytes: &[u8]) -> DiffBaselineDone {
+    match sparksmith_io::read_project_bytes(bytes) {
+        Ok(ef) => DiffBaselineDone::Loaded {
+            label,
+            project: Box::new(ef.project),
+        },
+        Err(e) => DiffBaselineDone::Failed(format!("could not decode revision: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{DiffBaselineDone, decode_diff_baseline_bytes};
     use crate::app::Workspace;
     use crate::app::ax_harness::{Ax, Fallible};
     use egui::{Key, Role};
     use sparksmith_assist::hardware_diff::diff_projects;
     use sparksmith_assist::model::AiPrivacyMode;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn diff_baseline_decodes_revision_in_memory_without_temp_file() -> Fallible {
+        let engine = sparksmith_core::Engine::demo()?;
+        let file = engine.to_file();
+        let bytes = sparksmith_io::encode_container_bytes(&file)?;
+
+        let diff_temp_files = || -> BTreeSet<std::ffi::OsString> {
+            std::fs::read_dir(std::env::temp_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|name| name.to_string_lossy().starts_with("sparksmith-diff-"))
+                .collect()
+        };
+        let before = diff_temp_files();
+
+        match decode_diff_baseline_bytes("alice/board[main]@deadbeef".into(), &bytes) {
+            DiffBaselineDone::Loaded { label, project } => {
+                assert_eq!(label, "alice/board[main]@deadbeef");
+                assert_eq!(*project, file.project);
+            }
+            DiffBaselineDone::Failed(err) => {
+                return Err(format!("in-memory revision decode failed: {err}").into());
+            }
+        }
+
+        assert!(matches!(
+            decode_diff_baseline_bytes("bad".into(), b"not a sparksmith zip"),
+            DiffBaselineDone::Failed(_)
+        ));
+
+        let after = diff_temp_files();
+        assert_eq!(
+            after, before,
+            "decoding a decrypted Hub revision must never write sparksmith-diff-* files to temp_dir"
+        );
+        Ok(())
+    }
 
     #[test]
     fn hardware_diff_window_renders_four_tabs_and_closes_on_escape() -> Fallible {

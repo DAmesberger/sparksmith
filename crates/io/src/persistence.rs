@@ -53,6 +53,12 @@ pub fn read_project(path: &Path) -> Result<EditorFile> {
     Ok(open_project(path)?.0)
 }
 
+/// Read and validate a `.sparksmith` ZIP project container directly from
+/// in-memory bytes without writing any temporary file to disk.
+pub fn read_project_bytes(bytes: &[u8]) -> Result<EditorFile> {
+    container::read_container_bytes(bytes)
+}
+
 /// Read and validate ALL boards of a project (F3 ZIP or F4 folder).
 pub fn read_multi_board_project(path: &Path) -> Result<MultiBoardFile> {
     Ok(open_multi_board_project(path)?.0)

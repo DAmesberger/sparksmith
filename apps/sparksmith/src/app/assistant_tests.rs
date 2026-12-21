@@ -340,6 +340,69 @@ fn a_new_project_starts_an_empty_conversation() -> Fallible {
 }
 
 #[test]
+fn untitled_document_replaced_never_collides_and_save_migrates_chat() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut ax = chat(SMALL, vec![text("First reply."), text("Second reply.")])?;
+    ax.app.assistant.data_dir = Some(dir.path().to_path_buf());
+    let doc = ax.app.engine.to_file();
+
+    // Replace the initial saved demo project with a first untitled document (`path: None`).
+    ax.app.replace(doc.clone(), None, None, false, None);
+    assert!(ax.app.files.path().is_none());
+    let first_key = ax.app.assistant.threads.project_key().to_owned();
+    assert!(ax.app.assistant.threads.is_untitled());
+
+    send(&mut ax, "Hello untitled one")?;
+    ax.until("first untitled turn finishes", idle)?;
+    assert!(!ax.app.assistant.history.is_empty());
+    // Untitled chat must never create files in assistant-threads/.
+    assert!(
+        !dir.path().join("assistant-threads").exists(),
+        "untitled session must not persist thread files to disk"
+    );
+
+    // Replacing with another untitled document allocates a distinct unique key
+    // and starts completely clean (APP-01).
+    ax.app.replace(doc.clone(), None, None, false, None);
+    assert!(ax.app.files.path().is_none());
+    let second_key = ax.app.assistant.threads.project_key().to_owned();
+    assert!(ax.app.assistant.threads.is_untitled());
+    assert_ne!(
+        first_key, second_key,
+        "each untitled document must receive a distinct unique identity"
+    );
+    assert!(ax.app.assistant.conversation.items.is_empty());
+    assert!(ax.app.assistant.history.is_empty());
+
+    // Chat in the second untitled document, then save it to a real path (APP-02):
+    // threads migrate in place and persist under the saved path.
+    send(&mut ax, "Design a 3V3 rail")?;
+    ax.until("second untitled turn finishes", idle)?;
+    let expected_history = ax.app.assistant.history.clone();
+    assert!(!expected_history.is_empty());
+
+    let saved_path = dir.path().join("saved-board.sparksmith");
+    let saved_key = saved_path.display().to_string();
+    ax.app
+        .files
+        .adopt(&ax.app.engine, Some(saved_path.clone()), None, false)?;
+    ax.app.sync_assistant_project_path();
+    assert_eq!(ax.app.assistant.threads.project_key(), saved_key);
+    assert!(!ax.app.assistant.threads.is_untitled());
+    assert_eq!(ax.app.assistant.history, expected_history);
+
+    // Opening a brand-new untitled document clears chat, and reopening the saved
+    // path via `replace` restores the migrated conversation from disk.
+    ax.app.replace(doc.clone(), None, None, false, None);
+    assert!(ax.app.assistant.history.is_empty());
+    ax.app
+        .replace(doc, Some(saved_path), None, false, None);
+    assert_eq!(ax.app.assistant.threads.project_key(), saved_key);
+    assert_eq!(ax.app.assistant.history, expected_history);
+    Ok(())
+}
+
+#[test]
 fn allow_for_this_session_lets_the_entry_run_without_asking_again() -> Fallible {
     let save = || tool("act", json!({"name": "project.save", "params": {}}));
     let mut ax = chat(

@@ -408,6 +408,23 @@ fn encode_container_bytes_matches_write_container() -> Result<()> {
 }
 
 #[test]
+fn read_project_bytes_round_trips_and_rejects_invalid_bytes() -> Result<()> {
+    let file = with_assets(vec![packed(b"solid body".to_vec(), "model/gltf-binary")])?;
+    let bytes = encode_container_bytes(&file)?;
+    let decoded = crate::read_project_bytes(&bytes)?;
+    assert_eq!(decoded, file);
+
+    assert!(crate::read_project_bytes(b"").is_err());
+    assert!(crate::read_project_bytes(b"not a zip archive").is_err());
+    let mut corrupted = bytes;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xff;
+    }
+    assert!(crate::read_project_bytes(&corrupted).is_err());
+    Ok(())
+}
+
+#[test]
 fn f3_zip_resave_reuses_unchanged_asset_blobs_deterministically() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("reuse.sparksmith");

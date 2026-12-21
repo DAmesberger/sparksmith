@@ -44,8 +44,25 @@ pub const QUICK_ASK_HELP_HITS: usize = 4;
 pub const QUICK_ASK_DIGEST_ISSUES: usize = 5;
 /// Default title of a project's initial design thread.
 pub const DEFAULT_MAIN_THREAD_TITLE: &str = "Main Design";
+/// Prefix for ephemeral per-session untitled document thread keys.
+const UNTITLED_PROJECT_KEY_PREFIX: &str = "untitled-";
 /// Persistence file schema version.
 const PERSIST_FORMAT: u32 = 1;
+
+/// Generate a fresh unique 128-bit UUIDv4 key for an unsaved untitled document
+/// so two untitled documents never collide within or across app launches.
+pub fn fresh_untitled_project_key() -> String {
+    format!(
+        "{UNTITLED_PROJECT_KEY_PREFIX}{}",
+        sparksmith_assist::model::new_harness_run_id()
+    )
+}
+
+/// Whether `key` identifies an unsaved untitled document (never persisted to or
+/// loaded from the on-disk thread store).
+pub fn is_untitled_project_key(key: &str) -> bool {
+    key == "untitled" || key.starts_with(UNTITLED_PROJECT_KEY_PREFIX)
+}
 /// Maximum persisted thread file size read back from disk (8 MiB).
 const MAX_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum length of a user-edited thread title.
@@ -173,7 +190,7 @@ pub struct ProjectThreadWorkspace {
 impl Default for ProjectThreadWorkspace {
     fn default() -> Self {
         Self {
-            project_key: "untitled".to_owned(),
+            project_key: fresh_untitled_project_key(),
             active_thread_id: "t-1".to_owned(),
             active_thread_title: DEFAULT_MAIN_THREAD_TITLE.to_owned(),
             active_updated_order: 1,
@@ -186,6 +203,15 @@ impl Default for ProjectThreadWorkspace {
 }
 
 impl ProjectThreadWorkspace {
+    #[cfg(test)]
+    pub fn project_key(&self) -> &str {
+        &self.project_key
+    }
+
+    pub fn is_untitled(&self) -> bool {
+        is_untitled_project_key(&self.project_key)
+    }
+
     pub fn active_thread_id(&self) -> &str {
         &self.active_thread_id
     }
@@ -381,13 +407,16 @@ impl ProjectThreadWorkspace {
         persist_dir: Option<&Path>,
     ) {
         let new_key = if new_project_key.trim().is_empty() {
-            "untitled".to_owned()
+            fresh_untitled_project_key()
         } else {
             new_project_key
         };
 
-        // Persist the outgoing project before archiving it.
-        if let Some(dir) = persist_dir {
+        // Persist the outgoing project before archiving it (never persist untitled
+        // documents to disk: they have no stable user path and cannot be reopened).
+        if let Some(dir) = persist_dir
+            && !self.is_untitled()
+        {
             let _ = self.save_current_project(dir, slot.conversation, slot.history);
         }
 
@@ -463,8 +492,9 @@ impl ProjectThreadWorkspace {
             }
         }
 
-        // 2. Try loading persisted threads from disk if available.
+        // 2. Try loading persisted threads from disk if available (never for untitled docs).
         if let Some(dir) = persist_dir
+            && !is_untitled_project_key(&new_key)
             && let Ok(Some(loaded)) = load_persisted_project(dir, &new_key)
             && !loaded.threads.is_empty()
         {
@@ -481,6 +511,38 @@ impl ProjectThreadWorkspace {
         self.parked_threads.clear();
     }
 
+    /// Re-key the active project's threads when a document is saved for the first
+    /// time (untitled -> path) or saved to a new path (`Save As`), keeping the live
+    /// conversation, `history`, and parked threads intact and persisting them under
+    /// the new path key.
+    pub fn migrate_project_key(
+        &mut self,
+        new_project_key: String,
+        active_conv: &Conversation,
+        active_history: &[Message],
+        persist_dir: Option<&Path>,
+    ) -> bool {
+        let trimmed = new_project_key.trim();
+        if trimmed.is_empty() || trimmed == self.project_key {
+            return false;
+        }
+        let next_key = trimmed.to_owned();
+        self.project_key = next_key.clone();
+        self.archived_projects
+            .retain(|p| p.project_key != next_key);
+
+        let has_content = !active_history.is_empty()
+            || !active_conv.items.is_empty()
+            || !self.parked_threads.is_empty();
+        if has_content
+            && let Some(dir) = persist_dir
+            && !self.is_untitled()
+        {
+            let _ = self.save_current_project(dir, active_conv, active_history);
+        }
+        true
+    }
+
     /// Save the current project's threads (active + parked) to `dir` as JSON.
     pub fn save_current_project(
         &self,
@@ -488,6 +550,9 @@ impl ProjectThreadWorkspace {
         active_conv: &Conversation,
         active_history: &[Message],
     ) -> Result<PathBuf, String> {
+        if self.is_untitled() {
+            return Err("untitled documents are not persisted to disk".into());
+        }
         let mut threads = Vec::with_capacity(self.thread_count());
         threads.push(PersistedThread::from_live(
             &self.active_thread_id,
@@ -524,10 +589,13 @@ impl ProjectThreadWorkspace {
         slot: ActiveThreadSlot<'_>,
     ) -> Result<bool, String> {
         self.project_key = if project_key.trim().is_empty() {
-            "untitled".to_owned()
+            fresh_untitled_project_key()
         } else {
             project_key.to_owned()
         };
+        if self.is_untitled() {
+            return Ok(false);
+        }
         let Some(loaded) = load_persisted_project(dir, &self.project_key)? else {
             return Ok(false);
         };
@@ -1523,6 +1591,164 @@ mod tests {
         // Switch back to Beta from in-memory archive still preserves Beta.
         h.switch_project("/projects/beta.sparksmith", Some(&tmp));
         assert_eq!(h.history, beta_hist);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn untitled_sessions_use_unique_keys_never_persist_and_never_collide()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!(
+            "sparksmith-untitled-iso-{}",
+            sparksmith_assist::model::new_harness_run_id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Two brand-new untitled sessions get distinct unique untitled keys.
+        let mut first_launch = Harness::new();
+        let mut second_launch = Harness::new();
+        assert!(first_launch.ws.is_untitled());
+        assert!(second_launch.ws.is_untitled());
+        assert_ne!(
+            first_launch.ws.project_key(),
+            second_launch.ws.project_key(),
+            "separate untitled sessions must never share a project key"
+        );
+
+        // Chat in first untitled session and switch away with a real persist dir:
+        // nothing must be written to disk for an untitled document.
+        first_launch
+            .history
+            .push(msg(Role::User, "Secret untitled board notes"));
+        first_launch.conv.push(Item::You {
+            text: "Secret untitled board notes".into(),
+            context: "PCB".into(),
+            attachments: Vec::new(),
+            snapshots: Vec::new(),
+        });
+        assert!(
+            first_launch
+                .ws
+                .save_current_project(&tmp, &first_launch.conv, &first_launch.history)
+                .is_err(),
+            "untitled workspaces must refuse disk persistence"
+        );
+        first_launch.switch_project("", Some(&tmp));
+        assert!(
+            first_launch.history.is_empty() && first_launch.conv.items.is_empty(),
+            "switching to a new untitled document must start empty"
+        );
+        let store_dir = tmp.join("assistant-threads");
+        let persisted_files = std::fs::read_dir(&store_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            persisted_files, 0,
+            "untitled sessions must never write persisted thread files"
+        );
+
+        // Even if a legacy `untitled` or `untitled-1` file exists on disk from an older
+        // version, switching to a new untitled session must never load it.
+        std::fs::create_dir_all(&store_dir)?;
+        let legacy_payload = PersistedProjectThreads {
+            format: PERSIST_FORMAT,
+            project_key: "untitled-1".into(),
+            active_thread_id: "t-1".into(),
+            threads: vec![PersistedThread {
+                id: "t-1".into(),
+                title: "Leaked".into(),
+                updated_order: 1,
+                harness_run_id: "legacy-run".into(),
+                harness_turn: 1,
+                transcript: vec![PersistedTranscriptItem::Reply {
+                    text: "Leaked reply from another project".into(),
+                }],
+                history: vec![msg(Role::Assistant, "Leaked reply from another project")],
+            }],
+        };
+        let _ = save_persisted_project(&tmp, &legacy_payload)?;
+        second_launch.switch_project("", Some(&tmp));
+        assert!(second_launch.history.is_empty());
+        assert!(second_launch.conv.items.is_empty());
+        assert!(!second_launch.load_from_disk(&tmp, "untitled-1")?);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn saving_untitled_document_migrates_threads_to_saved_path_and_persists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!(
+            "sparksmith-untitled-migrate-{}",
+            sparksmith_assist::model::new_harness_run_id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut h = Harness::new();
+        assert!(h.ws.is_untitled());
+        h.history.push(msg(Role::User, "Design a 24V to 5V buck."));
+        h.history
+            .push(msg(Role::Assistant, "Placed LMR33620 buck stage."));
+        h.conv.push(Item::You {
+            text: "Design a 24V to 5V buck.".into(),
+            context: "Schematic".into(),
+            attachments: Vec::new(),
+            snapshots: Vec::new(),
+        });
+        let main_id = h.ws.active_thread_id().to_owned();
+        let main_hist = h.history.clone();
+
+        let rf_id = h.create_and_switch(Some("EMI Filter"));
+        h.history
+            .push(msg(Role::User, "Add common-mode choke on VIN."));
+        let rf_hist = h.history.clone();
+
+        // Still untitled -> nothing on disk yet.
+        assert!(!tmp.join("assistant-threads").exists());
+
+        // First Save migrates untitled -> /projects/buck.sparksmith without clearing chat.
+        let saved_key = "/projects/buck.sparksmith";
+        assert!(h.ws.migrate_project_key(
+            saved_key.into(),
+            &h.conv,
+            &h.history,
+            Some(&tmp),
+        ));
+        assert_eq!(h.ws.project_key(), saved_key);
+        assert!(!h.ws.is_untitled());
+        assert_eq!(h.ws.active_thread_id(), rf_id);
+        assert_eq!(h.history, rf_hist);
+
+        // Cold restart opening the saved path restores BOTH threads intact.
+        let mut cold = Harness::new();
+        cold.switch_project(saved_key, Some(&tmp));
+        assert_eq!(cold.ws.active_thread_id(), rf_id);
+        assert_eq!(cold.ws.active_thread_title(), "EMI Filter");
+        assert_eq!(cold.history, rf_hist);
+        assert!(cold.switch_to(&main_id));
+        assert_eq!(cold.history, main_hist);
+
+        // Save As to a second path scopes subsequent chat to the new path without
+        // mutating the first path's persisted history.
+        let save_as_key = "/projects/buck-rev2.sparksmith";
+        assert!(h.ws.migrate_project_key(
+            save_as_key.into(),
+            &h.conv,
+            &h.history,
+            Some(&tmp),
+        ));
+        h.history.push(msg(Role::User, "Rev2 only note"));
+        let _ = h.ws.save_current_project(&tmp, &h.conv, &h.history)?;
+
+        let mut cold_v1 = Harness::new();
+        cold_v1.switch_project(saved_key, Some(&tmp));
+        assert_eq!(cold_v1.history, rf_hist);
+
+        let mut cold_v2 = Harness::new();
+        cold_v2.switch_project(save_as_key, Some(&tmp));
+        assert_eq!(cold_v2.history.len(), rf_hist.len() + 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())

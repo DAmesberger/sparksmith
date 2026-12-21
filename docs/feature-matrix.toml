@@ -4,7 +4,7 @@
 
 [meta]
 schema_version = 1
-walked_ui_commands = 230
+walked_ui_commands = 231
 walked_panels = 16
 walked_core_operations = 15
 walked_core_queries = 53
@@ -478,6 +478,7 @@ commands = [
     "pcb.cancel",
     "pcb.delete",
     "pcb.layout",
+    "pcb.pin-swap",
     "pcb.place",
     "pcb.place-fiducial",
     "pcb.rotate",
