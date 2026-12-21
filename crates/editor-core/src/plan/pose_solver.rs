@@ -628,7 +628,12 @@ impl<'a> SolverCtx<'a> {
                 )
                 && gap > SOLVER_FLUSH_GAP_MM
             {
-                antenna_cost += 45.0 * (gap - SOLVER_FLUSH_GAP_MM);
+                let step = if gap > crate::layout::antenna::MAX_RECESSED_MM {
+                    250.0
+                } else {
+                    0.0
+                };
+                antenna_cost += step + 400.0 * (gap - SOLVER_FLUSH_GAP_MM);
             }
         }
 
