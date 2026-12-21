@@ -556,6 +556,34 @@ impl NativeExportReview {
     }
 }
 
+/// How an admitted live MCP call interacts with the open document for Co-op
+/// Room authorization and reconciler forwarding.
+#[derive(Clone, Debug)]
+pub enum CoopAction {
+    /// Read-only, view-only, dry-run, or non-document-mutating export/query.
+    ReadOnly,
+    /// One or more core [`sparksmith_core::Operation`]s (`project.apply`,
+    /// `project.apply_all`, `project.apply_update`, or any catalog operation entry).
+    Operations {
+        expected_revision: Option<u64>,
+        operations: Vec<sparksmith_core::Operation>,
+        batch: bool,
+    },
+    /// Undo one step (`project.undo`).
+    Undo { expected_revision: u64 },
+    /// Redo one step (`project.redo`).
+    Redo { expected_revision: u64 },
+    /// Document-mutating request that cannot be expressed as replicated Co-op operations.
+    UnsupportedMutation,
+}
+
+/// Record the session's current [`document_id`] as observed (e.g. after a
+/// live Co-op reconciler update advances `Engine::opening()` in place).
+pub fn observe_document(session: &Session) {
+    let id = document_id(session);
+    session.observe_live_document(&id);
+}
+
 /// A call the window may run, with the grant it was admitted under.
 #[derive(Clone, Debug)]
 pub struct Admitted {
@@ -596,6 +624,43 @@ impl Admitted {
     /// Whether it is a dry run, which keeps nothing.
     pub fn dry_run(&self) -> bool {
         self.call.dry_run
+    }
+    /// Classify how this admitted call interacts with the open document so
+    /// desktop hosts can enforce Co-op Room permissions and route mutations
+    /// through the authoritative Co-op reconciler.
+    pub fn coop_action(&self) -> CoopAction {
+        if self.call.dry_run || matches!(self.class, Class::Read | Class::Show) {
+            return CoopAction::ReadOnly;
+        }
+        let Ok(target) = front::read(&self.call) else {
+            return CoopAction::UnsupportedMutation;
+        };
+        match target.request {
+            crate::Request::Apply(params) => CoopAction::Operations {
+                expected_revision: Some(params.expected_revision),
+                operations: vec![params.operation],
+                batch: false,
+            },
+            crate::Request::ApplyAll(params) => CoopAction::Operations {
+                expected_revision: Some(params.expected_revision),
+                operations: params.operations,
+                batch: true,
+            },
+            crate::Request::ApplyUpdate(params) => CoopAction::Operations {
+                expected_revision: Some(params.expected_revision),
+                operations: vec![sparksmith_core::Operation::Update(Box::new(params))],
+                batch: false,
+            },
+            crate::Request::Undo(params) => CoopAction::Undo {
+                expected_revision: params.expected_revision,
+            },
+            crate::Request::Redo(params) => CoopAction::Redo {
+                expected_revision: params.expected_revision,
+            },
+            crate::Request::New(_) | crate::Request::Open(_) => CoopAction::UnsupportedMutation,
+            _ if target.expected.is_some() => CoopAction::UnsupportedMutation,
+            _ => CoopAction::ReadOnly,
+        }
     }
 }
 

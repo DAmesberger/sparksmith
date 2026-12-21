@@ -1824,14 +1824,32 @@ struct HandleHttpContext {
     ws_token: Option<Secret>,
 }
 
+enum OutboundWork {
+    Frame(CollabWsFrame<CollabOpPayload>),
+    /// Upload any unuploaded CAS blobs on the background worker thread BEFORE
+    /// transmitting the op frame over the WebSocket so UI frames never block on HTTP I/O.
+    OpWithAssets {
+        envelope: CollabOpEnvelope<CollabOpPayload>,
+        assets: Vec<(ContentHash, Vec<u8>)>,
+    },
+}
+
+enum OutboundChannel {
+    Worker(Sender<OutboundWork>),
+    #[cfg(any(test, feature = "test-fixtures"))]
+    TestFrames(Sender<CollabWsFrame<CollabOpPayload>>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_worker(
     mut ws: WsConnection,
     session_id_bg: String,
+    http_ctx: Option<Arc<HandleHttpContext>>,
+    uploaded_assets_bg: Arc<Mutex<BTreeSet<ContentHash>>>,
     peers_bg: Arc<Mutex<BTreeMap<String, CollabPresence>>>,
     seq_bg: Arc<Mutex<SeqTracker>>,
     seen_bg: Arc<Mutex<BTreeSet<String>>>,
-    out_rx: Receiver<CollabWsFrame<CollabOpPayload>>,
+    out_rx: Receiver<OutboundWork>,
     in_ops_tx: Sender<CollabIncomingOp>,
     in_echo_tx: Sender<CollabIncomingOp>,
     events_tx_bg: Sender<CollabEvent>,
@@ -1845,13 +1863,109 @@ fn spawn_handle_worker(
         .name("sparksmith-collab-ws".into())
         .spawn(move || {
             while !stop_bg.load(Ordering::Acquire) && !ws.is_closed() {
-                while let Ok(frame) = out_rx.try_recv() {
+                while let Ok(work) = out_rx.try_recv() {
                     if stop_bg.load(Ordering::Acquire)
                         || e2ee_revoked_bg.load(Ordering::Acquire)
                         || resync_required_bg.load(Ordering::Acquire)
                     {
                         break;
                     }
+                    let frame = match work {
+                        OutboundWork::Frame(frame) => frame,
+                        OutboundWork::OpWithAssets { envelope, assets } => {
+                            let mut upload_err: Option<CollabError> = None;
+                            for (hash, bytes) in assets {
+                                if stop_bg.load(Ordering::Acquire)
+                                    || e2ee_revoked_bg.load(Ordering::Acquire)
+                                    || resync_required_bg.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                let already_uploaded = uploaded_assets_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .contains(&hash);
+                                if already_uploaded {
+                                    continue;
+                                }
+                                if let Some(ctx) = &http_ctx {
+                                    match ctx.http.upload_board_asset(
+                                        &ctx.project,
+                                        &ctx.board,
+                                        &bytes,
+                                    ) {
+                                        Ok(receipt) => {
+                                            if receipt.sha256 != hash {
+                                                upload_err = Some(CollabError::Integrity(format!(
+                                                    "uploaded asset hash mismatch (expected {hash}, server returned {})",
+                                                    receipt.sha256
+                                                )));
+                                                break;
+                                            }
+                                            uploaded_assets_bg
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .insert(hash);
+                                        }
+                                        Err(err) => {
+                                            upload_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    uploaded_assets_bg
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(hash);
+                                }
+                            }
+                            if let Some(err) = upload_err {
+                                match err {
+                                    CollabError::E2eeUnsupported { message } => {
+                                        let reason = normalize_e2ee_reason(&message);
+                                        *revoked_msg_bg
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner) =
+                                            Some(reason.clone());
+                                        e2ee_revoked_bg.store(true, Ordering::Release);
+                                        stop_bg.store(true, Ordering::Release);
+                                        let _ = ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
+                                        let _ = events_tx_bg.send(CollabEvent::ServerError {
+                                            code: codes::E2EE_COLLAB_UNSUPPORTED.to_owned(),
+                                            message: reason.clone(),
+                                        });
+                                        let _ = events_tx_bg
+                                            .send(CollabEvent::Closed { code: 1008, reason });
+                                    }
+                                    other => {
+                                        let reason = format_resync_required_message(&format!(
+                                            "failed to upload Co-op asset: {other}"
+                                        ));
+                                        *resync_msg_bg
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner) =
+                                            Some(reason.clone());
+                                        resync_required_bg.store(true, Ordering::Release);
+                                        stop_bg.store(true, Ordering::Release);
+                                        let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
+                                        let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
+                                            message: reason.clone(),
+                                        });
+                                        let _ = events_tx_bg
+                                            .send(CollabEvent::Closed { code: 1008, reason });
+                                    }
+                                }
+                                break;
+                            }
+                            if stop_bg.load(Ordering::Acquire)
+                                || e2ee_revoked_bg.load(Ordering::Acquire)
+                                || resync_required_bg.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            CollabWsFrame::Op(envelope)
+                        }
+                    };
                     if let Ok(json) = serde_json::to_string(&frame)
                         && ws.send_text(&json).is_err()
                     {
@@ -2063,14 +2177,14 @@ pub struct CollabSessionHandle {
     role: CollabRole,
     base_revision: ContentHash,
     id_lease: Option<IdLease>,
-    http_ctx: Option<HandleHttpContext>,
+    http_ctx: Option<Arc<HandleHttpContext>>,
     next_op_seq: AtomicU64,
     seq_tracker: Arc<Mutex<SeqTracker>>,
     peers: Arc<Mutex<BTreeMap<String, CollabPresence>>>,
     seen_local_ops: Arc<Mutex<BTreeSet<String>>>,
-    uploaded_assets: Mutex<BTreeSet<ContentHash>>,
+    uploaded_assets: Arc<Mutex<BTreeSet<ContentHash>>>,
     asset_cache: Mutex<BTreeMap<ContentHash, Vec<u8>>>,
-    out_tx: Mutex<Sender<CollabWsFrame<CollabOpPayload>>>,
+    out_tx: Mutex<OutboundChannel>,
     in_ops_tx: Sender<CollabIncomingOp>,
     in_ops_rx: Mutex<Receiver<CollabIncomingOp>>,
     in_echo_tx: Sender<CollabIncomingOp>,
@@ -2083,6 +2197,11 @@ pub struct CollabSessionHandle {
     resync_required: Arc<AtomicBool>,
     resync_message: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
+}
+
+struct PreparedOutboundAssets {
+    hashes: Vec<ContentHash>,
+    pending: Vec<(ContentHash, Vec<u8>)>,
 }
 
 impl CollabSessionHandle {
@@ -2123,14 +2242,23 @@ impl CollabSessionHandle {
         let revoked_message = Arc::new(Mutex::new(None::<String>));
         let resync_required = Arc::new(AtomicBool::new(false));
         let resync_message = Arc::new(Mutex::new(None::<String>));
-        let (out_tx, out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
+        let (out_tx, out_rx) = mpsc::channel::<OutboundWork>();
         let (in_ops_tx, in_ops_rx) = mpsc::channel::<CollabIncomingOp>();
         let (in_echo_tx, in_echo_rx) = mpsc::channel::<CollabIncomingOp>();
         let (in_events_tx, in_events_rx) = mpsc::channel::<CollabEvent>();
+        let uploaded_assets = Arc::new(Mutex::new(BTreeSet::new()));
+        let http_ctx = Arc::new(HandleHttpContext {
+            http,
+            project,
+            board: board.clone(),
+            ws_token,
+        });
 
         let worker = spawn_handle_worker(
             ws,
             reply.session_id.clone(),
+            Some(Arc::clone(&http_ctx)),
+            Arc::clone(&uploaded_assets),
             Arc::clone(&peers),
             Arc::clone(&seq_tracker),
             Arc::clone(&seen_local_ops),
@@ -2147,24 +2275,19 @@ impl CollabSessionHandle {
 
         Ok(Self {
             room_id: reply.room_id,
-            board: board.clone(),
+            board,
             session_id: reply.session_id,
             role: reply.role,
             base_revision: reply.base_revision,
             id_lease: reply.id_lease,
-            http_ctx: Some(HandleHttpContext {
-                http,
-                project,
-                board,
-                ws_token,
-            }),
+            http_ctx: Some(http_ctx),
             next_op_seq: AtomicU64::new(1),
             seq_tracker,
             peers,
             seen_local_ops,
-            uploaded_assets: Mutex::new(BTreeSet::new()),
+            uploaded_assets,
             asset_cache: Mutex::new(BTreeMap::new()),
-            out_tx: Mutex::new(out_tx),
+            out_tx: Mutex::new(OutboundChannel::Worker(out_tx)),
             in_ops_tx,
             in_ops_rx: Mutex::new(in_ops_rx),
             in_echo_tx,
@@ -2237,9 +2360,9 @@ impl CollabSessionHandle {
             seq_tracker: Arc::new(Mutex::new(SeqTracker::new(initial_seq))),
             peers: Arc::new(Mutex::new(BTreeMap::new())),
             seen_local_ops: Arc::new(Mutex::new(BTreeSet::new())),
-            uploaded_assets: Mutex::new(BTreeSet::new()),
+            uploaded_assets: Arc::new(Mutex::new(BTreeSet::new())),
             asset_cache: Mutex::new(BTreeMap::new()),
-            out_tx: Mutex::new(out_tx),
+            out_tx: Mutex::new(OutboundChannel::TestFrames(out_tx)),
             in_ops_tx: in_ops_tx.clone(),
             in_ops_rx: Mutex::new(in_ops_rx),
             in_echo_tx,
@@ -2578,11 +2701,86 @@ impl CollabSessionHandle {
         Ok(client_op_id)
     }
 
+    /// Validate local integrity and cache CAS assets without performing any
+    /// blocking HTTP I/O on the caller (UI) thread. Returns the full hash list
+    /// to attach to the op envelope plus the subset of unuploaded blobs to hand
+    /// to the background worker thread via [`Self::send_op_envelope_with_assets`].
+    fn prepare_assets_for_outbound(
+        &self,
+        assets: &[(ContentHash, Vec<u8>)],
+    ) -> Result<PreparedOutboundAssets, CollabError> {
+        if assets.is_empty() {
+            return Ok(PreparedOutboundAssets {
+                hashes: Vec::new(),
+                pending: Vec::new(),
+            });
+        }
+        self.ensure_outbound_allowed()?;
+        if !self.role.can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot upload assets to a cooperative editing room.".into(),
+            });
+        }
+        let mut hashes = Vec::with_capacity(assets.len());
+        let mut pending = Vec::new();
+        for (hash, bytes) in assets {
+            let actual = bytes_hash(bytes);
+            if actual != *hash {
+                return Err(CollabError::Integrity(format!(
+                    "asset SHA-256 mismatch before upload (expected {hash}, got {actual})"
+                )));
+            }
+            let already_uploaded = self
+                .uploaded_assets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(hash);
+            if !already_uploaded {
+                pending.push((*hash, bytes.clone()));
+            }
+            self.asset_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(*hash)
+                .or_insert_with(|| bytes.clone());
+            hashes.push(*hash);
+        }
+        Ok(PreparedOutboundAssets { hashes, pending })
+    }
+
     /// Transmit a pre-constructed [`CollabOpEnvelope`] (built by
     /// [`CollabReconciler`]) verbatim over the live WebSocket stream.
     pub fn send_op_envelope(
         &self,
         envelope: CollabOpEnvelope<CollabOpPayload>,
+    ) -> Result<(), CollabError> {
+        let mut pending_assets = Vec::new();
+        if !envelope.payload.assets.is_empty() {
+            let uploaded = self
+                .uploaded_assets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cache = self
+                .asset_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for hash in &envelope.payload.assets {
+                if !uploaded.contains(hash)
+                    && let Some(bytes) = cache.get(hash)
+                {
+                    pending_assets.push((*hash, bytes.clone()));
+                }
+            }
+        }
+        self.send_op_envelope_with_assets(envelope, pending_assets)
+    }
+
+    /// Transmit a [`CollabOpEnvelope`] after uploading any `pending_assets` on
+    /// the background worker thread so UI frames never block on HTTP uploads.
+    pub fn send_op_envelope_with_assets(
+        &self,
+        envelope: CollabOpEnvelope<CollabOpPayload>,
+        pending_assets: Vec<(ContentHash, Vec<u8>)>,
     ) -> Result<(), CollabError> {
         self.ensure_outbound_allowed()?;
         if !self.role.can_edit() {
@@ -2594,11 +2792,35 @@ impl CollabSessionHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(envelope.client_op_id.clone());
-        self.out_tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(CollabWsFrame::Op(envelope))
-            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+        let out = self.out_tx.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*out {
+            OutboundChannel::Worker(tx) => {
+                let item = if pending_assets.is_empty() {
+                    OutboundWork::Frame(CollabWsFrame::Op(envelope))
+                } else {
+                    OutboundWork::OpWithAssets {
+                        envelope,
+                        assets: pending_assets,
+                    }
+                };
+                tx.send(item)
+                    .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+            }
+            #[cfg(any(test, feature = "test-fixtures"))]
+            OutboundChannel::TestFrames(tx) => {
+                if !pending_assets.is_empty() {
+                    let mut uploaded = self
+                        .uploaded_assets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for (hash, _) in pending_assets {
+                        uploaded.insert(hash);
+                    }
+                }
+                tx.send(CollabWsFrame::Op(envelope))
+                    .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+            }
+        }
     }
 
     /// Broadcast this client's live presence (cursor, selection, workspace).
@@ -2606,11 +2828,16 @@ impl CollabSessionHandle {
         self.ensure_outbound_allowed()?;
         presence.session_id = self.session_id.clone();
         presence.role = self.role;
-        self.out_tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(CollabWsFrame::Presence(presence))
-            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+        let out = self.out_tx.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*out {
+            OutboundChannel::Worker(tx) => tx
+                .send(OutboundWork::Frame(CollabWsFrame::Presence(presence)))
+                .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into())),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            OutboundChannel::TestFrames(tx) => tx
+                .send(CollabWsFrame::Presence(presence))
+                .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into())),
+        }
     }
 
     /// Close the live WebSocket transport temporarily without marking
@@ -2686,13 +2913,16 @@ impl CollabSessionHandle {
         };
         let _ = ws.set_read_timeout(Some(Duration::from_millis(20)));
 
-        let (new_out_tx, new_out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
-        *self.out_tx.lock().unwrap_or_else(PoisonError::into_inner) = new_out_tx;
+        let (new_out_tx, new_out_rx) = mpsc::channel::<OutboundWork>();
+        *self.out_tx.lock().unwrap_or_else(PoisonError::into_inner) =
+            OutboundChannel::Worker(new_out_tx);
         self.stop.store(false, Ordering::Release);
 
         let worker = spawn_handle_worker(
             ws,
             self.session_id.clone(),
+            self.http_ctx.clone(),
+            Arc::clone(&self.uploaded_assets),
             Arc::clone(&self.peers),
             Arc::clone(&self.seq_tracker),
             Arc::clone(&self.seen_local_ops),
@@ -3010,7 +3240,9 @@ impl CollabReconciler {
                 assets.push((hash, (*blob).to_vec()));
             }
         }
-        let uploaded_hashes = handle.upload_assets_if_needed(&assets)?;
+        let prepared = handle.prepare_assets_for_outbound(&assets)?;
+        let uploaded_hashes = prepared.hashes;
+        let pending_uploads = prepared.pending;
 
         let pre_snapshot = self.session.engine().to_file();
         let pre_engine = self.session.engine().fork();
@@ -3048,7 +3280,7 @@ impl CollabReconciler {
                 sent_at: envelope.sent_at,
             });
             self.refresh_live_state();
-            if let Err(err) = handle.send_op_envelope(envelope) {
+            if let Err(err) = handle.send_op_envelope_with_assets(envelope, pending_uploads) {
                 match &err {
                     CollabError::Offline(why) => {
                         self.mark_disconnected(why.clone());
@@ -3545,6 +3777,7 @@ mod tests {
         seen_client_ops: BTreeSet<String>,
         op_log: Vec<CollabOpEnvelope<CollabOpPayload>>,
         assets: HashMap<ContentHash, Vec<u8>>,
+        asset_upload_delay: Duration,
         subscribers: HashMap<String, Sender<CollabWsFrame<CollabOpPayload>>>,
     }
 
@@ -3584,6 +3817,7 @@ mod tests {
                 seen_client_ops: BTreeSet::new(),
                 op_log: Vec::new(),
                 assets: HashMap::new(),
+                asset_upload_delay: Duration::ZERO,
                 subscribers: HashMap::new(),
             }));
 
@@ -3618,6 +3852,11 @@ mod tests {
         fn set_e2ee_enabled(&self, enabled: bool) {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.e2ee_enabled = enabled;
+        }
+
+        fn set_asset_upload_delay(&self, delay: Duration) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.asset_upload_delay = delay;
         }
 
         fn set_policy_fail_status(&self, status: Option<u16>) {
@@ -4015,6 +4254,13 @@ mod tests {
         if method == "PUT"
             && let Some((_, hash_hex)) = path.split_once("/collab/assets/")
         {
+            let delay = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .asset_upload_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(&role) = guard.token_roles.get(&bearer) else {
                 write_http_json(
@@ -5460,6 +5706,85 @@ mod tests {
         handle_a.disconnect();
         handle_b.disconnect();
         room_c.disconnect();
+        Ok(())
+    }
+
+    #[test]
+    fn apply_local_and_broadcast_uploads_assets_off_caller_thread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine_a = Engine::demo()?;
+        let mut engine_b = engine_a.fork();
+        let base_hash = canonical_project_sha256(engine_a.project())?;
+        let project_ref = test_project_ref()?;
+
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-a".into(), CollabRole::Owner);
+        tokens.insert("tok-b".into(), CollabRole::Editor);
+        let relay = MockRelay::start(project_ref.clone(), base_hash, tokens, false, 1_000)?;
+        relay.set_asset_upload_delay(Duration::from_millis(350));
+        let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
+
+        let handle_a = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+            project_ref.clone(),
+            BoardSlug::main(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Alice".into(),
+                ..Default::default()
+            },
+        )?;
+        let handle_b = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-b")?)?,
+            project_ref,
+            BoardSlug::main(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Bob".into(),
+                ..Default::default()
+            },
+        )?;
+
+        let mut rec_a = CollabReconciler::from_handle(&handle_a, &engine_a);
+        let mut rec_b = CollabReconciler::from_handle(&handle_b, &engine_b);
+
+        let blob = b"OFF-THREAD-CAS-UPLOAD-BLOB-APP-P0-1".to_vec();
+        let blob_hash = bytes_hash(&blob);
+
+        let started = Instant::now();
+        rec_a.apply_local_and_broadcast(
+            &handle_a,
+            &mut engine_a,
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Uploaded Off UI Thread".into(),
+            }),
+            &[blob.as_slice()],
+            8000,
+            Evaluators::default(),
+        )?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "apply_local_and_broadcast blocked caller thread for {elapsed:?} during CAS asset upload"
+        );
+        assert_eq!(engine_a.project().name, "Uploaded Off UI Thread");
+
+        // Wait for the background worker to finish uploading the CAS asset and broadcasting seq=1.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while (rec_a.applied_server_seq() < 1 || rec_b.applied_server_seq() < 1)
+            && Instant::now() < deadline
+        {
+            rec_a.poll_and_reconcile(&handle_a, &mut engine_a, Evaluators::default());
+            rec_b.poll_and_reconcile(&handle_b, &mut engine_b, Evaluators::default());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(rec_a.applied_server_seq(), 1);
+        assert_eq!(rec_b.applied_server_seq(), 1);
+        assert_eq!(engine_b.project().name, "Uploaded Off UI Thread");
+        assert_eq!(handle_b.download_and_verify_asset(blob_hash)?, blob);
+
+        handle_a.disconnect();
+        handle_b.disconnect();
         Ok(())
     }
 }

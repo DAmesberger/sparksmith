@@ -790,12 +790,6 @@ impl App {
             )
         )
         .then(|| Box::new(operation.clone()));
-        let coop_ops: Option<Vec<Operation>> =
-            self.project_sync.coop.is_editing_live().then(|| {
-                let mut ops = first.clone();
-                ops.push(operation.clone());
-                ops
-            });
         let propagates_shared = operation.area() == sparksmith_core::Area::Component
             || matches!(
                 operation,
@@ -803,7 +797,56 @@ impl App {
                     sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
                 )
             );
-        let applied = if first.is_empty() {
+        // When connected to a live Co-op Room, route edits ONLY through
+        // `coop_apply_local_op` so we never double-apply onto `self.engine`
+        // first (which breaks `Operation::Update` revision checks and wipes
+        // normal undo history on every edit).
+        let applied = if self.project_sync.coop.has_handle() {
+            let coop_result = if first.is_empty() || !self.project_sync.coop.is_editing_live() {
+                self.coop_apply_local_op(operation)
+            } else {
+                let mut fork = self.engine.fork();
+                let mut check = Ok(());
+                for pre in &first {
+                    if let Err(err) = fork.apply_hosted(fork.revision(), pre.clone(), evaluators) {
+                        check = Err(err);
+                        break;
+                    }
+                }
+                let check = check
+                    .and_then(|()| fork.apply_hosted(fork.revision(), operation.clone(), evaluators));
+                match check {
+                    Err(err) => Err(sparksmith_assist::collab_client::CollabError::Core(err)),
+                    Ok(_) => {
+                        let mut pre_result = Ok(());
+                        for pre in first {
+                            if let Err(err) = self.coop_apply_local_op(pre) {
+                                pre_result = Err(err);
+                                break;
+                            }
+                        }
+                        pre_result.and_then(|()| self.coop_apply_local_op(operation))
+                    }
+                }
+            };
+            match coop_result {
+                Ok(outcome) => Ok(outcome),
+                Err(sparksmith_assist::collab_client::CollabError::Core(err)) => Err(err),
+                Err(err) => {
+                    let _ = self.schematic.take_pending_block_region();
+                    let _ = self.schematic.take_pending_follow_op();
+                    if !matches!(
+                        err,
+                        sparksmith_assist::collab_client::CollabError::ReadOnly { .. }
+                            | sparksmith_assist::collab_client::CollabError::Conflict { .. }
+                            | sparksmith_assist::collab_client::CollabError::ResyncRequired { .. }
+                    ) {
+                        self.say(Level::Warning, format!("Co-op edit refused: {err}"));
+                    }
+                    return;
+                }
+            }
+        } else if first.is_empty() {
             self.engine.apply_hosted(revision, operation, evaluators)
         } else {
             let mut fork = self.engine.fork();
@@ -840,11 +883,6 @@ impl App {
                     self.project_workspace
                         .propagate_shared_library(&self.engine);
                 }
-                if let Some(ops) = coop_ops {
-                    for op in ops {
-                        self.forward_coop_local_op(op);
-                    }
-                }
                 if let sparksmith_core::Outcome::Published { revisions } = &outcome {
                     self.sources.auto_promote_published(&self.engine, revisions);
                 }
@@ -858,22 +896,23 @@ impl App {
                 // A block just made is selected, its name on its card.
                 if let sparksmith_core::Outcome::BlockAdded { block } = &outcome {
                     if let Some(region) = self.schematic.take_pending_block_region() {
-                        let rev = self.engine.revision();
-                        if self
-                            .engine
-                            .apply_hosted(
-                                rev,
-                                Operation::Block(
-                                    sparksmith_core::instances::blocks::BlockCommand::SetSheetRegion {
-                                        id: *block,
-                                        region: Some(region),
-                                    },
-                                ),
-                                evaluators,
-                            )
-                            .is_ok()
-                        {
-                            let _ = self.engine.join_last_step(rev);
+                        let set_region = Operation::Block(
+                            sparksmith_core::instances::blocks::BlockCommand::SetSheetRegion {
+                                id: *block,
+                                region: Some(region),
+                            },
+                        );
+                        if self.project_sync.coop.is_editing_live() {
+                            let _ = self.coop_apply_local_op(set_region);
+                        } else {
+                            let rev = self.engine.revision();
+                            if self
+                                .engine
+                                .apply_hosted(rev, set_region, evaluators)
+                                .is_ok()
+                            {
+                                let _ = self.engine.join_last_step(rev);
+                            }
                         }
                     }
                     self.pcb.select_block(*block);
@@ -911,9 +950,13 @@ impl App {
                     self.say(crate::kit::severity::Level::Ok, msg);
                 }
                 if let Some(follow) = self.schematic.take_pending_follow_op() {
-                    let rev = self.engine.revision();
-                    if self.engine.apply_hosted(rev, follow, evaluators).is_ok() {
-                        let _ = self.engine.join_last_step(rev);
+                    if self.project_sync.coop.is_editing_live() {
+                        let _ = self.coop_apply_local_op(follow);
+                    } else {
+                        let rev = self.engine.revision();
+                        if self.engine.apply_hosted(rev, follow, evaluators).is_ok() {
+                            let _ = self.engine.join_last_step(rev);
+                        }
                     }
                 }
                 if let sparksmith_core::Outcome::PartsKept { parts } = &outcome {
@@ -1224,9 +1267,24 @@ impl App {
                                 footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
                                 board: crate::pcb_editor::board_shape::host_evaluator(),
                             };
-                            let rev = self.engine.revision();
-                            match self.engine.apply_all_hosted(rev, ops, evaluators) {
-                                Ok(_) => {
+                            let applied_result: Result<(), String> = if self.is_coop_room_active() {
+                                if !self.project_sync.coop.is_editing_live() {
+                                    Err("Co-op Room is read-only or paused; autoroute result was not applied.".into())
+                                } else {
+                                    self.coop_apply_automated_ops(ops)
+                                        .map(|_| ())
+                                        .map_err(|err| format!("Co-op edit refused: {err}"))
+                                }
+                            } else {
+                                let rev = self.engine.revision();
+                                self.engine
+                                    .apply_all_hosted(rev, ops, evaluators)
+                                    .map(|_| ())
+                                    .map_err(|err| crate::refusal::shown_error(&err))
+                            };
+                            match applied_result {
+                                Ok(()) => {
+                                    self.project_workspace.observe_active(&self.engine);
                                     let r = &plan.report;
                                     let swap_note = if r.pin_swaps_applied.is_empty() {
                                         String::new()
@@ -1258,7 +1316,7 @@ impl App {
                                     ctx.request_repaint();
                                 }
                                 Err(err) => {
-                                    self.say(Level::Warning, crate::refusal::shown_error(&err));
+                                    self.say(Level::Warning, err);
                                 }
                             }
                         }
@@ -1971,8 +2029,31 @@ impl App {
         self.inspector_mode = self.inspector_mode.toggled();
     }
 
+    /// Whether Undo is currently available in the active workspace / Co-op Room.
+    pub(super) fn can_undo(&self) -> bool {
+        if self.assembly.workspace_active {
+            self.assembly.can_undo()
+        } else if self.project_sync.coop.has_handle() {
+            self.project_sync.coop.can_undo()
+        } else {
+            self.engine.can_undo()
+        }
+    }
+
+    /// Whether Redo is currently available in the active workspace / Co-op Room.
+    pub(super) fn can_redo(&self) -> bool {
+        if self.assembly.workspace_active {
+            self.assembly.can_redo()
+        } else if self.project_sync.coop.has_handle() {
+            self.project_sync.coop.can_redo()
+        } else {
+            self.engine.can_redo()
+        }
+    }
+
     /// Undo or redo one step (assembly undo/redo when in 3D Assembly mode,
-    /// otherwise engine undo/redo with its history title).
+    /// per-user compensating undo/redo when in a live Co-op Room, otherwise
+    /// engine undo/redo with its history title).
     fn history(&mut self, redo: bool) {
         if self.assembly.workspace_active {
             let res = if redo {
@@ -1988,6 +2069,47 @@ impl App {
                 }
                 Ok(None) => {}
                 Err(err) => self.say(Level::Error, err),
+            }
+            return;
+        }
+        if self.project_sync.coop.has_handle() {
+            let title = if redo {
+                self.project_sync.coop.redo_title()
+            } else {
+                self.project_sync.coop.undo_title()
+            };
+            let result = if redo {
+                self.coop_redo_local()
+            } else {
+                self.coop_undo_local()
+            };
+            match result {
+                Ok(0) => {
+                    let what = if redo {
+                        "Nothing to redo"
+                    } else {
+                        "Nothing to undo"
+                    };
+                    self.say(Level::Info, what);
+                }
+                Ok(_) => {
+                    self.clear_error();
+                    self.project_workspace.observe_active(&self.engine);
+                    self.project_workspace
+                        .propagate_shared_library(&self.engine);
+                    let verb = if redo { "Redid" } else { "Undid" };
+                    if let Some(title) = title {
+                        self.say(Level::Info, format!("{verb}: {title}"));
+                    } else {
+                        self.say(Level::Info, format!("{verb} Co-op edit"));
+                    }
+                }
+                Err(err) => {
+                    if !err.is_read_only() {
+                        let kind = if redo { "redo" } else { "undo" };
+                        self.say(Level::Warning, format!("Co-op {kind} refused: {err}"));
+                    }
+                }
             }
             return;
         }

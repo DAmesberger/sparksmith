@@ -224,13 +224,13 @@ impl App {
                             self.files.request(Action::Save);
                         }
                         let undo = self.with_shortcut("Undo", AppCommand::Undo);
-                        let button = bar_icon(ui, "undo", &undo, self.engine.can_undo());
+                        let button = bar_icon(ui, "undo", &undo, self.can_undo());
                         reveal::register(&ctx, Target::App(AppCommand::Undo), button.rect);
                         if button.clicked() {
                             self.history(false);
                         }
                         let redo = self.with_shortcut("Redo", AppCommand::Redo);
-                        let button = bar_icon(ui, "redo", &redo, self.engine.can_redo());
+                        let button = bar_icon(ui, "redo", &redo, self.can_redo());
                         reveal::register(&ctx, Target::App(AppCommand::Redo), button.rect);
                         if button.clicked() {
                             self.history(true);

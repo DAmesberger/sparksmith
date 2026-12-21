@@ -828,6 +828,14 @@ pub(super) struct CoopRoomState {
 }
 
 impl CoopRoomState {
+    pub(super) fn has_handle(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    pub(super) fn is_read_only_viewer(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.role().can_edit())
+    }
+
     pub(super) fn is_editing_live(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| {
             h.role().can_edit()
@@ -838,6 +846,34 @@ impl CoopRoomState {
                     .as_ref()
                     .is_none_or(|r| r.sync_state().is_live())
         })
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        self.is_editing_live()
+            && self
+                .reconciler
+                .as_ref()
+                .is_some_and(CollabReconciler::can_undo)
+    }
+
+    pub(super) fn can_redo(&self) -> bool {
+        self.is_editing_live()
+            && self
+                .reconciler
+                .as_ref()
+                .is_some_and(CollabReconciler::can_redo)
+    }
+
+    pub(super) fn undo_title(&self) -> Option<&'static str> {
+        self.reconciler
+            .as_ref()
+            .and_then(CollabReconciler::undo_title)
+    }
+
+    pub(super) fn redo_title(&self) -> Option<&'static str> {
+        self.reconciler
+            .as_ref()
+            .and_then(CollabReconciler::redo_title)
     }
 
     pub(super) fn is_active_or_connecting(&self) -> bool {
@@ -4836,9 +4872,15 @@ impl App {
     /// active board without falsely triggering an external document switch.
     pub(super) fn note_coop_engine_sync(&mut self) {
         let opening = self.engine.opening();
+        self.opening = opening;
         self.project_sync.last_observed_opening = opening;
         if let Some(binding) = self.project_sync.coop.active_binding.as_mut() {
             binding.engine_generation = opening;
+        }
+        if self.live.is_on() {
+            let host = self.host_file();
+            let (_, engine, live_mcp) = self.window_for_live(None);
+            live_mcp.session_observe_live(engine, &host);
         }
     }
 
@@ -4997,6 +5039,7 @@ impl App {
                 self.project_sync.coop.error = Some(message.clone());
                 self.say(Level::Warning, message.clone());
             }
+            CollabError::Core(_) => {}
             other => {
                 self.project_sync.coop.error = Some(other.to_string());
             }
@@ -5070,9 +5113,8 @@ impl App {
 
     /// Single authoritative engine entry point for live Co-op local edits,
     /// automated/AI edits, and asset-bearing operations. Enforces E2EE refusal,
-    /// read-only viewer role, CAS asset pre-upload, provisional op queuing, and
-    /// exact leased ID alignment on `self.engine`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// read-only viewer role, off-thread CAS asset upload queuing, provisional
+    /// op queuing, and exact leased ID alignment on `self.engine`.
     pub(super) fn coop_apply_local_op(
         &mut self,
         operation: sparksmith_core::Operation,
@@ -5119,6 +5161,7 @@ impl App {
         match result {
             Ok(outcome) => {
                 self.note_coop_engine_sync();
+                self.project_workspace.observe_active(&self.engine);
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(outcome)
@@ -5131,6 +5174,7 @@ impl App {
                 if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
                     let _ = reconciler.enforce_view_on_engine(&mut self.engine);
                     self.note_coop_engine_sync();
+                    self.project_workspace.observe_active(&self.engine);
                     self.files.observe(&self.engine, self.now);
                 }
                 self.handle_coop_error(&err);
@@ -5141,7 +5185,6 @@ impl App {
 
     /// Route an automated/AI edit batch through the exact same authoritative
     /// [`Self::coop_apply_local_op`] engine path.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn coop_apply_automated_ops(
         &mut self,
         operations: Vec<sparksmith_core::Operation>,
@@ -5185,6 +5228,7 @@ impl App {
         match result {
             Ok(count) => {
                 self.note_coop_engine_sync();
+                self.project_workspace.observe_active(&self.engine);
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(count)
@@ -5193,6 +5237,7 @@ impl App {
                 if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
                     let _ = reconciler.enforce_view_on_engine(&mut self.engine);
                     self.note_coop_engine_sync();
+                    self.project_workspace.observe_active(&self.engine);
                     self.files.observe(&self.engine, self.now);
                 }
                 self.handle_coop_error(&err);
@@ -5233,6 +5278,7 @@ impl App {
         match result {
             Ok(count) => {
                 self.note_coop_engine_sync();
+                self.project_workspace.observe_active(&self.engine);
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(count)
@@ -5241,27 +5287,12 @@ impl App {
                 if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
                     let _ = reconciler.enforce_view_on_engine(&mut self.engine);
                     self.note_coop_engine_sync();
+                    self.project_workspace.observe_active(&self.engine);
                     self.files.observe(&self.engine, self.now);
                 }
                 self.handle_coop_error(&err);
                 Err(err)
             }
-        }
-    }
-
-    /// Forward a locally committed user [`sparksmith_core::Operation`] to the
-    /// live Co-op Room through the authoritative [`Self::coop_apply_local_op`]
-    /// reconciler path (extracting & uploading any CAS assets, queuing the
-    /// provisional op, and restoring the authoritative view on ANY refusal).
-    pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
-        if !self.ensure_coop_binding_current() {
-            return;
-        }
-        if self.project_sync.coop.handle.is_none() {
-            return;
-        }
-        if let Err(err) = self.coop_apply_local_op(operation) {
-            self.say(Level::Warning, format!("Co-op edit refused: {err}"));
         }
     }
 
@@ -5439,6 +5470,7 @@ impl App {
                 if outcome.engine_updated {
                     applied_any = true;
                     self.note_coop_engine_sync();
+                    self.project_workspace.observe_active(&self.engine);
                     self.files.observe(&self.engine, self.now);
                 } else if outcome.confirmed_local_ops > 0 {
                     applied_any = true;
@@ -9459,6 +9491,194 @@ mod tests {
             ax.app.assistant.conversation.requested_mode(),
             ModelMode::EuSovereign
         );
+        Ok(())
+    }
+
+    #[test]
+    fn coop_live_app_apply_update_and_history_undo_redo_work() -> Fallible {
+        use sparksmith_assist::collab_client::{CollabIncomingOp, CollabWsFrame};
+        use sparksmith_core::Operation;
+        use sparksmith_core::collab::{CollabOpEnvelope, CollabOpPayload, CollabRole};
+        use sparksmith_core::layout::LayoutCommand;
+        use sparksmith_core::layout::arrange::PartMove;
+        use sparksmith_core::model::Layer;
+        use sparksmith_core::schematic::SchematicCommand;
+        use sparksmith_core::updates::{ApplyUpdate, Change};
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("coop-app-p0-1").ok_or("proj")?,
+        };
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            base_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+        let original_name = ax.app.engine.project().name.clone();
+        let r2 = ax.app.engine.project().instances[1].id;
+
+        let (handle, ops_tx, _events_tx, out_rx) =
+            CollabSessionHandle::for_test("room-p0-1", "sess-alice", CollabRole::Owner, base_sha, 0);
+        ax.app
+            .attach_test_coop_room(handle, pref, SyncBoardSlug::main(), base_sha);
+        ax.settle();
+        assert!(ax.app.project_sync.coop.is_editing_live());
+
+        // 1. Applying `Operation::Update` through `App::apply` must NOT fail as
+        //    stale and revert (no double-apply!).
+        let expected_rev = ax.app.engine.revision();
+        let update_op = Operation::Update(Box::new(ApplyUpdate {
+            expected_revision: expected_rev,
+            change: Change::Schematic {
+                command: SchematicCommand::RenameProject {
+                    name: "Updated Via App Apply".into(),
+                },
+            },
+            remove_conflicting_tracks: false,
+            merge_named_nets: false,
+        }));
+        ax.app
+            .apply(&ax.ctx, crate::refusal::Origin::Command, Some(update_op));
+        assert_eq!(
+            ax.app.engine.project().name,
+            "Updated Via App Apply",
+            "Operation::Update in live Co-op Room must stay applied and not revert as stale"
+        );
+        let CollabWsFrame::Op(mut env1) = out_rx.try_recv()? else {
+            return Err("expected broadcast Op frame for Operation::Update".into());
+        };
+        env1.seq = 1;
+        ops_tx.send(CollabIncomingOp {
+            seq: 1,
+            actor: env1.actor.clone(),
+            client_op_id: env1.client_op_id.clone(),
+            operation: env1.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: env1,
+        })?;
+        ax.settle();
+        assert_eq!(ax.app.engine.project().name, "Updated Via App Apply");
+
+        // 2. Apply an invertible UI edit via `App::apply`, then peer Bob moves R2 concurrently.
+        ax.app.apply(
+            &ax.ctx,
+            crate::refusal::Origin::Command,
+            Some(Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Invertible Co-op UI Rename".into(),
+            })),
+        );
+        assert_eq!(ax.app.engine.project().name, "Invertible Co-op UI Rename");
+        let CollabWsFrame::Op(mut env2) = out_rx.try_recv()? else {
+            return Err("expected broadcast Op frame for RenameProject".into());
+        };
+        env2.seq = 2;
+        ops_tx.send(CollabIncomingOp {
+            seq: 2,
+            actor: env2.actor.clone(),
+            client_op_id: env2.client_op_id.clone(),
+            operation: env2.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: env2,
+        })?;
+        ax.settle();
+
+        let bob_move = Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![PartMove {
+                instance: r2,
+                position: [36.0, 20.0],
+                rotation_deg: 90.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
+        });
+        ops_tx.send(CollabIncomingOp {
+            seq: 3,
+            actor: "sess-bob".into(),
+            client_op_id: "bob-move-1".into(),
+            operation: bob_move.clone(),
+            assets: Vec::new(),
+            envelope: CollabOpEnvelope {
+                room_id: "room-p0-1".into(),
+                seq: 3,
+                client_op_id: "bob-move-1".into(),
+                actor: "sess-bob".into(),
+                base_revision: base_sha,
+                sent_at: 1_765_000_103,
+                payload: CollabOpPayload {
+                    operation: bob_move,
+                    id_lease: None,
+                    assets: Vec::new(),
+                    published_drafts: None,
+                },
+                e2ee_epoch: None,
+                ciphertext_b64: None,
+            },
+        })?;
+        ax.settle();
+
+        // 3. Normal `App::history(false)` (⌘Z / toolbar Undo) must route to
+        //    Co-op compensating undo: reverts Alice's rename while preserving Bob's R2 move!
+        assert!(
+            ax.app.can_undo(),
+            "App::can_undo must reflect CollabReconciler undo availability in live Co-op Room"
+        );
+        assert!(!ax.app.can_redo());
+        ax.app.history(false);
+        assert_eq!(
+            ax.app.engine.project().name,
+            "Updated Via App Apply",
+            "App::history(false) in live Co-op Room must undo Alice's edit via CollabReconciler"
+        );
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r2)
+                .ok_or("R2")?
+                .position_mm(),
+            [36.0, 20.0],
+            "Co-op undo must preserve concurrent peer Bob's edit"
+        );
+        let CollabWsFrame::Op(mut undo_env) = out_rx.try_recv()? else {
+            return Err("expected broadcast Op frame for Co-op undo".into());
+        };
+        undo_env.seq = 4;
+        ops_tx.send(CollabIncomingOp {
+            seq: 4,
+            actor: undo_env.actor.clone(),
+            client_op_id: undo_env.client_op_id.clone(),
+            operation: undo_env.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: undo_env,
+        })?;
+        ax.settle();
+
+        // 4. Normal `App::history(true)` (⌘⇧Z / toolbar Redo) must route to Co-op redo!
+        assert!(
+            ax.app.can_redo(),
+            "App::can_redo must reflect CollabReconciler redo availability in live Co-op Room"
+        );
+        ax.app.history(true);
+        assert_eq!(
+            ax.app.engine.project().name,
+            "Invertible Co-op UI Rename",
+            "App::history(true) in live Co-op Room must redo Alice's edit via CollabReconciler"
+        );
+        let CollabWsFrame::Op(_redo_env) = out_rx.try_recv()? else {
+            return Err("expected broadcast Op frame for Co-op redo".into());
+        };
+        let _ = original_name;
         Ok(())
     }
 }
