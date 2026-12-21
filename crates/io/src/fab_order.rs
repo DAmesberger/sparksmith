@@ -45,6 +45,19 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+/// Blocking violation / refusal code when 1-click fab ordering is invoked on a
+/// panelized project (until unified panel ordering is implemented).
+pub const PANEL_ORDER_UNSUPPORTED_CODE: &str = "fabrication.panel_order_unsupported";
+const PANEL_ORDER_UNSUPPORTED_MESSAGE: &str =
+    "Panelized projects cannot be ordered via 1-click fab ordering yet.";
+const PANEL_ORDER_UNSUPPORTED_DETAIL: &str = "Export panel fabrication files directly (File -> Export fabrication or `sparksmith fab`) and upload them to your fabricator until unified panel ordering is supported.";
+
+fn panel_order_unsupported_error() -> String {
+    format!(
+        "{PANEL_ORDER_UNSUPPORTED_CODE}: {PANEL_ORDER_UNSUPPORTED_MESSAGE} {PANEL_ORDER_UNSUPPORTED_DETAIL}"
+    )
+}
+
 /// Extension key inside `sparksmith-project.json`'s `extensions` map used to
 /// persist a board's AISLER project ID across revisions (Rev 2, Rev 3, ...).
 pub const AISLER_PROJECT_ID_EXTENSION_KEY: &str = "io.sparksmith.fab.aisler_project_id";
@@ -121,20 +134,71 @@ impl FabProfileGateReport {
     }
 }
 
-/// Evaluate whether `project` can be ordered from `fabricator_id` under the
-/// matching-layer profile from `shipped_profiles`.
+/// Result of preparing and evaluating a board against a target fabricator's
+/// matching-layer [`RuleProfile`].
 ///
-/// Non-destructive: when the board's active profile already matches the target
-/// fabricator's profile, evaluates `project` directly without cloning;
-/// otherwise clones `project` in memory, applies the target profile via
-/// [`ProductionSnapshot::resolve`], and runs full preflight + DRC + process
-/// checks.
-pub fn check_fab_profile_compatibility(
-    project: &Project,
+/// Carries both the [`FabProfileGateReport`] and, when the target profile
+/// resolved and refilled cleanly, the exact [`ProductionSnapshot`] evaluated
+/// by preflight. Pass [`Self::snapshot`] to
+/// [`build_verified_fab_zip_from_snapshot`] so preflight, Gerber/drill
+/// generation, and geometric read-back all operate on the exact same resolved
+/// profile and refilled copper pours.
+pub struct PreparedFabOrder<'a> {
+    pub report: FabProfileGateReport,
+    snapshot: Option<ProductionSnapshot<'a>>,
+}
+
+impl<'a> PreparedFabOrder<'a> {
+    /// The exact resolved and refilled [`ProductionSnapshot`] that passed the
+    /// compatibility gate, or `None` when the board is not orderable.
+    pub fn snapshot(&self) -> Option<&ProductionSnapshot<'a>> {
+        if self.report.is_orderable() {
+            self.snapshot.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Prepare and evaluate `project` against `fabricator_id`'s matching-layer
+/// profile from `shipped_profiles`.
+///
+/// Single shared preparation path used by both the compatibility gate and the
+/// verified ZIP builder:
+/// - Explicitly refuses panelized projects (`fabrication.panel_order_unsupported`)
+///   so panel Gerbers can never be combined with single-board assembly files.
+/// - Resolves the target profile and refills computed copper pours once via
+///   [`ProductionSnapshot::resolve_refilled`], failing cleanly on refill error
+///   rather than falling back to stale copper.
+/// - Runs full preflight + DRC + process checks on that exact snapshot and
+///   retains the snapshot in [`PreparedFabOrder`] for packaging.
+pub fn prepare_fab_order<'a>(
+    project: &'a Project,
     fabricator_id: &str,
     shipped_profiles: &[RuleProfile],
-) -> FabProfileGateReport {
+) -> PreparedFabOrder<'a> {
     let layer_count = project.stackup.copper.len();
+
+    if project.production.panel.is_some() {
+        return PreparedFabOrder {
+            report: FabProfileGateReport {
+                fabricator_id: fabricator_id.to_owned(),
+                layer_count,
+                matched_profile_id: None,
+                matched_profile_name: None,
+                active_profile_matches_fab: false,
+                status: FabGateStatus::Incompatible,
+                violations: vec![FabGateViolation {
+                    code: PANEL_ORDER_UNSUPPORTED_CODE.into(),
+                    message: PANEL_ORDER_UNSUPPORTED_MESSAGE.into(),
+                    detail: Some(PANEL_ORDER_UNSUPPORTED_DETAIL.into()),
+                }],
+                warnings: Vec::new(),
+            },
+            snapshot: None,
+        };
+    }
+
     let Some(matched) = find_matching_profile(fabricator_id, layer_count, shipped_profiles) else {
         let offered = offered_layer_counts(fabricator_id, shipped_profiles);
         let detail = if offered.is_empty() {
@@ -148,21 +212,24 @@ pub fn check_fab_profile_compatibility(
                 list.join(", ")
             ))
         };
-        return FabProfileGateReport {
-            fabricator_id: fabricator_id.to_owned(),
-            layer_count,
-            matched_profile_id: None,
-            matched_profile_name: None,
-            active_profile_matches_fab: false,
-            status: FabGateStatus::NoMatchingProfile,
-            violations: vec![FabGateViolation {
-                code: "fab.no_matching_profile".into(),
-                message: format!(
-                    "Fabricator '{fabricator_id}' does not have a matching {layer_count}-layer profile."
-                ),
-                detail,
-            }],
-            warnings: Vec::new(),
+        return PreparedFabOrder {
+            report: FabProfileGateReport {
+                fabricator_id: fabricator_id.to_owned(),
+                layer_count,
+                matched_profile_id: None,
+                matched_profile_name: None,
+                active_profile_matches_fab: false,
+                status: FabGateStatus::NoMatchingProfile,
+                violations: vec![FabGateViolation {
+                    code: "fab.no_matching_profile".into(),
+                    message: format!(
+                        "Fabricator '{fabricator_id}' does not have a matching {layer_count}-layer profile."
+                    ),
+                    detail,
+                }],
+                warnings: Vec::new(),
+            },
+            snapshot: None,
         };
     };
 
@@ -194,7 +261,7 @@ pub fn check_fab_profile_compatibility(
     check_surface_finish(project, matched, &mut violations);
 
     // Fast-pass when the board's active profile is already identical to `matched`:
-    // `ProductionSnapshot::resolve(project, None)` borrows `project` with zero cloning.
+    // `ProductionSnapshot::resolve_refilled(project, None)` borrows `project` with zero cloning.
     let target_override =
         if active_profile_matches_fab && project.rules.profile.as_ref() == Some(matched) {
             None
@@ -202,39 +269,8 @@ pub fn check_fab_profile_compatibility(
             Some(matched)
         };
 
-    match ProductionSnapshot::resolve(project, target_override) {
-        Ok(snapshot) => {
-            // When evaluating against a different fab's profile in memory,
-            // copper fills computed under the original profile become stale
-            // solely due to the profile switch. Refill them on the in-memory
-            // clone so DRC checks the true refilled copper under the target
-            // fab's clearance and minimum-width rules.
-            let refilled_clone = if target_override.is_some()
-                && !project.fills.is_empty()
-                && project.fills.iter().all(|f| f.computed.is_some())
-            {
-                let mut candidate = snapshot.project().clone();
-                if let Ok(recomputed) = sparksmith_core::layout::fill::refill(
-                    &candidate,
-                    sparksmith_core::layout::fill::RefillTarget::All,
-                ) {
-                    for (id, copper) in recomputed {
-                        if let Some(fill) = candidate.fills.iter_mut().find(|f| f.id == id) {
-                            fill.computed = Some(copper);
-                        }
-                    }
-                    Some(candidate)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let eval_snapshot = match refilled_clone.as_ref() {
-                Some(candidate) => ProductionSnapshot::resolve(candidate, None).unwrap_or(snapshot),
-                None => snapshot,
-            };
+    let resolved_snapshot = match ProductionSnapshot::resolve_refilled(project, target_override) {
+        Ok(eval_snapshot) => {
             let resolved_profile = eval_snapshot
                 .project()
                 .rules
@@ -276,18 +312,31 @@ pub fn check_fab_profile_compatibility(
                 layer_count,
                 &mut warnings,
             );
+            Some(eval_snapshot)
         }
         Err(err) => {
-            violations.push(FabGateViolation {
-                code: "fab.profile_refused".into(),
-                message: err.to_string(),
-                detail: Some(format!(
-                    "Switch the board to '{}' ({}) to reconcile options and rules.",
-                    matched.name, matched.id
-                )),
-            });
+            if err.rule() == Some("fabrication.profile_refused") {
+                violations.push(FabGateViolation {
+                    code: "fab.profile_refused".into(),
+                    message: err.to_string(),
+                    detail: Some(format!(
+                        "Switch the board to '{}' ({}) to reconcile options and rules.",
+                        matched.name, matched.id
+                    )),
+                });
+            } else {
+                violations.push(FabGateViolation {
+                    code: err.rule().unwrap_or_else(|| err.code()).to_owned(),
+                    message: err.to_string(),
+                    detail: Some(
+                        "Fix or refill copper pours under the target fabricator's profile before ordering."
+                            .into(),
+                    ),
+                });
+            }
+            None
         }
-    }
+    };
 
     let status = if !violations.is_empty() {
         FabGateStatus::Incompatible
@@ -297,7 +346,7 @@ pub fn check_fab_profile_compatibility(
         FabGateStatus::Compatible
     };
 
-    FabProfileGateReport {
+    let report = FabProfileGateReport {
         fabricator_id: fabricator_id.to_owned(),
         layer_count,
         matched_profile_id: Some(matched.id.clone()),
@@ -306,16 +355,45 @@ pub fn check_fab_profile_compatibility(
         status,
         violations,
         warnings,
+    };
+
+    PreparedFabOrder {
+        report,
+        snapshot: resolved_snapshot,
     }
 }
 
+/// Evaluate whether `project` can be ordered from `fabricator_id` under the
+/// matching-layer profile from `shipped_profiles`.
+///
+/// Non-destructive wrapper around [`prepare_fab_order`].
+pub fn check_fab_profile_compatibility(
+    project: &Project,
+    fabricator_id: &str,
+    shipped_profiles: &[RuleProfile],
+) -> FabProfileGateReport {
+    prepare_fab_order(project, fabricator_id, shipped_profiles).report
+}
+
+fn fills_copper_equal(a: &Project, b: &Project) -> bool {
+    a.fills.len() == b.fills.len()
+        && a.fills.iter().zip(&b.fills).all(|(fa, fb)| {
+            fa.id == fb.id
+                && fa.computed.as_ref().map(|c| &c.regions)
+                    == fb.computed.as_ref().map(|c| &c.regions)
+        })
+}
+
 /// Evaluate every enabled provider in `manifest` (in canonical order) using
-/// [`check_fab_profile_compatibility`] and return rich per-provider
+/// [`prepare_fab_order`] and return rich per-provider
 /// [`FabCompatibilityEntry`] rows for public, non-E2EE Hub revisions (contract 1.16).
 ///
 /// `fab_zip_readback_verified` MUST be `true` only when
 /// [`build_public_hub_fab_zip`]'s 5 µm geometric `readback::check` passed.
-/// Each entry sets `readback_verified = report.is_orderable() && fab_zip_readback_verified`.
+/// Each entry sets `readback_verified = true` only when the provider is
+/// compatible, `fab_zip_readback_verified` is `true`, AND the provider's
+/// refilled copper pours match the board's stored copper pours contained in
+/// the public Hub ZIP.
 pub fn compute_fab_compatibility(
     project: &Project,
     manifest: &FabProvidersManifest,
@@ -327,10 +405,14 @@ pub fn compute_fab_compatibility(
         .iter()
         .filter(|provider| provider.enabled)
         .map(|provider| {
-            let report =
-                check_fab_profile_compatibility(project, &provider.fabricator_id, shipped_profiles);
-            let compatible = report.is_orderable();
-            let readback_verified = compatible && fab_zip_readback_verified;
+            let prepared = prepare_fab_order(project, &provider.fabricator_id, shipped_profiles);
+            let compatible = prepared.report.is_orderable();
+            let copper_matches_original = prepared
+                .snapshot()
+                .is_some_and(|snap| fills_copper_equal(project, snap.project()));
+            let readback_verified =
+                compatible && fab_zip_readback_verified && copper_matches_original;
+            let report = prepared.report;
             let profile_id = report.matched_profile_id.unwrap_or_default();
             let profile_name = report.matched_profile_name.unwrap_or_default();
             if compatible {
@@ -581,12 +663,19 @@ pub enum FabPackageError {
     Zip(String),
 }
 
-/// Build a verified, deterministic provider-specific fabrication ZIP in memory.
+/// Build a verified, deterministic provider-specific fabrication ZIP in memory
+/// using `project`'s active profile.
 ///
 /// Strictly runs [`preflight::check`], [`fabrication::generate`], and
 /// [`readback::check`] before emitting any bytes: if preflight has unwaived
-/// blocking errors or geometric readback detects any mismatch, returns an
-/// error and emits nothing.
+/// blocking errors, the project is panelized, or geometric readback detects
+/// any mismatch, returns an error and emits nothing.
+///
+/// When ordering against a target fabricator profile that differs from the
+/// board's active profile, prefer [`prepare_fab_order`] followed by
+/// [`build_verified_fab_zip_from_snapshot`] (or
+/// [`build_verified_fab_zip_for_profile`]) so the uploaded archive contains the
+/// exact resolved profile and refilled copper pours that passed preflight.
 ///
 /// Archive contents by provider:
 /// - **AISLER (`FabProviderId::Aisler`):** Gerber X2 + Excellon drill +
@@ -600,7 +689,39 @@ pub fn build_verified_fab_zip(
     provider: FabProviderId,
     board_name: &str,
 ) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
-    build_verified_fab_zip_inner(project, provider, board_name, None)
+    build_verified_fab_zip_for_profile(project, provider, None, board_name)
+}
+
+/// Resolve and refill `project` under optional `profile` via
+/// [`ProductionSnapshot::resolve_refilled`], then build and verify the
+/// provider-specific fabrication ZIP from that exact snapshot.
+pub fn build_verified_fab_zip_for_profile(
+    project: &Project,
+    provider: FabProviderId,
+    profile: Option<&RuleProfile>,
+    board_name: &str,
+) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
+    if project.production.panel.is_some() {
+        return Err(FabPackageError::Export(panel_order_unsupported_error()));
+    }
+    let snapshot = ProductionSnapshot::resolve_refilled(project, profile).map_err(|e| {
+        let msg = e
+            .rule()
+            .map_or_else(|| e.to_string(), |rule| format!("{rule}: {e}"));
+        FabPackageError::Export(msg)
+    })?;
+    build_verified_fab_zip_from_snapshot(&snapshot, provider, board_name)
+}
+
+/// Build a verified, deterministic provider-specific fabrication ZIP directly
+/// from a prepared [`ProductionSnapshot`] (such as one returned by
+/// [`prepare_fab_order`]).
+pub fn build_verified_fab_zip_from_snapshot(
+    snapshot: &ProductionSnapshot<'_>,
+    provider: FabProviderId,
+    board_name: &str,
+) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
+    build_verified_fab_zip_from_snapshot_inner(snapshot, provider, board_name, None)
 }
 
 /// Build a verified, deterministic public Gerber X2 + Excellon ZIP
@@ -611,21 +732,37 @@ pub fn build_public_hub_fab_zip(
     project: &Project,
     board_name: &str,
 ) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
-    build_verified_fab_zip_inner(project, FabProviderId::OshPark, board_name, None)
+    build_verified_fab_zip_for_profile(project, FabProviderId::OshPark, None, board_name)
 }
 
 type FaultInjector<'a> = &'a mut dyn FnMut(&mut Vec<FabFile>);
 
+#[cfg(test)]
 fn build_verified_fab_zip_inner(
     project: &Project,
     provider: FabProviderId,
     board_name: &str,
+    fault_injector: Option<FaultInjector<'_>>,
+) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
+    if project.production.panel.is_some() {
+        return Err(FabPackageError::Export(panel_order_unsupported_error()));
+    }
+    let snapshot = ProductionSnapshot::resolve_refilled(project, None)
+        .map_err(|e| FabPackageError::Export(e.to_string()))?;
+    build_verified_fab_zip_from_snapshot_inner(&snapshot, provider, board_name, fault_injector)
+}
+
+fn build_verified_fab_zip_from_snapshot_inner(
+    snapshot: &ProductionSnapshot<'_>,
+    provider: FabProviderId,
+    board_name: &str,
     mut fault_injector: Option<FaultInjector<'_>>,
 ) -> std::result::Result<VerifiedFabPackage, FabPackageError> {
-    let snapshot = ProductionSnapshot::resolve(project, None)
-        .map_err(|e| FabPackageError::Export(e.to_string()))?;
+    if snapshot.project().production.panel.is_some() {
+        return Err(FabPackageError::Export(panel_order_unsupported_error()));
+    }
     let checks = CheckSettings::default();
-    let report = preflight::check(&snapshot, &Drafts::default(), &checks)
+    let report = preflight::check(snapshot, &Drafts::default(), &checks)
         .map_err(|e| FabPackageError::Export(e.to_string()))?;
     if !report.ready() {
         return Err(FabPackageError::Export(format!(
@@ -650,7 +787,7 @@ fn build_verified_fab_zip_inner(
         },
     };
 
-    let mut set = fabrication::generate(&snapshot, &options, &checks)
+    let mut set = fabrication::generate(snapshot, &options, &checks)
         .map_err(|e| FabPackageError::Export(e.to_string()))?;
 
     if let Some(inject) = fault_injector.as_mut() {
@@ -665,7 +802,7 @@ fn build_verified_fab_zip_inner(
         .collect();
     let found = readback::check(
         &readback::Set {
-            snapshot: &snapshot,
+            snapshot,
             options: &options,
             identity: &set.identity,
             drawing: None,
@@ -1522,6 +1659,294 @@ mod tests {
             Value::String("../evil".into()),
         );
         assert_eq!(get_aisler_project_id(&metadata), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fab_order_refuses_panelized_projects_across_all_providers() -> Fallible {
+        use sparksmith_core::model::panel::{
+            DepanelMethod, PanelLayout, PanelSpec, PerimeterRails,
+        };
+        let single = showcase_project()?;
+        let layer_count = single.stackup.copper.len() as u32;
+        let profiles = vec![
+            make_fab_profile("aisler-4-layer", "AISLER 4-layer", "aisler", vec![layer_count])?,
+            make_fab_profile("pcbway-4-layer", "PCBWay 4-layer", "pcbway", vec![layer_count])?,
+            make_fab_profile(
+                "oshpark-4-layer",
+                "OSH Park 4-layer",
+                "oshpark",
+                vec![layer_count],
+            )?,
+        ];
+
+        // Build a valid 2x1 panelized copy of the showcase project.
+        let mut panelized = single.clone();
+        let [w_mm, h_mm] = panelized.board_size.to_mm_f64();
+        panelized.production.panel = Some(PanelSpec {
+            layout: PanelLayout::Grid {
+                cols: 2,
+                rows: 1,
+                pitch_x_nm: Nm::from_mm_f64_rounded(w_mm)?,
+                pitch_y_nm: Nm::from_mm_f64_rounded(h_mm)?,
+                alternate_rows_180: false,
+                alternate_cols_180: false,
+            },
+            depanel: DepanelMethod::VScore,
+            rails: PerimeterRails::top_bottom(Nm::from_mm_f64_rounded(5.0)?),
+            tooling_holes: Vec::new(),
+            fiducials: Vec::new(),
+            hybrid_mouse_bite: None,
+            hybrid_vscore_horizontal: None,
+            hybrid_vscore_vertical: None,
+            boards: Vec::new(),
+            rationale: None,
+        });
+
+        for (fab_id, provider) in [
+            ("aisler", FabProviderId::Aisler),
+            ("pcbway", FabProviderId::PcbWay),
+            ("oshpark", FabProviderId::OshPark),
+        ] {
+            let report = check_fab_profile_compatibility(&panelized, fab_id, &profiles);
+            assert!(
+                !report.is_orderable(),
+                "{fab_id} compatibility gate must refuse panelized project: {report:#?}"
+            );
+            assert_eq!(report.status, FabGateStatus::Incompatible, "{report:#?}");
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "fabrication.panel_order_unsupported"),
+                "expected fabrication.panel_order_unsupported for {fab_id}, got: {report:#?}"
+            );
+
+            let err = build_verified_fab_zip(&panelized, provider, "Panel Board")
+                .err()
+                .ok_or_else(|| format!("{fab_id} build_verified_fab_zip must refuse panel"))?;
+            match &err {
+                FabPackageError::Export(msg) => assert!(
+                    msg.contains("fabrication.panel_order_unsupported"),
+                    "unexpected error for {fab_id}: {msg}"
+                ),
+                other => return Err(format!("expected Export error for {fab_id}, got {other}").into()),
+            }
+
+            // Ensure normal single-board orders still succeed for every provider.
+            let ok_report = check_fab_profile_compatibility(&single, fab_id, &profiles);
+            assert!(ok_report.is_orderable(), "{fab_id} single board: {ok_report:#?}");
+            let ok_pkg = build_verified_fab_zip(&single, provider, "Single Board")?;
+            assert!(!ok_pkg.zip_bytes.is_empty());
+        }
+
+        // Public Hub ZIP must also refuse panelized projects.
+        let pub_err = build_public_hub_fab_zip(&panelized, "Panel Board")
+            .err()
+            .ok_or("build_public_hub_fab_zip must refuse panel")?;
+        assert!(
+            matches!(&pub_err, FabPackageError::Export(msg) if msg.contains("fabrication.panel_order_unsupported")),
+            "unexpected public hub error: {pub_err}"
+        );
+
+        // Also test a MouseBite panel (which would otherwise pass panel DRC).
+        let mut mousebite = single;
+        mousebite.production.panel = Some(PanelSpec {
+            layout: PanelLayout::Grid {
+                cols: 2,
+                rows: 1,
+                pitch_x_nm: Nm::from_mm_f64_rounded(w_mm + 2.0)?,
+                pitch_y_nm: Nm::from_mm_f64_rounded(h_mm + 2.0)?,
+                alternate_rows_180: false,
+                alternate_cols_180: false,
+            },
+            depanel: DepanelMethod::MouseBite {
+                hole_dia_nm: Nm::from_mm_f64_rounded(0.5)?,
+                pitch_nm: Nm::from_mm_f64_rounded(0.8)?,
+                hole_count: 5,
+                tab_width_nm: Nm::from_mm_f64_rounded(5.0)?,
+            },
+            rails: PerimeterRails::top_bottom(Nm::from_mm_f64_rounded(5.0)?),
+            tooling_holes: Vec::new(),
+            fiducials: Vec::new(),
+            hybrid_mouse_bite: None,
+            hybrid_vscore_horizontal: None,
+            hybrid_vscore_vertical: None,
+            boards: Vec::new(),
+            rationale: None,
+        });
+        let mb_report = check_fab_profile_compatibility(&mousebite, "aisler", &profiles);
+        assert!(!mb_report.is_orderable());
+        assert!(
+            mb_report
+                .violations
+                .iter()
+                .any(|v| v.code == PANEL_ORDER_UNSUPPORTED_CODE)
+        );
+        let mb_err = build_verified_fab_zip(&mousebite, FabProviderId::PcbWay, "MB Panel")
+            .err()
+            .ok_or("mousebite panel must be refused")?;
+        assert!(
+            matches!(&mb_err, FabPackageError::Export(msg) if msg.contains(PANEL_ORDER_UNSUPPORTED_CODE)),
+            "unexpected mousebite error: {mb_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_fab_order_and_zip_export_identical_refilled_copper_for_stricter_profile() -> Fallible {
+        use sparksmith_core::rules::CopperObject;
+
+        let project = showcase_project()?;
+        assert!(!project.fills.is_empty(), "showcase must have copper pours");
+        let layer_count = project.stackup.copper.len() as u32;
+
+        // Build a stricter target fabricator profile with wider fill-to-board-edge
+        // clearance so refilling genuinely changes copper pours while passing DRC.
+        let mut strict_aisler = make_fab_profile(
+            "aisler-strict-edge",
+            "AISLER Strict Edge",
+            "aisler",
+            vec![layer_count],
+        )?;
+        strict_aisler.set(
+            RuleKey::Clearance {
+                a: CopperObject::Fill,
+                b: CopperObject::BoardEdge,
+            },
+            RuleEntry::value(
+                RuleValue::Length(Nm::from_mm_f64_rounded(1.0)?),
+                "Test strict fill-to-edge clearance.",
+            ),
+        )?;
+
+        let prepared =
+            prepare_fab_order(&project, "aisler", std::slice::from_ref(&strict_aisler));
+        assert!(prepared.report.is_orderable(), "{:#?}", prepared.report);
+        let snapshot = prepared
+            .snapshot()
+            .ok_or("orderable PreparedFabOrder must expose its resolved snapshot")?;
+
+        // Package directly from the prepared snapshot AND via `build_verified_fab_zip_for_profile`.
+        let from_snapshot =
+            build_verified_fab_zip_from_snapshot(snapshot, FabProviderId::Aisler, "Demo Board")?;
+        let from_profile = build_verified_fab_zip_for_profile(
+            &project,
+            FabProviderId::Aisler,
+            Some(&strict_aisler),
+            "Demo Board",
+        )?;
+        assert_eq!(from_snapshot.sha256, from_profile.sha256);
+
+        // Compare extracted copper Gerbers against original un-refilled project.
+        let orig_pkg = build_verified_fab_zip(&project, FabProviderId::Aisler, "Demo Board")?;
+        let copper_gerbers = |zip_bytes: &[u8]| -> Fallible<Vec<(String, Vec<u8>)>> {
+            let names = zip_entry_names(zip_bytes)?;
+            let mut out = Vec::new();
+            for name in names {
+                if name.ends_with(".gbr") && name.contains("copper") {
+                    out.push((name.clone(), zip_entry_bytes(zip_bytes, &name)?));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        };
+        let orig_copper = copper_gerbers(&orig_pkg.zip_bytes)?;
+        let refilled_copper = copper_gerbers(&from_snapshot.zip_bytes)?;
+        assert!(
+            !refilled_copper.is_empty(),
+            "expected copper Gerbers in verified ZIP"
+        );
+        assert_ne!(
+            orig_copper, refilled_copper,
+            "stricter target profile must emit refilled copper Gerbers distinct from original looser profile"
+        );
+
+        // Verify the exported Gerbers match the refilled snapshot under geometric readback.
+        let expected_gerbers = copper_gerbers(
+            &build_verified_fab_zip(snapshot.project(), FabProviderId::Aisler, "Demo Board")?
+                .zip_bytes,
+        )?;
+        assert_eq!(refilled_copper, expected_gerbers);
+
+        // Public Hub compatibility must NOT claim `readback_verified == true` for a
+        // provider whose refilled copper differs from the board's stored copper.
+        let manifest = FabProvidersManifest::builtin_defaults();
+        let compat = compute_fab_compatibility(
+            &project,
+            &manifest,
+            std::slice::from_ref(&strict_aisler),
+            true,
+        );
+        let aisler_entry = compat
+            .iter()
+            .find(|e| e.provider == "aisler")
+            .ok_or("missing aisler compatibility entry")?;
+        assert!(aisler_entry.compatible);
+        assert!(
+            !aisler_entry.readback_verified,
+            "readback_verified must be false when target fab requires refilled copper that differs from stored public ZIP copper"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fab_order_refuses_when_copper_refill_fails_instead_of_falling_back_to_stale_copper()
+    -> Fallible {
+        use sparksmith_core::model::fill::Hatch;
+        use sparksmith_core::units::Angle;
+
+        let mut project = showcase_project()?;
+        let layer_count = project.stackup.copper.len() as u32;
+        // Attach an ultra-fine hatch that exceeds MAX_HATCH_LINES so `fill::refill`
+        // returns `Err(Error::Limit("fill.limit: ..."))` when switching profiles,
+        // while keeping `computed: Some(...)` populated from the original fill.
+        let fill = project
+            .fills
+            .first_mut()
+            .ok_or("showcase must have a fill")?;
+        assert!(fill.computed.is_some());
+        fill.settings.hatch = Some(Hatch {
+            width_nm: Nm::new(1_000)?,
+            gap_nm: Nm::new(1_000)?,
+            angle_mdeg: Angle::ZERO,
+        });
+
+        let target = make_fab_profile(
+            "aisler-4-layer",
+            "AISLER 4-layer",
+            "aisler",
+            vec![layer_count],
+        )?;
+        let prepared = prepare_fab_order(&project, "aisler", std::slice::from_ref(&target));
+        assert!(
+            !prepared.report.is_orderable(),
+            "refill failure must not silently fall back to stale copper: {:#?}",
+            prepared.report
+        );
+        assert!(prepared.snapshot().is_none());
+        assert!(
+            prepared
+                .report
+                .violations
+                .iter()
+                .any(|v| v.code == "fill.limit"),
+            "expected fill.limit violation on refill failure, got: {:#?}",
+            prepared.report.violations
+        );
+
+        let zip_err = build_verified_fab_zip_for_profile(
+            &project,
+            FabProviderId::Aisler,
+            Some(&target),
+            "Broken Refill",
+        )
+        .err()
+        .ok_or("build_verified_fab_zip_for_profile must refuse when refill fails")?;
+        assert!(
+            matches!(&zip_err, FabPackageError::Export(msg) if msg.contains("fill.limit")),
+            "unexpected refill failure error: {zip_err}"
+        );
         Ok(())
     }
 }

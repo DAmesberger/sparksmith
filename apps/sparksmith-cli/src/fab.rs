@@ -6,7 +6,7 @@ use super::{Result, execute, interrupt, open, print};
 use serde_json::{Value, json};
 use sparksmith_assist::fab_order::{
     FabOrderReceipt, FabProfileGateReport, FabProviderId, FabUploadOptions, VerifiedFabPackage,
-    build_verified_fab_zip, check_fab_profile_compatibility, fetch_fab_providers_manifest,
+    build_verified_fab_zip_from_snapshot, fetch_fab_providers_manifest, prepare_fab_order,
     read_project_aisler_id, upload_fab_order, validate_provider_url,
 };
 use sparksmith_automation::cancel::Cancel;
@@ -341,7 +341,8 @@ struct PrepareOrderError {
     message: String,
 }
 
-/// Evaluate fab compatibility and build a locally verified fabrication ZIP.
+/// Evaluate fab compatibility and build a locally verified fabrication ZIP
+/// from the exact same resolved and refilled [`ProductionSnapshot`].
 fn prepare_order_package(
     project: &Project,
     provider: FabProviderId,
@@ -349,54 +350,42 @@ fn prepare_order_package(
     explicit_profile: Option<&RuleProfile>,
     board_name: &str,
 ) -> std::result::Result<(FabProfileGateReport, VerifiedFabPackage), PrepareOrderError> {
-    let effective_project = if let Some(prof) = explicit_profile {
-        match ProductionSnapshot::resolve(project, Some(prof)) {
-            Ok(snap) => {
-                let mut candidate = snap.project().clone();
-                if !candidate.fills.is_empty()
-                    && candidate.fills.iter().all(|f| f.computed.is_some())
-                    && let Ok(recomputed) = sparksmith_core::layout::fill::refill(
-                        &candidate,
-                        sparksmith_core::layout::fill::RefillTarget::All,
-                    )
-                {
-                    for (id, copper) in recomputed {
-                        if let Some(fill) = candidate.fills.iter_mut().find(|f| f.id == id) {
-                            fill.computed = Some(copper);
-                        }
+    let explicit_matches_provider = explicit_profile.is_some_and(|prof| {
+        prof.fabricator
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(provider.as_str()))
+    });
+
+    // When the caller supplies an explicit profile for another fabricator (or
+    // a custom local profile without a fabricator tag), apply and refill it
+    // once through the shared snapshot path before matching the provider's
+    // profile. When `--profile` already targets `provider`, `prepare_fab_order`
+    // resolves and refills it directly in one step.
+    let base_snapshot = match explicit_profile {
+        Some(prof) if !explicit_matches_provider => {
+            Some(
+                ProductionSnapshot::resolve_refilled(project, Some(prof)).map_err(|err| {
+                    PrepareOrderError {
+                        gate_report: None,
+                        message: err.to_string(),
                     }
-                }
-                std::borrow::Cow::Owned(candidate)
-            }
-            Err(err) => {
-                return Err(PrepareOrderError {
-                    gate_report: None,
-                    message: err.to_string(),
-                });
-            }
+                })?,
+            )
         }
-    } else {
-        std::borrow::Cow::Borrowed(project)
+        _ => None,
+    };
+    let input_project = base_snapshot
+        .as_ref()
+        .map_or(project, ProductionSnapshot::project);
+
+    let gate_profiles: &[RuleProfile] = match explicit_profile {
+        Some(prof) if explicit_matches_provider => std::slice::from_ref(prof),
+        _ => profiles,
     };
 
-    let gate_profiles: Vec<RuleProfile> = match explicit_profile {
-        Some(prof)
-            if prof
-                .fabricator
-                .as_deref()
-                .is_some_and(|f| f.eq_ignore_ascii_case(provider.as_str())) =>
-        {
-            vec![prof.clone()]
-        }
-        _ => profiles.to_vec(),
-    };
-
-    let report = check_fab_profile_compatibility(
-        effective_project.as_ref(),
-        provider.as_str(),
-        &gate_profiles,
-    );
-    if !report.is_orderable() {
+    let prepared = prepare_fab_order(input_project, provider.as_str(), gate_profiles);
+    let Some(snapshot) = prepared.snapshot() else {
+        let report = prepared.report;
         let count = report.violations.len();
         let hint = report
             .matched_profile_id
@@ -410,14 +399,15 @@ fn prepare_order_package(
                 provider.as_str()
             ),
         });
-    }
+    };
 
-    let package = build_verified_fab_zip(effective_project.as_ref(), provider, board_name)
-        .map_err(|e| PrepareOrderError {
+    let package = build_verified_fab_zip_from_snapshot(snapshot, provider, board_name).map_err(
+        |e| PrepareOrderError {
             gate_report: None,
             message: e.to_string(),
-        })?;
-    Ok((report, package))
+        },
+    )?;
+    Ok((prepared.report, package))
 }
 
 fn open_checkout_url_in_browser(provider: FabProviderId, url: &str) {
@@ -1060,6 +1050,101 @@ mod tests {
             refusal_json["violations"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fab_order_exports_refilled_copper_matching_stricter_target_profile() -> super::Result<()> {
+        use sparksmith_core::rules::{
+            CopperObject, ProfileBoards, RuleEntry, RuleKey, RuleValue, fixtures,
+        };
+        use sparksmith_core::units::Nm;
+
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+
+        let mut engine = sparksmith_core::Engine::showcase()?;
+        engine.refill_stale()?;
+        let project = engine.project().clone();
+        assert!(
+            !project.fills.is_empty(),
+            "showcase project must have copper pours to test FAB-01"
+        );
+        let layer_count = project.stackup.copper.len() as u32;
+
+        // Build a stricter target fabricator profile whose fill-to-board-edge
+        // clearance is wider than the board's active `prototype` profile, so
+        // refilling under the target profile genuinely pulls the copper pours
+        // inward while still passing DRC cleanly.
+        let mut strict_aisler = fixtures::prototype()?;
+        strict_aisler.id = "aisler-strict-edge".into();
+        strict_aisler.name = "AISLER Strict Edge".into();
+        strict_aisler.fabricator = Some("aisler".into());
+        strict_aisler.boards = Some(ProfileBoards {
+            copper_layers: vec![layer_count],
+            source: "Test fixture.".into(),
+        });
+        strict_aisler.set(
+            RuleKey::Clearance {
+                a: CopperObject::Fill,
+                b: CopperObject::BoardEdge,
+            },
+            RuleEntry::value(
+                RuleValue::Length(Nm::from_mm_f64_rounded(1.0)?),
+                "Test strict fill-to-edge clearance.",
+            ),
+        )?;
+
+        // Prepare order package WITHOUT `--profile`: the gate switches to
+        // `strict_aisler` and refills pours; the uploaded ZIP MUST contain that
+        // exact refilled copper, NOT the original looser `prototype` copper.
+        let (gate_ok, pkg) = super::prepare_order_package(
+            &project,
+            super::FabProviderId::Aisler,
+            std::slice::from_ref(&strict_aisler),
+            None,
+            "showcase",
+        )
+        .map_err(|err| err.message)?;
+        assert!(gate_ok.is_orderable(), "{gate_ok:#?}");
+
+        // Compare against a reference package built from the original un-refilled
+        // project (prototype profile) AND against a reference built from the
+        // explicitly refilled `strict_aisler` project.
+        let orig_pkg = sparksmith_assist::fab_order::build_verified_fab_zip(
+            &project,
+            super::FabProviderId::Aisler,
+            "showcase",
+        )?;
+
+        let mut expected_refilled = sparksmith_core::fabrication::ProductionSnapshot::resolve(
+            &project,
+            Some(&strict_aisler),
+        )?
+        .project()
+        .clone();
+        let recomputed = sparksmith_core::layout::fill::refill(
+            &expected_refilled,
+            sparksmith_core::layout::fill::RefillTarget::All,
+        )?;
+        for (id, copper) in recomputed {
+            if let Some(fill) = expected_refilled.fills.iter_mut().find(|f| f.id == id) {
+                fill.computed = Some(copper);
+            }
+        }
+        let expected_pkg = sparksmith_assist::fab_order::build_verified_fab_zip(
+            &expected_refilled,
+            super::FabProviderId::Aisler,
+            "showcase",
+        )?;
+
+        assert_ne!(
+            orig_pkg.sha256, expected_pkg.sha256,
+            "stricter target profile must actually change the exported verified ZIP"
+        );
+        assert_eq!(
+            pkg.sha256, expected_pkg.sha256,
+            "FAB-01: uploaded ZIP must match the refilled target-profile package that passed preflight (not the stale active-profile package)"
         );
         Ok(())
     }

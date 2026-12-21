@@ -32,9 +32,10 @@ use crate::refusal::{self, Origin};
 use egui::Ui;
 use sparksmith_assist::fab_order::{
     FabGateStatus, FabOrderReceipt, FabProfileGateReport, FabProviderConfig, FabProviderId,
-    FabProvidersManifest, FabUploadOptions, build_verified_fab_zip,
+    FabProvidersManifest, FabUploadOptions, build_verified_fab_zip_from_snapshot,
     check_fab_profile_compatibility, fetch_fab_providers_manifest, get_aisler_project_id,
-    read_project_aisler_id, set_aisler_project_id, upload_fab_order, validate_provider_url,
+    prepare_fab_order, read_project_aisler_id, set_aisler_project_id, upload_fab_order,
+    validate_provider_url,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::{self, DepanelPreference, PanelSuggestRequest};
@@ -2823,6 +2824,7 @@ impl OrderPcbDialog {
         ctx: &egui::Context,
         cfg: FabProviderConfig,
         project: sparksmith_core::Project,
+        profiles: Vec<RuleProfile>,
         board_name: String,
     ) {
         if self.uploading.is_some() {
@@ -2846,8 +2848,20 @@ impl OrderPcbDialog {
                     if cancel.load(Ordering::Acquire) {
                         return Err("Order cancelled".into());
                     }
-                    let package = build_verified_fab_zip(&project, cfg.id, &board_name)
-                        .map_err(|e| e.to_string())?;
+                    let prepared = prepare_fab_order(&project, &cfg.fabricator_id, &profiles);
+                    let snapshot = prepared.snapshot().ok_or_else(|| {
+                        prepared
+                            .report
+                            .violations
+                            .first()
+                            .map(|v| v.message.clone())
+                            .unwrap_or_else(|| {
+                                format!("Board is not compatible with {}", cfg.name)
+                            })
+                    })?;
+                    let package =
+                        build_verified_fab_zip_from_snapshot(snapshot, cfg.id, &board_name)
+                            .map_err(|e| e.to_string())?;
                     if cancel.load(Ordering::Acquire) {
                         return Err("Order cancelled".into());
                     }
@@ -3244,6 +3258,7 @@ impl ProductionDialog {
                                         ctx,
                                         cfg.clone(),
                                         engine.project().clone(),
+                                        profiles.to_vec(),
                                         board_name,
                                     );
                                 }
