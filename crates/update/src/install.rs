@@ -1361,7 +1361,7 @@ pub fn with_exec(desktop: &str, program: &Path) -> String {
             _ => quoted.push(c),
         }
     }
-    let exec = format!("Exec=\"{quoted}\" %f");
+    let exec = format!("Exec=\"{quoted}\" %u");
     let mut out: Vec<String> = desktop
         .lines()
         .map(|line| {
@@ -1707,5 +1707,19 @@ mod hardening_tests {
         assert!(comparable(&with_build) <= comparable(&base));
         assert!(comparable(&newer) > comparable(&with_build));
         Ok(())
+    }
+
+    #[test]
+    fn with_exec_uses_percent_u_for_deep_links() {
+        let entry = "[Desktop Entry]\nName=Sparksmith\nExec=sparksmith-desktop %f\nMimeType=x-scheme-handler/sparksmith;\n";
+        let updated = with_exec(entry, Path::new("/opt/sparksmith/bin/sparksmith-desktop"));
+        assert!(
+            updated.contains("Exec=\"/opt/sparksmith/bin/sparksmith-desktop\" %u\n"),
+            "desktop Exec line must use %u for sparksmith:// deep links, got:\n{updated}"
+        );
+        assert!(
+            !updated.contains("%f"),
+            "desktop Exec line must not retain %f:\n{updated}"
+        );
     }
 }

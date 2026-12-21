@@ -742,3 +742,212 @@ fn auto_generated_assembly_ids_never_overwrite_existing_items_after_deletion() -
 
     Ok(())
 }
+
+/// R2 AUTO-P0-2: an assembly manifest referencing an external board project
+/// outside the session's granted folders (absolute path, `..` traversal, or
+/// symlink escape) must be refused under a model grant while an in-root
+/// granted board path and an Operator caller succeed.
+#[test]
+fn assembly_external_board_ref_enforces_folder_grant() -> Fallible {
+    let parent = tempfile::tempdir()?;
+    let granted_dir = parent.path().join("granted");
+    let outside_dir = parent.path().join("outside");
+    std::fs::create_dir(&granted_dir)?;
+    std::fs::create_dir(&outside_dir)?;
+
+    // External board OUTSIDE the grant.
+    let mut outside_proj = Engine::demo()?.project().clone();
+    outside_proj.board_size = PointNm::from_mm_f64_rounded([30.0, 20.0])?;
+    attach_header_and_ffc_ports(&mut outside_proj, PortGender::Female, "SECRET_NET")?;
+    let outside_board_path = outside_dir.join("secret-board.sparksmith");
+    sparksmith_io::persistence::write_project(
+        &outside_board_path,
+        &EditorFile {
+            version: FILE_VERSION,
+            project: outside_proj.clone(),
+            drafts: Default::default(),
+        },
+    )?;
+
+    // External board INSIDE the grant.
+    let inside_board_path = granted_dir.join("child-board.sparksmith");
+    sparksmith_io::persistence::write_project(
+        &inside_board_path,
+        &EditorFile {
+            version: FILE_VERSION,
+            project: outside_proj,
+            drafts: Default::default(),
+        },
+    )?;
+
+    // Helper: write a host container inside `granted_dir` whose embedded
+    // assembly manifest references `ext_project_path`.
+    let write_host = |filename: &str, ext_project_path: String| -> Fallible<PathBuf> {
+        let mut main_proj = Engine::demo()?.project().clone();
+        main_proj.board_size = PointNm::from_mm_f64_rounded([40.0, 30.0])?;
+        attach_header_and_ffc_ports(&mut main_proj, PortGender::Male, "MAIN_NET")?;
+
+        let spec = AssemblySpec::new(
+            "External Ref Rig",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: Some("Main".into()),
+                    prefix: Some("M".into()),
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "ext".into(),
+                    title: Some("External".into()),
+                    prefix: Some("E".into()),
+                    board_id: None,
+                    project_path: Some(ext_project_path),
+                    grounded: false,
+                    initial_pose: TransformSpec::new(
+                        [Nm::ZERO, Nm::ZERO, Nm::new(15_000_000)?],
+                        [Angle::ZERO; 3],
+                    ),
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        let asm_bytes = serde_json::to_vec_pretty(&spec)?;
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            "main".to_owned(),
+            EditorFile {
+                version: FILE_VERSION,
+                project: main_proj.clone(),
+                drafts: Default::default(),
+            },
+        );
+        let mut extra_entries = BTreeMap::new();
+        extra_entries.insert(
+            "assemblies/system.sparksmith-asm.json".to_owned(),
+            PreservedEntry::Text(Arc::from(asm_bytes)),
+        );
+        let multi = MultiBoardFile {
+            version: FILE_VERSION,
+            kind: ProjectKind::Project,
+            name: "External Ref Rig".into(),
+            project_id: None,
+            min_reader_version: FILE_VERSION,
+            required_features: Vec::new(),
+            material_table: main_proj.material_table,
+            next_definition_id: main_proj.next_definition_id,
+            library: main_proj.library,
+            drafts: Default::default(),
+            board_entries: vec![BoardManifestEntry {
+                id: "main".into(),
+                name: "Main".into(),
+                path: "boards/main".into(),
+            }],
+            boards,
+            assemblies: vec![AssemblyManifestEntry {
+                id: "system".into(),
+                name: "External Ref Rig".into(),
+                path: "assemblies/system.sparksmith-asm.json".into(),
+            }],
+            mechanical: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_entries,
+        };
+        let host_path = granted_dir.join(filename);
+        sparksmith_io::persistence::write_multi_board_project(&host_path, &multi)?;
+        Ok(host_path)
+    };
+
+    let open_and_query = |host_path: &Path| -> Fallible<(bool, Value, bool, Value)> {
+        let mut session = Session::default();
+        session.set_shipped(sparksmith_io::shipped::ShippedLibrary::for_checkout()?);
+        let grant = Grant::new(Mode::AllowAll, [granted_dir.clone()]);
+        let tools = Tools::new(session, grant)?;
+        let (failed, opened) = tools.call(
+            ACT,
+            json!({
+                "name": "project.open",
+                "params": {"expected_revision": 0, "path": host_path.display().to_string()},
+            }),
+        );
+        assert!(!failed, "project.open failed: {opened}");
+        let project = opened["project"].as_str().ok_or("project handle")?.to_owned();
+        let (ports_failed, ports_reply) = tools.call(
+            QUERY,
+            json!({"project": project, "name": "assembly.ports", "params": {}}),
+        );
+        let (check_failed, check_reply) = tools.call(
+            QUERY,
+            json!({"project": project, "name": "assembly.check", "params": {}}),
+        );
+        Ok((ports_failed, ports_reply, check_failed, check_reply))
+    };
+
+    // 1. Absolute path outside grant must be refused with gate.path_outside.
+    let abs_host = write_host("abs-escape.sparksmith", outside_board_path.display().to_string())?;
+    let (pf, pr, cf, cr) = open_and_query(&abs_host)?;
+    assert!(pf, "absolute external board outside grant must fail: {pr}");
+    assert_eq!(pr["code"], "gate.path_outside", "{pr}");
+    assert!(cf, "assembly.check outside grant must fail: {cr}");
+    assert_eq!(cr["code"], "gate.path_outside", "{cr}");
+
+    // 2. Relative `..` path escaping grant must be refused with gate.path_outside.
+    let rel_host = write_host(
+        "rel-escape.sparksmith",
+        "../outside/secret-board.sparksmith".into(),
+    )?;
+    let (pf, pr, cf, cr) = open_and_query(&rel_host)?;
+    assert!(pf, "relative .. escape outside grant must fail: {pr}");
+    assert_eq!(pr["code"], "gate.path_outside", "{pr}");
+    assert!(cf, "assembly.check .. escape outside grant must fail: {cr}");
+    assert_eq!(cr["code"], "gate.path_outside", "{cr}");
+
+    // 3. Symlink inside granted dir pointing outside grant must be refused.
+    #[cfg(unix)]
+    {
+        let symlink_path = granted_dir.join("link-outside.sparksmith");
+        std::os::unix::fs::symlink(&outside_board_path, &symlink_path)?;
+        let sym_host = write_host("sym-escape.sparksmith", "link-outside.sparksmith".into())?;
+        let (pf, pr, cf, cr) = open_and_query(&sym_host)?;
+        assert!(pf, "symlink escape outside grant must fail: {pr}");
+        assert_eq!(pr["code"], "gate.path_outside", "{pr}");
+        assert!(cf, "assembly.check symlink escape must fail: {cr}");
+        assert_eq!(cr["code"], "gate.path_outside", "{cr}");
+    }
+
+    // 4. In-root granted external board path succeeds under the same grant.
+    let ok_host = write_host("in-root.sparksmith", "child-board.sparksmith".into())?;
+    let (pf, pr, cf, cr) = open_and_query(&ok_host)?;
+    assert!(!pf, "in-root granted external board must succeed: {pr}");
+    assert!(!cf, "assembly.check in-root granted external board must succeed: {cr}");
+    let ports = pr["ports"].as_array().ok_or("ports array")?;
+    assert!(
+        ports.iter().any(|p| p["board"] == "ext"),
+        "expected ports from in-root external board: {pr}"
+    );
+
+    // 5. Operator caller (`--operator`) still succeeds for the external board outside grant.
+    let mut op_session = Session::default();
+    op_session.set_shipped(sparksmith_io::shipped::ShippedLibrary::for_checkout()?);
+    let opened = op_session.respond(
+        crate::gate::Caller::Operator,
+        json!({
+            "command": "project.open",
+            "params": {"expected_revision": 0, "path": abs_host.display().to_string()},
+        }),
+    );
+    assert_eq!(opened["ok"], true, "operator open failed: {opened}");
+    let op_ports = op_session.respond(
+        crate::gate::Caller::Operator,
+        json!({"command": "assembly.ports", "params": {}}),
+    );
+    assert_eq!(op_ports["ok"], true, "operator assembly.ports failed: {op_ports}");
+    Ok(())
+}

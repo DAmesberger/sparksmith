@@ -461,6 +461,12 @@ impl Session {
         std::mem::replace(&mut self.assist.active_grant, grant)
     }
 
+    /// The caller's active grant for the current front-door call, or `None` for
+    /// trusted Person/Operator callers.
+    pub(crate) fn active_grant(&self) -> Option<&crate::Grant> {
+        self.assist.active_grant.as_ref()
+    }
+
     /// `assist.workflow_start`: start a workflow run on this session and
     /// advance until the first yield or completion.
     pub(super) fn workflow_start(&mut self, params: WorkflowStartParams) -> Result<Value> {

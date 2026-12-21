@@ -27,7 +27,7 @@ fn release_files(
     let name = asset_name(version).ok_or("no platform")?;
     let cli = format!("#!/bin/sh\necho '{reports}'\n");
     let desktop_file =
-        "[Desktop Entry]\nName=Sparksmith\nExec=sparksmith-desktop %f\nType=Application\n";
+        "[Desktop Entry]\nName=Sparksmith\nExec=sparksmith-desktop %u\nType=Application\n";
     let file = tar::EntryType::Regular;
     let entries: Vec<(String, tar::EntryType, Vec<u8>, u32)> = vec![
         (
@@ -580,11 +580,12 @@ fn an_installed_copy_is_replaced_where_install_sh_put_it() -> Fallible {
         std::fs::read_to_string(p.join("share/doc/sparksmith/LICENSE-MIT"))?,
         "new licence"
     );
-    // The menu entry starts the program where it is, as install.sh writes it.
+    // The menu entry starts the program where it is, as install.sh writes it,
+    // using %u so x-scheme-handler/sparksmith deep links reach the app.
     let entry = std::fs::read_to_string(p.join(DESKTOP_FILE))?;
     assert!(
         entry.contains(&format!(
-            "Exec=\"{}\" %f",
+            "Exec=\"{}\" %u",
             p.join("bin/sparksmith-desktop").display()
         )),
         "{entry}"
@@ -753,16 +754,24 @@ fn folders_exchange_in_one_step() -> Fallible {
 #[test]
 fn the_menu_entry_starts_the_program_where_it_is() {
     let entry =
-        "[Desktop Entry]\nName=Sparksmith\nExec=sparksmith-desktop %f\nIcon=io.sparksmith.app\n";
+        "[Desktop Entry]\nName=Sparksmith\nExec=sparksmith-desktop %u\nIcon=io.sparksmith.app\n";
     assert_eq!(
         with_exec(entry, Path::new("/opt/a b/bin/sparksmith-desktop")),
-        "[Desktop Entry]\nName=Sparksmith\nExec=\"/opt/a b/bin/sparksmith-desktop\" %f\nIcon=io.sparksmith.app\n"
+        "[Desktop Entry]\nName=Sparksmith\nExec=\"/opt/a b/bin/sparksmith-desktop\" %u\nIcon=io.sparksmith.app\n"
     );
-    assert!(with_exec("[Desktop Entry]\n", Path::new("/p")).contains("Exec=\"/p\" %f"));
+    // Legacy `%f` templates are also upgraded to `%u` for `sparksmith://` URI support.
+    assert_eq!(
+        with_exec(
+            "[Desktop Entry]\nExec=sparksmith-desktop %f\n",
+            Path::new("/opt/bin/sparksmith-desktop")
+        ),
+        "[Desktop Entry]\nExec=\"/opt/bin/sparksmith-desktop\" %u\n"
+    );
+    assert!(with_exec("[Desktop Entry]\n", Path::new("/p")).contains("Exec=\"/p\" %u"));
     // Quoted as the desktop entry specification asks.
     assert_eq!(
         with_exec("Exec=x\n", Path::new("/a\"b$c`d%e\\f/s")),
-        "Exec=\"/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\f/s\" %f\n"
+        "Exec=\"/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\f/s\" %u\n"
     );
 }
 

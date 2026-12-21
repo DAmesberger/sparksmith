@@ -498,7 +498,7 @@ pub(crate) fn unreadable(command: &str) -> Error {
     )
 }
 
-fn outside(command: &str, path: &str, grant: &Grant) -> Error {
+pub(crate) fn outside(command: &str, path: &str, grant: &Grant) -> Error {
     const SHOWN: usize = 8;
     let folders = grant
         .folders
@@ -522,6 +522,38 @@ fn outside(command: &str, path: &str, grant: &Grant) -> Error {
         ),
         &instead,
     )
+}
+
+/// Check whether `path` resolves strictly inside `grant.folders`, returning
+/// `gate.path_outside` if not. Follows symlinks and rejects `..` escapes even
+/// when the target does not yet exist on disk.
+pub(crate) fn check_path_in_grant(
+    command: &str,
+    path: &Path,
+    grant: &Grant,
+) -> std::result::Result<(), Box<Error>> {
+    if !path.is_absolute() {
+        return Err(Box::new(outside(command, &path.display().to_string(), grant)));
+    }
+    let folders: Vec<PathBuf> = grant
+        .folders
+        .iter()
+        .filter_map(|f| lexical(&f.to_string_lossy()).and_then(|f| real_path(&f)))
+        .collect();
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(real) => Some(real),
+        Err(_) => real_path(path).filter(|real| {
+            !real
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        }),
+    };
+    let allowed = resolved.is_some_and(|real| folders.iter().any(|folder| real.starts_with(folder)));
+    if allowed {
+        Ok(())
+    } else {
+        Err(Box::new(outside(command, &path.display().to_string(), grant)))
+    }
 }
 
 /// `path` when it is absolute and has no `..`.

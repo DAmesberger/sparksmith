@@ -33,11 +33,13 @@ use sparksmith_core::units::{Angle, Nm};
 use sparksmith_solidcraft::SolidCraftAssemblySolver;
 use sparksmith_solidcraft::mechanical_mesh::AssemblyMechanicals;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const DEFAULT_ASSEMBLY_ID: &str = "system";
 const DEFAULT_ASSEMBLY_PATH: &str = "assemblies/system.sparksmith-asm.json";
+const MAX_ASSEMBLY_MANIFEST_BYTES: u64 = sparksmith_core::format::files::MAX_DOCUMENT_BYTES as u64;
 
 fn invalid(message: impl Into<String>) -> crate::Error {
     CoreError::Invalid(message.into()).into()
@@ -554,10 +556,75 @@ fn select_container_assembly(
     ))
 }
 
+fn resolve_and_check_external_path(
+    command: &str,
+    raw_path: &str,
+    base_dir: Option<&Path>,
+    grant: Option<&crate::Grant>,
+) -> Result<PathBuf> {
+    let p = Path::new(raw_path);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(p)
+    } else if let Some(grant) = grant {
+        return Err(crate::Error::Refused(Box::new(crate::gate::outside(
+            command, raw_path, grant,
+        ))));
+    } else {
+        p.to_path_buf()
+    };
+    if let Some(grant) = grant {
+        let abs = if full.is_absolute() {
+            full.clone()
+        } else {
+            std::path::absolute(&full).unwrap_or_else(|_| full.clone())
+        };
+        crate::gate::check_path_in_grant(command, &abs, grant).map_err(crate::Error::Refused)?;
+    }
+    Ok(full)
+}
+
+fn read_manifest_bounded(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        invalid(format!(
+            "cannot read assembly manifest '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if file
+        .metadata()
+        .is_ok_and(|m| m.len() > MAX_ASSEMBLY_MANIFEST_BYTES)
+    {
+        return Err(invalid(format!(
+            "assembly manifest '{}' exceeds {MAX_ASSEMBLY_MANIFEST_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ASSEMBLY_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            invalid(format!(
+                "cannot read assembly manifest '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_ASSEMBLY_MANIFEST_BYTES {
+        return Err(invalid(format!(
+            "assembly manifest '{}' exceeds {MAX_ASSEMBLY_MANIFEST_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn collect_projects_for_spec(
+    command: &str,
     spec: &AssemblySpec,
     multi: Option<&MultiBoardFile>,
     base_dir: Option<&Path>,
+    grant: Option<&crate::Grant>,
 ) -> Result<BTreeMap<String, Project>> {
     let mut projects = BTreeMap::new();
     for entry in &spec.boards {
@@ -581,14 +648,8 @@ fn collect_projects_for_spec(
                 project_path,
                 board_id,
             }) => {
-                let p = Path::new(project_path);
-                let full = if p.is_absolute() {
-                    p.to_path_buf()
-                } else if let Some(dir) = base_dir {
-                    dir.join(p)
-                } else {
-                    p.to_path_buf()
-                };
+                let full =
+                    resolve_and_check_external_path(command, project_path, base_dir, grant)?;
                 let project = if let Some(slug) = board_id {
                     let loaded = sparksmith_io::persistence::read_multi_board_project(&full)
                         .map_err(|e| {
@@ -645,11 +706,22 @@ fn is_container_path(path: &Path) -> bool {
 impl Session {
     fn load_assembly_target(
         &self,
+        command: &str,
         path: Option<&FilePath>,
         requested_assembly: Option<&str>,
     ) -> Result<LoadedAssembly> {
+        let grant = self.active_grant();
         if let Some(given) = path {
             let resolved = self.assembly_path(given.as_str());
+            if let Some(grant) = grant {
+                let abs = if resolved.is_absolute() {
+                    resolved.clone()
+                } else {
+                    std::path::absolute(&resolved).unwrap_or_else(|_| resolved.clone())
+                };
+                crate::gate::check_path_in_grant(command, &abs, grant)
+                    .map_err(crate::Error::Refused)?;
+            }
             if is_container_path(&resolved) {
                 let multi = sparksmith_io::persistence::read_multi_board_project(&resolved)
                     .map_err(|e| {
@@ -660,7 +732,13 @@ impl Session {
                     })?;
                 let (spec, entry_id, entry_path) =
                     select_container_assembly(&multi, requested_assembly)?;
-                let projects = collect_projects_for_spec(&spec, Some(&multi), resolved.parent())?;
+                let projects = collect_projects_for_spec(
+                    command,
+                    &spec,
+                    Some(&multi),
+                    resolved.parent(),
+                    grant,
+                )?;
                 return Ok(LoadedAssembly {
                     spec,
                     projects,
@@ -673,12 +751,7 @@ impl Session {
                 });
             }
 
-            let bytes = std::fs::read(&resolved).map_err(|e| {
-                invalid(format!(
-                    "cannot read assembly manifest '{}': {e}",
-                    resolved.display()
-                ))
-            })?;
+            let bytes = read_manifest_bounded(&resolved)?;
             let spec: AssemblySpec = serde_json::from_slice(&bytes).map_err(|e| {
                 invalid(format!(
                     "invalid assembly manifest '{}': {e}",
@@ -686,7 +759,8 @@ impl Session {
                 ))
             })?;
             spec.validate().map_err(invalid)?;
-            let projects = collect_projects_for_spec(&spec, None, resolved.parent())?;
+            let projects =
+                collect_projects_for_spec(command, &spec, None, resolved.parent(), grant)?;
             return Ok(LoadedAssembly {
                 spec,
                 projects,
@@ -697,7 +771,7 @@ impl Session {
         let multi = MultiBoardFile::from_editor_file(self.engine.to_file())?;
         let (spec, entry_id, entry_path) = select_container_assembly(&multi, requested_assembly)?;
         let base_dir = self.path.as_deref().and_then(Path::parent);
-        let projects = collect_projects_for_spec(&spec, Some(&multi), base_dir)?;
+        let projects = collect_projects_for_spec(command, &spec, Some(&multi), base_dir, grant)?;
         Ok(LoadedAssembly {
             spec,
             projects,
@@ -775,10 +849,50 @@ impl Session {
         }
     }
 
-    fn load_assembly_mechanicals(&self, loaded: &LoadedAssembly) -> AssemblyMechanicals {
+    fn load_assembly_mechanicals(
+        &self,
+        command: &str,
+        loaded: &LoadedAssembly,
+    ) -> Result<AssemblyMechanicals> {
+        let grant = self.active_grant();
+        let check_linked_mechanicals = |base_dir: Option<&Path>,
+                                        container_bytes: &BTreeMap<String, &[u8]>|
+         -> Result<AssemblySpec> {
+            let mut checked_spec = loaded.spec.clone();
+            if grant.is_some() {
+                for lm in &mut checked_spec.linked_mechanicals {
+                    let Some(raw) = lm
+                        .design_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let in_container = container_bytes.contains_key(raw.as_str())
+                        || container_bytes.contains_key(&format!("mechanical/{raw}"));
+                    if in_container && base_dir.is_none() {
+                        // In-memory container payload only: do not probe CWD on disk.
+                        lm.design_path = None;
+                        continue;
+                    }
+                    if resolve_and_check_external_path(command, &raw, base_dir, grant).is_err() {
+                        if in_container {
+                            lm.design_path = None;
+                        } else {
+                            resolve_and_check_external_path(command, &raw, base_dir, grant)?;
+                        }
+                    }
+                }
+            }
+            Ok(checked_spec)
+        };
         match &loaded.target {
             LoadedTarget::ManifestFile { path } => {
-                AssemblyMechanicals::load(&loaded.spec, path.parent(), &BTreeMap::new(), &[])
+                let empty = BTreeMap::new();
+                let spec = check_linked_mechanicals(path.parent(), &empty)?;
+                Ok(AssemblyMechanicals::load(&spec, path.parent(), &empty, &[]))
             }
             LoadedTarget::ContainerFile { path, multi, .. } => {
                 let container_bytes: BTreeMap<String, &[u8]> = multi
@@ -791,7 +905,13 @@ impl Session {
                     .iter()
                     .map(|m| (m.id.clone(), m.path.clone()))
                     .collect();
-                AssemblyMechanicals::load(&loaded.spec, path.parent(), &container_bytes, &manifest)
+                let spec = check_linked_mechanicals(path.parent(), &container_bytes)?;
+                Ok(AssemblyMechanicals::load(
+                    &spec,
+                    path.parent(),
+                    &container_bytes,
+                    &manifest,
+                ))
             }
             LoadedTarget::InSession { .. } => {
                 let base_dir = self.path.as_deref().and_then(Path::parent);
@@ -806,9 +926,17 @@ impl Session {
                         .iter()
                         .map(|m| (m.id.clone(), m.path.clone()))
                         .collect();
-                    AssemblyMechanicals::load(&loaded.spec, base_dir, &container_bytes, &manifest)
+                    let spec = check_linked_mechanicals(base_dir, &container_bytes)?;
+                    Ok(AssemblyMechanicals::load(
+                        &spec,
+                        base_dir,
+                        &container_bytes,
+                        &manifest,
+                    ))
                 } else {
-                    AssemblyMechanicals::load(&loaded.spec, base_dir, &BTreeMap::new(), &[])
+                    let empty = BTreeMap::new();
+                    let spec = check_linked_mechanicals(base_dir, &empty)?;
+                    Ok(AssemblyMechanicals::load(&spec, base_dir, &empty, &[]))
                 }
             }
         }
@@ -816,8 +944,8 @@ impl Session {
 
     /// `assembly.ports`: list all placed mating ports and compatible port pairs.
     pub(super) fn assembly_ports(&self, params: AssemblyPortsParams) -> Result<Value> {
-        let loaded = self.load_assembly_target(None, params.assembly.as_deref())?;
-        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let loaded = self.load_assembly_target("assembly.ports", None, params.assembly.as_deref())?;
+        let mechanicals = self.load_assembly_mechanicals("assembly.ports", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects
@@ -894,7 +1022,8 @@ impl Session {
     /// `assembly.check`: solve mates with SolidCraft, build cross-board net graph,
     /// and run 3D interconnect & port-keepout collision ERC.
     pub(super) fn assembly_check(&self, params: AssemblyCheckParams) -> Result<Value> {
-        let mut loaded = self.load_assembly_target(None, params.assembly.as_deref())?;
+        let mut loaded =
+            self.load_assembly_target("assembly.check", None, params.assembly.as_deref())?;
         if let Some(mm) = params.min_clearance_mm {
             if !mm.is_finite() || mm < 0.0 {
                 return Err(invalid(
@@ -904,7 +1033,7 @@ impl Session {
             loaded.spec.min_clearance_nm =
                 Some(Nm::from_mm_f64_rounded(mm).map_err(|e| invalid(e.to_string()))?);
         }
-        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mechanicals = self.load_assembly_mechanicals("assembly.check", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects
@@ -955,8 +1084,11 @@ impl Session {
 
     /// `assembly.mate`: add or update a PortRef-anchored mechanical mate and verify solve status.
     pub(super) fn assembly_mate(&mut self, params: AssemblyMateParams) -> Result<Value> {
-        let mut loaded =
-            self.load_assembly_target(params.path.as_ref(), params.assembly.as_deref())?;
+        let mut loaded = self.load_assembly_target(
+            "assembly.mate",
+            params.path.as_ref(),
+            params.assembly.as_deref(),
+        )?;
         let port_a = params.from.into_port_ref()?;
         let port_b = params.to.into_port_ref()?;
         let refs: BTreeMap<String, &Project> = loaded
@@ -1032,8 +1164,11 @@ impl Session {
 
     /// `assembly.connect`: add or update a DirectMate, FlexInterconnect, or CableHarness connection.
     pub(super) fn assembly_connect(&mut self, params: AssemblyConnectParams) -> Result<Value> {
-        let mut loaded =
-            self.load_assembly_target(params.path.as_ref(), params.assembly.as_deref())?;
+        let mut loaded = self.load_assembly_target(
+            "assembly.connect",
+            params.path.as_ref(),
+            params.assembly.as_deref(),
+        )?;
         let port_a = params.from.into_port_ref()?;
         let port_b = params.to.into_port_ref()?;
         let refs: BTreeMap<String, &Project> = loaded
@@ -1192,7 +1327,7 @@ impl Session {
         loaded.spec.connections.push(connection.clone());
         loaded.spec.validate().map_err(invalid)?;
 
-        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mechanicals = self.load_assembly_mechanicals("assembly.connect", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
         let resolved_after = ResolvedAssembly::solve_with(
             &loaded.spec,
@@ -1230,8 +1365,11 @@ impl Session {
 
     /// `assembly.bridge_net`: create or update an explicit cross-board NetBridge.
     pub(super) fn assembly_bridge_net(&mut self, params: AssemblyBridgeNetParams) -> Result<Value> {
-        let mut loaded =
-            self.load_assembly_target(params.path.as_ref(), params.assembly.as_deref())?;
+        let mut loaded = self.load_assembly_target(
+            "assembly.bridge_net",
+            params.path.as_ref(),
+            params.assembly.as_deref(),
+        )?;
         let replace_existing = params.id.is_some();
         let id = params
             .id
@@ -1252,7 +1390,7 @@ impl Session {
         loaded.spec.net_bridges.push(bridge.clone());
         loaded.spec.validate().map_err(invalid)?;
 
-        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mechanicals = self.load_assembly_mechanicals("assembly.bridge_net", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects

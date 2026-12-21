@@ -35,7 +35,7 @@ use sparksmith_core::library::bundle::AssetBytes;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Advisory lock file held exclusively during folder saves.
 pub const LOCK_FILE: &str = ".sparksmith.lock";
@@ -52,6 +52,29 @@ assets/sha256/* binary
 ";
 const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
 const JOURNAL_VERSION: u32 = 1;
+/// Upper bound on `.sparksmith-journal.json` size read during journal replay.
+const MAX_JOURNAL_BYTES: u64 = MAX_DOCUMENT_BYTES as u64;
+
+#[derive(Deserialize)]
+struct FolderManifestIdentity {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+fn has_journal(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(JOURNAL_FILE)).is_ok()
+}
+
+fn existing_folder_project_id(root: &Path) -> Option<Option<String>> {
+    let manifest_path = root.join(MANIFEST_PATH);
+    let meta = fs::symlink_metadata(&manifest_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_file_bounded(&manifest_path, MAX_DOCUMENT_BYTES as u64, MANIFEST_PATH).ok()?;
+    let manifest: FolderManifestIdentity = serde_json::from_slice(&bytes).ok()?;
+    Some(manifest.project_id)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,9 +106,9 @@ pub fn open_folder(path: &Path) -> Result<(EditorFile, DiskIdentity)> {
 /// Open and validate ALL boards of a folder project, returning the
 /// [`MultiBoardFile`] and its tree-digest [`DiskIdentity`].
 pub fn open_multi_board_folder(path: &Path) -> Result<(MultiBoardFile, DiskIdentity)> {
-    if path.join(JOURNAL_FILE).exists() {
+    if has_journal(path) {
         let _lock = acquire_exclusive_lock(path)?;
-        if path.join(JOURNAL_FILE).exists() {
+        if has_journal(path) {
             replay_journal(path)?;
         }
     }
@@ -119,9 +142,9 @@ pub fn open_multi_board_folder(path: &Path) -> Result<(MultiBoardFile, DiskIdent
 /// (`decode_tree_compat`), preserving newer fields/files and returning
 /// warnings instead of refusing newer format versions or `format_pending` tags.
 pub fn open_folder_compat(path: &Path) -> Result<(DecodedTree, DiskIdentity)> {
-    if path.join(JOURNAL_FILE).exists() {
+    if has_journal(path) {
         let _lock = acquire_exclusive_lock(path)?;
-        if path.join(JOURNAL_FILE).exists() {
+        if has_journal(path) {
             replay_journal(path)?;
         }
     }
@@ -235,7 +258,13 @@ pub fn save_folder(
 ) -> Result<DiskIdentity> {
     let tree = format::encode_tree(file)?;
     let active_board_prefix = format::active_board_prefix(file);
-    save_tree_to_folder(path, &tree, Some(active_board_prefix), expected)
+    save_tree_to_folder(
+        path,
+        &tree,
+        Some(active_board_prefix),
+        file.project.production.project_id.as_deref(),
+        expected,
+    )
 }
 
 /// Atomically save ALL boards of `multi` to a folder project at `path` via the
@@ -247,13 +276,14 @@ pub fn save_multi_board_folder(
     expected: Option<DiskIdentity>,
 ) -> Result<DiskIdentity> {
     let tree = format::encode_multi_board_tree(multi)?;
-    save_tree_to_folder(path, &tree, None, expected)
+    save_tree_to_folder(path, &tree, None, multi.project_id.as_deref(), expected)
 }
 
 fn save_tree_to_folder(
     path: &Path,
     tree: &FileSet,
     single_board_preserve_prefix: Option<&str>,
+    saving_project_id: Option<&str>,
     expected: Option<DiskIdentity>,
 ) -> Result<DiskIdentity> {
     let new_identity = digest_identity(tree)?;
@@ -273,7 +303,7 @@ fn save_tree_to_folder(
     }
 
     let _lock = acquire_exclusive_lock(path)?;
-    if path.join(JOURNAL_FILE).exists() {
+    if has_journal(path) {
         replay_journal(path)?;
     }
     cleanup_uncommitted(path);
@@ -284,6 +314,13 @@ fn save_tree_to_folder(
     {
         return Err(keep_conflict_folder(path, tree, new_identity));
     }
+
+    let existing_id = existing_folder_project_id(path);
+    let preserve_existing = container::same_project_for_preservation(
+        existing_id.as_ref().map(|o| o.as_deref()),
+        saving_project_id,
+        expected,
+    );
 
     let mut to_write: Vec<(&str, &FileBytes, String)> = Vec::new();
     let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
@@ -299,11 +336,15 @@ fn save_tree_to_folder(
         if tree.get(rel).is_some() {
             continue;
         }
-        let preserve = match single_board_preserve_prefix {
-            Some(active_board_prefix) => {
-                container::is_preserved_container_entry(rel, active_board_prefix)
+        let preserve = if preserve_existing {
+            match single_board_preserve_prefix {
+                Some(active_board_prefix) => {
+                    container::is_preserved_container_entry(rel, active_board_prefix)
+                }
+                None => rel.starts_with("cache/"),
             }
-            None => rel.starts_with("cache/"),
+        } else {
+            false
         };
         if preserve {
             // Preserved on disk: include in final_hashes so the returned
@@ -366,9 +407,9 @@ fn save_tree_to_folder(
 fn read_folder(path: &Path, load: Load) -> Result<(EditorFile, DiskIdentity)> {
     // If an interrupted save left a committed journal, finish replaying it
     // under the exclusive lock before reading.
-    if path.join(JOURNAL_FILE).exists() {
+    if has_journal(path) {
         let _lock = acquire_exclusive_lock(path)?;
-        if path.join(JOURNAL_FILE).exists() {
+        if has_journal(path) {
             replay_journal(path)?;
         }
     }
@@ -450,19 +491,102 @@ fn try_shared_lock(root: &Path) -> Result<Option<File>> {
 }
 
 fn cleanup_uncommitted(root: &Path) {
-    let _ = fs::remove_file(root.join(JOURNAL_TMP));
-    let _ = fs::remove_dir_all(root.join(STAGE_DIR));
+    let tmp = root.join(JOURNAL_TMP);
+    if fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fs::remove_file(tmp);
+    }
+    let stage = root.join(STAGE_DIR);
+    if fs::symlink_metadata(&stage).is_ok_and(|m| m.file_type().is_dir()) {
+        let _ = fs::remove_dir_all(stage);
+    }
+}
+
+/// Verify that `rel` is a normal relative path inside `root` with NO symlinked
+/// ancestor directories or symlinked leaf, and that every existing ancestor
+/// canonicalizes strictly within `canonical_root`.
+fn verify_contained_path(root: &Path, canonical_root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut parts = Vec::new();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{JOURNAL_FILE}: path {rel:?} is not a normalized relative path"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{JOURNAL_FILE}: empty path in journal"
+        )));
+    }
+
+    let mut cur = root.to_path_buf();
+    if let Some((_, parents)) = parts.split_last() {
+        for part in parents {
+            cur.push(part);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(Error::Invalid(format!(
+                            "{JOURNAL_FILE}: path {rel:?} traverses symlinked directory"
+                        )));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(Error::Invalid(format!(
+                            "{JOURNAL_FILE}: parent of {rel:?} is not a directory"
+                        )));
+                    }
+                    let canon = fs::canonicalize(&cur)?;
+                    if !canon.starts_with(canonical_root) {
+                        return Err(Error::Invalid(format!(
+                            "{JOURNAL_FILE}: parent of {rel:?} escapes project root"
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    let target = root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: target {rel:?} is a symlink"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(target)
 }
 
 /// Replay a committed `.sparksmith-journal.json` to completion.
 ///
 /// Validates the SHA-256 hash of every staged file (and every already-applied
-/// target) plus every delete path BEFORE executing the first rename or delete,
-/// so a damaged or missing staged file aborts cleanly without overwriting
-/// intact target files or removing recovery evidence.
+/// target), verifies every parent component stays strictly inside the project
+/// root without following symlinks, and enforces bounded journal reads BEFORE
+/// executing the first rename or delete, so a damaged or crafted journal aborts
+/// cleanly without overwriting intact target files or removing recovery evidence.
 pub(crate) fn replay_journal(root: &Path) -> Result<()> {
+    let canonical_root = fs::canonicalize(root)?;
     let journal_path = root.join(JOURNAL_FILE);
-    let bytes = fs::read(&journal_path)?;
+    let journal_meta = fs::symlink_metadata(&journal_path)?;
+    if !journal_meta.file_type().is_file() {
+        return Err(Error::Invalid(format!(
+            "{JOURNAL_FILE}: journal entry is not a regular file"
+        )));
+    }
+    if !fs::canonicalize(&journal_path)?.starts_with(&canonical_root) {
+        return Err(Error::Invalid(format!(
+            "{JOURNAL_FILE}: journal entry escapes project root"
+        )));
+    }
+    let bytes = read_file_bounded(&journal_path, MAX_JOURNAL_BYTES, JOURNAL_FILE)?;
     let journal: SaveJournal = serde_json::from_slice(&bytes)?;
     if journal.version != JOURNAL_VERSION {
         return Err(Error::Invalid(format!(
@@ -470,10 +594,32 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
             journal.version
         )));
     }
+    if journal.writes.len().saturating_add(journal.deletes.len()) > MAX_TREE_FILES {
+        return Err(Error::TooLarge(format!(
+            "{JOURNAL_FILE}: journal lists more than {MAX_TREE_FILES} entries"
+        )));
+    }
     let stage_dir = root.join(STAGE_DIR);
+    match fs::symlink_metadata(&stage_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            if !fs::canonicalize(&stage_dir)?.starts_with(&canonical_root) {
+                return Err(Error::Invalid(format!(
+                    "{JOURNAL_FILE}: {STAGE_DIR} escapes project root"
+                )));
+            }
+        }
+        Ok(_) => {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: {STAGE_DIR} is not a directory"
+            )));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
 
     // Phase 1: Validate every write and delete entry before mutating anything.
-    let mut planned_renames: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(journal.writes.len());
+    let mut planned_renames: Vec<(PathBuf, &str, PathBuf)> =
+        Vec::with_capacity(journal.writes.len());
     for write in &journal.writes {
         file_kind(&write.path)?;
         if write.staged.is_empty()
@@ -492,7 +638,7 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
                 write.sha256, write.path
             )));
         }
-        let target = root.join(&write.path);
+        let target = verify_contained_path(root, &canonical_root, &write.path)?;
         let staged = stage_dir.join(&write.staged);
         match fs::symlink_metadata(&staged) {
             Ok(meta) if meta.file_type().is_file() => {
@@ -503,7 +649,7 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
                         write.staged, write.path, write.sha256
                     )));
                 }
-                planned_renames.push((staged, target));
+                planned_renames.push((staged, write.path.as_str(), target));
             }
             Ok(_) => {
                 return Err(Error::Invalid(format!(
@@ -540,7 +686,7 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
     }
     for rel in &journal.deletes {
         file_kind(rel)?;
-        let target = root.join(rel);
+        let target = verify_contained_path(root, &canonical_root, rel)?;
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_file() => {}
             Ok(_) => {
@@ -554,22 +700,36 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
     }
 
     // Phase 2: All staged files and targets verified; apply renames and deletes.
-    for (staged, target) in planned_renames {
+    for (staged, rel, target) in planned_renames {
+        verify_contained_path(root, &canonical_root, rel)?;
         let parent = parent_of(&target);
         fs::create_dir_all(parent)?;
+        if !fs::canonicalize(parent)?.starts_with(&canonical_root) {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: parent of {rel:?} escapes project root"
+            )));
+        }
         fs::rename(&staged, &target)?;
         sync_directory(parent)?;
     }
     for rel in &journal.deletes {
-        let target = root.join(rel);
+        let target = verify_contained_path(root, &canonical_root, rel)?;
+        let parent = parent_of(&target);
+        if fs::symlink_metadata(parent).is_ok()
+            && !fs::canonicalize(parent)?.starts_with(&canonical_root)
+        {
+            return Err(Error::Invalid(format!(
+                "{JOURNAL_FILE}: parent of {rel:?} escapes project root"
+            )));
+        }
         match fs::remove_file(&target) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        prune_empty_ancestors(root, parent_of(&target));
+        prune_empty_ancestors(root, &canonical_root, parent);
     }
-    if stage_dir.exists() {
+    if fs::symlink_metadata(&stage_dir).is_ok_and(|m| m.file_type().is_dir()) {
         let _ = fs::remove_dir_all(&stage_dir);
     }
     match fs::remove_file(&journal_path) {
@@ -581,9 +741,12 @@ pub(crate) fn replay_journal(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prune_empty_ancestors(root: &Path, mut dir: &Path) {
+fn prune_empty_ancestors(root: &Path, canonical_root: &Path, mut dir: &Path) {
     while dir != root && dir.starts_with(root) {
-        if fs::remove_dir(dir).is_err() {
+        let safe_dir = fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
+            && fs::canonicalize(dir)
+                .is_ok_and(|canon| canon != canonical_root && canon.starts_with(canonical_root));
+        if !safe_dir || fs::remove_dir(dir).is_err() {
             break;
         }
         match dir.parent() {
@@ -985,6 +1148,121 @@ mod tests {
         assert!(!del_path.exists());
         assert!(!journal_path.exists());
         assert!(!stage_dir.exists());
+        Ok(())
+    }
+
+    /// R2 IO-P0-1: folder journal replay must refuse symlinked parent
+    /// directories (and symlinked journal/stage entries) before writing or
+    /// deleting anything outside the project root.
+    #[cfg(unix)]
+    #[test]
+    fn journal_replay_refuses_symlinked_parent_escape_on_write_and_delete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("crafted.sparksmith");
+        let file = sparksmith_core::Engine::demo()?.to_file();
+        create_folder(&folder, &file)?;
+
+        let victim_dir = dir.path().join("victim");
+        fs::create_dir(&victim_dir)?;
+        let victim_file = victim_dir.join("board.json");
+        let original_victim = b"ORIGINAL VICTIM PAYLOAD".to_vec();
+        fs::write(&victim_file, &original_victim)?;
+
+        // Replace `boards/main` inside the project with a symlink pointing outside.
+        let main_dir = folder.join("boards/main");
+        fs::remove_dir_all(&main_dir)?;
+        std::os::unix::fs::symlink(&victim_dir, &main_dir)?;
+
+        // 1. Crafted write journal targeting `boards/main/board.json` via symlinked parent.
+        let stage_dir = folder.join(STAGE_DIR);
+        fs::create_dir_all(&stage_dir)?;
+        let attacker_payload = b"OVERWRITTEN BY SYMLINK ESCAPE";
+        fs::write(stage_dir.join("f000000"), attacker_payload)?;
+        let write_journal = SaveJournal {
+            version: JOURNAL_VERSION,
+            writes: vec![JournalWrite {
+                path: "boards/main/board.json".into(),
+                staged: "f000000".into(),
+                sha256: sha256_hex(attacker_payload),
+            }],
+            deletes: Vec::new(),
+        };
+        let journal_path = folder.join(JOURNAL_FILE);
+        fs::write(&journal_path, serde_json::to_vec(&write_journal)?)?;
+
+        assert!(
+            replay_journal(&folder).is_err(),
+            "replay_journal must refuse write through symlinked parent dir"
+        );
+        assert!(
+            open_folder(&folder).is_err(),
+            "open_folder must refuse crafted symlink write journal"
+        );
+        assert_eq!(
+            fs::read(&victim_file)?,
+            original_victim,
+            "victim file outside project must not be overwritten"
+        );
+
+        // 2. Crafted delete journal targeting `boards/main/board.json` via symlinked parent.
+        let delete_journal = SaveJournal {
+            version: JOURNAL_VERSION,
+            writes: Vec::new(),
+            deletes: vec!["boards/main/board.json".into()],
+        };
+        fs::write(&journal_path, serde_json::to_vec(&delete_journal)?)?;
+        assert!(
+            replay_journal(&folder).is_err(),
+            "replay_journal must refuse delete through symlinked parent dir"
+        );
+        assert_eq!(
+            fs::read(&victim_file)?,
+            original_victim,
+            "victim file outside project must not be deleted"
+        );
+
+        // 3. Symlinked `.sparksmith-journal.json` itself must be refused.
+        fs::remove_file(&journal_path)?;
+        let external_journal = dir.path().join("external-journal.json");
+        fs::write(
+            &external_journal,
+            serde_json::to_vec(&SaveJournal {
+                version: JOURNAL_VERSION,
+                writes: Vec::new(),
+                deletes: Vec::new(),
+            })?,
+        )?;
+        std::os::unix::fs::symlink(&external_journal, &journal_path)?;
+        assert!(
+            replay_journal(&folder).is_err(),
+            "replay_journal must refuse symlinked journal file"
+        );
+        assert!(
+            external_journal.exists(),
+            "external journal target must not be removed"
+        );
+        Ok(())
+    }
+
+    /// R2 IO-P0-1: oversized `.sparksmith-journal.json` files must be refused
+    /// with `Error::TooLarge` without unbounded reads.
+    #[test]
+    fn journal_replay_refuses_oversized_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("oversized-journal.sparksmith");
+        let file = sparksmith_core::Engine::demo()?.to_file();
+        create_folder(&folder, &file)?;
+
+        let oversized = vec![b' '; MAX_DOCUMENT_BYTES + 1024];
+        fs::write(folder.join(JOURNAL_FILE), oversized)?;
+
+        let err = replay_journal(&folder)
+            .err()
+            .ok_or_else(|| Error::Invalid("expected oversized journal to fail".into()))?;
+        assert!(
+            matches!(err, Error::TooLarge(_)),
+            "expected Error::TooLarge for oversized journal, got: {err:?}"
+        );
         Ok(())
     }
 }

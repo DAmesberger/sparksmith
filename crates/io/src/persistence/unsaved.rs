@@ -119,7 +119,7 @@ pub(super) fn keep(in_use: &mut InUse, file: &EditorFile, earlier: Option<&Unsav
 }
 
 fn new_copy(path: &Path, file: &EditorFile) -> Result<UnsavedCopy> {
-    let mut temporary = container::stage(path, file)?;
+    let mut temporary = container::stage(path, file, None)?;
     let identity = identity_of(temporary.as_file_mut())?;
     Ok(UnsavedCopy {
         path: beside(temporary.into_temp_path(), path, "unsaved")?,
