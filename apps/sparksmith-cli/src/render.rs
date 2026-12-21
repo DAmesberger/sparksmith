@@ -3,8 +3,7 @@
 use crate::{Result, open, print};
 use serde_json::json;
 use sparksmith_automation::view::{
-    self, Context, OpenParams, SnapshotCamera, SnapshotMode, SnapshotParams, SnapshotReply,
-    SnapshotWorkspace, WindowHost,
+    self, Context, OpenParams, SnapshotParams, SnapshotReply, WindowHost,
 };
 use sparksmith_core::Engine;
 use sparksmith_core::diagnostics::ObjectRef;
@@ -209,60 +208,8 @@ impl WindowHost for HeadlessRenderHost {
         engine: &Engine,
         params: &SnapshotParams,
     ) -> std::result::Result<SnapshotReply, Box<sparksmith_automation::front::Error>> {
-        let (width_px, height_px) = params.clamped_dimensions();
-        let mode = match (params.workspace, params.mode) {
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::Layout)) => RenderMode::Layout,
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::Floorplan)) => RenderMode::Floorplan,
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::CopperXray)) => RenderMode::CopperXray,
-            _ => RenderMode::ThreeD,
-        };
-        let camera = match params.camera {
-            Some(SnapshotCamera::Top) => RenderCamera::Top,
-            Some(SnapshotCamera::Bottom) => RenderCamera::Bottom,
-            Some(SnapshotCamera::Iso) => RenderCamera::Iso,
-            Some(SnapshotCamera::Current) | None => match params.mode {
-                Some(
-                    SnapshotMode::Layout | SnapshotMode::Floorplan | SnapshotMode::CopperXray,
-                ) => RenderCamera::Top,
-                _ => RenderCamera::Iso,
-            },
-        };
-        let overlay = snapshot::SnapshotOverlayOptions {
-            som_overlay: params.som_overlay,
-            highlight_nets: params.highlight_nets.clone(),
-        };
-        let (png_base64, som_legend) = snapshot::render_project_snapshot_base64(
-            engine.project(),
-            mode,
-            camera,
-            width_px,
-            height_px,
-            &overlay,
-        )
-        .map_err(|why| {
-            Box::new(sparksmith_automation::gate::refusal(
-                "host.unavailable",
-                "view.render_snapshot",
-                &format!("headless offscreen snapshot render failed: {why}"),
-                "Check that the project board outline is valid and retry.",
-            ))
-        })?;
-        let view_label = match (params.workspace, params.mode) {
-            (SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::Floorplan)) => "pcb:floorplan".to_owned(),
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
-            (SnapshotWorkspace::Pcb, Some(SnapshotMode::CopperXray)) => {
-                "pcb:copper_xray".to_owned()
-            }
-            (SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
-        };
-        Ok(SnapshotReply {
-            png_base64,
-            width_px,
-            height_px,
-            view: view_label,
-            som_legend,
-        })
+        let _scope = engine.enter_context();
+        view::render_headless_snapshot(engine.project(), params)
     }
 }
 
@@ -406,6 +353,90 @@ mod tests {
         assert!(
             xray_b64.starts_with("iVBORw0KGgo"),
             "expected PNG base64 header for copper_xray"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn headless_schematic_snapshot_differs_from_3d_pcb_render() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut session = Session::new(Engine::demo()?);
+        let mut host = HeadlessRenderHost;
+
+        let sch = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "schematic",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(sch["ok"], true, "schematic snapshot failed: {sch}");
+        assert_eq!(sch["result"]["view"], "schematic");
+        let sch_b64 = sch["result"]["png_base64"]
+            .as_str()
+            .ok_or("missing schematic png_base64")?;
+        assert!(sch_b64.starts_with("iVBORw0KGgo"));
+
+        let pcb_3d = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "pcb",
+                    "mode": "3d",
+                    "camera": "iso",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(pcb_3d["ok"], true, "3d snapshot failed: {pcb_3d}");
+        assert_eq!(pcb_3d["result"]["view"], "pcb:3d");
+        let pcb_3d_b64 = pcb_3d["result"]["png_base64"]
+            .as_str()
+            .ok_or("missing 3d png_base64")?;
+
+        assert_ne!(
+            sch_b64, pcb_3d_b64,
+            "schematic snapshot returned the 3D PCB render labelled as schematic!"
+        );
+        let expected_sch_b64 =
+            snapshot::render_schematic_png_base64(session.engine().project(), 320, 240)?;
+        assert_eq!(
+            sch_b64, expected_sch_b64,
+            "CLI schematic snapshot must match canonical 2D schematic renderer"
+        );
+
+        // Also verify `workspace: "pcb"` with omitted `mode` renders Layout (not 3D Iso).
+        let pcb_default = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "pcb",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(
+            pcb_default["ok"], true,
+            "default pcb snapshot failed: {pcb_default}"
+        );
+        assert_eq!(pcb_default["result"]["view"], "pcb:layout");
+        let pcb_default_b64 = pcb_default["result"]["png_base64"]
+            .as_str()
+            .ok_or("missing default pcb png_base64")?;
+        assert_ne!(
+            pcb_default_b64, pcb_3d_b64,
+            "default pcb snapshot labelled pcb:layout must not render 3D iso!"
         );
         Ok(())
     }

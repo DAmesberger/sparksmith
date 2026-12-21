@@ -245,6 +245,94 @@ pub struct SnapshotReply {
     pub som_legend: Option<serde_json::Value>,
 }
 
+/// Canonical headless offscreen renderer for `view.render_snapshot`.
+///
+/// Renders every workspace and mode natively in pure Rust without any GPU,
+/// display server, or interactive window:
+/// - `SnapshotWorkspace::Schematic` renders the active 2D schematic sheet via
+///   [`sparksmith_solidcraft::snapshot::render_schematic_png_base64`].
+/// - `SnapshotWorkspace::Pcb` renders `layout` (default when `mode` is omitted),
+///   `floorplan`, `3d`, or `copper_xray` via
+///   [`sparksmith_solidcraft::snapshot::render_project_snapshot_base64`].
+///
+/// Shared by CLI `stdio`, `agent-bench`, and the desktop app's offscreen
+/// 2D schematic / copper X-ray / SoM paths so every host produces consistent
+/// images and view labels.
+pub fn render_headless_snapshot(
+    project: &Project,
+    params: &SnapshotParams,
+) -> Result<SnapshotReply, Box<Error>> {
+    use sparksmith_solidcraft::snapshot::{
+        self, SnapshotCamera as RenderCamera, SnapshotMode as RenderMode, SnapshotOverlayOptions,
+    };
+
+    let (width_px, height_px) = params.clamped_dimensions();
+    if params.workspace == SnapshotWorkspace::Schematic {
+        let png_base64 = snapshot::render_schematic_png_base64(project, width_px, height_px)
+            .map_err(|why| {
+                Box::new(gate::refusal(
+                    "host.unavailable",
+                    "view.render_snapshot",
+                    &format!("headless schematic snapshot render failed: {why}"),
+                    "Ensure the project contains a valid schematic sheet and retry.",
+                ))
+            })?;
+        return Ok(SnapshotReply {
+            png_base64,
+            width_px,
+            height_px,
+            view: "schematic".to_owned(),
+            som_legend: None,
+        });
+    }
+
+    let mode = match params.mode {
+        Some(SnapshotMode::CopperXray) => RenderMode::CopperXray,
+        Some(SnapshotMode::Floorplan) => RenderMode::Floorplan,
+        Some(SnapshotMode::ThreeD) => RenderMode::ThreeD,
+        Some(SnapshotMode::Layout) | None => RenderMode::Layout,
+    };
+    let camera = match params.camera {
+        Some(SnapshotCamera::Top) => RenderCamera::Top,
+        Some(SnapshotCamera::Bottom) => RenderCamera::Bottom,
+        Some(SnapshotCamera::Iso) => RenderCamera::Iso,
+        Some(SnapshotCamera::Current) | None => match mode {
+            RenderMode::ThreeD => RenderCamera::Iso,
+            RenderMode::Layout | RenderMode::Floorplan | RenderMode::CopperXray => {
+                RenderCamera::Top
+            }
+        },
+    };
+    let overlay = SnapshotOverlayOptions {
+        som_overlay: params.som_overlay,
+        highlight_nets: params.highlight_nets.clone(),
+    };
+    let (png_base64, som_legend) = snapshot::render_project_snapshot_base64(
+        project, mode, camera, width_px, height_px, &overlay,
+    )
+    .map_err(|why| {
+        Box::new(gate::refusal(
+            "host.unavailable",
+            "view.render_snapshot",
+            &format!("headless offscreen snapshot render failed: {why}"),
+            "Check that the project board outline is valid and retry.",
+        ))
+    })?;
+    let view_label = match mode {
+        RenderMode::CopperXray => "pcb:copper_xray",
+        RenderMode::Floorplan => "pcb:floorplan",
+        RenderMode::ThreeD => "pcb:3d",
+        RenderMode::Layout => "pcb:layout",
+    };
+    Ok(SnapshotReply {
+        png_base64,
+        width_px,
+        height_px,
+        view: view_label.to_owned(),
+        som_legend,
+    })
+}
+
 /// What the window shows: `view.context`'s answer, and `view.open`'s.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct Context {

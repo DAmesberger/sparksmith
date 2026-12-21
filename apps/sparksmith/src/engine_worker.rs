@@ -635,6 +635,7 @@ impl WindowHost for OffscreenWindowHost {
         engine: &Engine,
         params: &view::SnapshotParams,
     ) -> Result<view::SnapshotReply, Box<FrontError>> {
+        let _scope = engine.enter_context();
         crate::app::window_host::render_snapshot_offscreen(engine.project(), params)
     }
 }

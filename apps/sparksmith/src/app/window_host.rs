@@ -278,133 +278,87 @@ impl WindowHost for Window<'_> {
         engine: &Engine,
         params: &view::SnapshotParams,
     ) -> Result<view::SnapshotReply, Box<Error>> {
+        let _scope = engine.enter_context();
         render_snapshot_offscreen(engine.project(), params)
     }
 }
 
 /// Shared offscreen snapshot renderer called by both [`Window::render_snapshot`]
 /// and the background [`crate::engine_worker::EngineWorker`].
+///
+/// Pure-Rust 2D views (`schematic`, `pcb:copper_xray`, and `pcb:layout` with
+/// `som_overlay` / `highlight_nets`) delegate directly to the canonical
+/// [`view::render_headless_snapshot`] owner so desktop, CLI, and `agent-bench`
+/// produce identical results without requiring a GPU adapter. Standard PCB
+/// `layout`, `floorplan`, and `3d` views use the desktop GPU offscreen capture.
 pub(crate) fn render_snapshot_offscreen(
     project: &sparksmith_core::Project,
     params: &view::SnapshotParams,
 ) -> Result<view::SnapshotReply, Box<Error>> {
     use base64::Engine as _;
-    let (width_px, height_px) = params.clamped_dimensions();
-    let view_mode = match (params.workspace, params.mode) {
-        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Layout)) => {
-            crate::viewport::SnapshotViewMode::TopCopper3d
-        }
-        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
-            crate::viewport::SnapshotViewMode::XRay3d
-        }
-        _ => crate::viewport::SnapshotViewMode::Realistic3d,
-    };
-    let camera = match params.camera {
-        Some(view::SnapshotCamera::Top) => crate::viewport::SnapshotCameraPreset::Top,
-        Some(view::SnapshotCamera::Bottom) => crate::viewport::SnapshotCameraPreset::Bottom,
-        Some(view::SnapshotCamera::Iso) => crate::viewport::SnapshotCameraPreset::Iso,
-        Some(view::SnapshotCamera::Current) | None => match params.mode {
-            Some(
-                view::SnapshotMode::Layout
-                | view::SnapshotMode::Floorplan
-                | view::SnapshotMode::CopperXray,
-            ) => crate::viewport::SnapshotCameraPreset::Top,
-            _ => crate::viewport::SnapshotCameraPreset::Iso,
-        },
-    };
-    let (png, som_legend) = if matches!(
+
+    let is_schematic = params.workspace == view::SnapshotWorkspace::Schematic;
+    let is_copper_xray = matches!(
         (params.workspace, params.mode),
         (
             view::SnapshotWorkspace::Pcb,
             Some(view::SnapshotMode::CopperXray)
         )
-    ) {
-        let overlay = sparksmith_solidcraft::snapshot::SnapshotOverlayOptions {
-            som_overlay: params.som_overlay,
-            highlight_nets: params.highlight_nets.clone(),
-        };
-        let render_cam = match params.camera {
-            Some(view::SnapshotCamera::Bottom) => {
-                sparksmith_solidcraft::snapshot::SnapshotCamera::Bottom
-            }
-            _ => sparksmith_solidcraft::snapshot::SnapshotCamera::Top,
-        };
-        let out = sparksmith_solidcraft::snapshot::render_project_snapshot(
-            project,
-            sparksmith_solidcraft::snapshot::SnapshotMode::CopperXray,
-            render_cam,
-            width_px,
-            height_px,
-            &overlay,
-        )
-        .map_err(|why| {
-            Box::new(sparksmith_automation::gate::refusal(
-                "host.unavailable",
-                "view.render_snapshot",
-                &format!("offscreen copper_xray snapshot render failed: {why}"),
-                "Check that the project board outline is valid and retry.",
-            ))
-        })?;
-        (out.png, out.som_legend)
-    } else if matches!(
+    );
+    let is_layout_overlay = matches!(
         (params.workspace, params.mode),
         (
             view::SnapshotWorkspace::Pcb,
-            Some(view::SnapshotMode::Layout)
+            Some(view::SnapshotMode::Layout) | None
         )
-    ) && (params.som_overlay || !params.highlight_nets.is_empty())
-    {
-        let overlay = sparksmith_solidcraft::snapshot::SnapshotOverlayOptions {
-            som_overlay: params.som_overlay,
-            highlight_nets: params.highlight_nets.clone(),
-        };
-        let out = sparksmith_solidcraft::snapshot::render_project_snapshot(
-            project,
-            sparksmith_solidcraft::snapshot::SnapshotMode::Layout,
-            sparksmith_solidcraft::snapshot::SnapshotCamera::Top,
-            width_px,
-            height_px,
-            &overlay,
-        )
-        .map_err(|why| {
-            Box::new(sparksmith_automation::gate::refusal(
-                "host.unavailable",
-                "view.render_snapshot",
-                &format!("offscreen SoM snapshot render failed: {why}"),
-                "Check that the project board outline is valid and retry.",
-            ))
-        })?;
-        (out.png, out.som_legend)
-    } else {
-        let png =
-            crate::viewport::capture_snapshot_png(project, view_mode, camera, width_px, height_px)
-                .map_err(|why| {
-                    Box::new(sparksmith_automation::gate::refusal(
-                        "host.unavailable",
-                        "view.render_snapshot",
-                        &format!("offscreen snapshot render unavailable: {why}"),
-                        "Ensure a GPU or software Vulkan adapter is available and retry.",
-                    ))
-                })?;
-        (png, None)
+    ) && (params.som_overlay || !params.highlight_nets.is_empty());
+
+    if is_schematic || is_copper_xray || is_layout_overlay {
+        return view::render_headless_snapshot(project, params);
+    }
+
+    let (width_px, height_px) = params.clamped_dimensions();
+    let effective_mode = params.mode.unwrap_or(view::SnapshotMode::Layout);
+    let view_mode = match effective_mode {
+        view::SnapshotMode::Layout => crate::viewport::SnapshotViewMode::TopCopper3d,
+        view::SnapshotMode::Floorplan => crate::viewport::SnapshotViewMode::XRay3d,
+        view::SnapshotMode::ThreeD | view::SnapshotMode::CopperXray => {
+            crate::viewport::SnapshotViewMode::Realistic3d
+        }
     };
-    let view_label = match (params.workspace, params.mode) {
-        (view::SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
-        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::Floorplan)) => {
-            "pcb:floorplan".to_owned()
-        }
-        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
-        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::CopperXray)) => {
-            "pcb:copper_xray".to_owned()
-        }
-        (view::SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
+    let camera = match params.camera {
+        Some(view::SnapshotCamera::Top) => crate::viewport::SnapshotCameraPreset::Top,
+        Some(view::SnapshotCamera::Bottom) => crate::viewport::SnapshotCameraPreset::Bottom,
+        Some(view::SnapshotCamera::Iso) => crate::viewport::SnapshotCameraPreset::Iso,
+        Some(view::SnapshotCamera::Current) | None => match effective_mode {
+            view::SnapshotMode::Layout
+            | view::SnapshotMode::Floorplan
+            | view::SnapshotMode::CopperXray => crate::viewport::SnapshotCameraPreset::Top,
+            view::SnapshotMode::ThreeD => crate::viewport::SnapshotCameraPreset::Iso,
+        },
+    };
+    let png =
+        crate::viewport::capture_snapshot_png(project, view_mode, camera, width_px, height_px)
+            .map_err(|why| {
+                Box::new(sparksmith_automation::gate::refusal(
+                    "host.unavailable",
+                    "view.render_snapshot",
+                    &format!("offscreen snapshot render unavailable: {why}"),
+                    "Ensure a GPU or software Vulkan adapter is available and retry.",
+                ))
+            })?;
+    let view_label = match effective_mode {
+        view::SnapshotMode::Floorplan => "pcb:floorplan",
+        view::SnapshotMode::ThreeD => "pcb:3d",
+        view::SnapshotMode::CopperXray => "pcb:copper_xray",
+        view::SnapshotMode::Layout => "pcb:layout",
     };
     Ok(view::SnapshotReply {
         png_base64: base64::engine::general_purpose::STANDARD.encode(png),
         width_px,
         height_px,
-        view: view_label,
-        som_legend,
+        view: view_label.to_owned(),
+        som_legend: None,
     })
 }
 
@@ -476,6 +430,69 @@ mod tests {
         assert_eq!(
             shown,
             vec![ObjectRef::Track { id: a }, ObjectRef::Track { id: b }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schematic_snapshot_renders_real_2d_schematic_not_3d_pcb() -> Fallible {
+        use base64::Engine as _;
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let engine = Engine::demo()?;
+        let project = engine.project();
+
+        let params = view::SnapshotParams {
+            workspace: view::SnapshotWorkspace::Schematic,
+            mode: None,
+            camera: None,
+            width_px: Some(480),
+            height_px: Some(320),
+            som_overlay: false,
+            highlight_nets: Vec::new(),
+        };
+        let reply = render_snapshot_offscreen(project, &params)
+            .map_err(|e| format!("schematic snapshot failed: {}", e.message))?;
+        assert_eq!(reply.view, "schematic");
+        assert_eq!(reply.width_px, 480);
+        assert_eq!(reply.height_px, 320);
+
+        let png_bytes = base64::engine::general_purpose::STANDARD.decode(&reply.png_base64)?;
+        let img = image::load_from_memory(&png_bytes)?.to_rgba8();
+        assert_eq!(img.dimensions(), (480, 320));
+
+        // Real 2D schematic renders on light drafting paper (~[252, 252, 250]) with dark/colored
+        // strokes (frame, symbols, wires) — NOT a dark/grey 3D PCB viewport render.
+        let mut light_paper_pixels = 0usize;
+        let mut schematic_ink_pixels = 0usize;
+        for px in img.pixels() {
+            let [r, g, b, _] = px.0;
+            if r >= 245 && g >= 245 && b >= 240 {
+                light_paper_pixels += 1;
+            } else if r < 220 || g < 220 || b < 220 {
+                schematic_ink_pixels += 1;
+            }
+        }
+        let total = (480 * 320) as usize;
+        assert!(
+            light_paper_pixels > total / 2,
+            "expected light schematic paper background (>50% of pixels), got {light_paper_pixels}/{total}"
+        );
+        assert!(
+            schematic_ink_pixels > 200,
+            "expected drawn schematic frame/symbols/wires, got only {schematic_ink_pixels} ink pixels"
+        );
+
+        // Must differ from the 3D PCB snapshot of the same project.
+        let pcb_3d = sparksmith_solidcraft::snapshot::render_project_png(
+            project,
+            sparksmith_solidcraft::snapshot::SnapshotMode::ThreeD,
+            sparksmith_solidcraft::snapshot::SnapshotCamera::Iso,
+            480,
+            320,
+        )?;
+        assert_ne!(
+            png_bytes, pcb_3d,
+            "schematic snapshot must not return the 3D PCB render"
         );
         Ok(())
     }

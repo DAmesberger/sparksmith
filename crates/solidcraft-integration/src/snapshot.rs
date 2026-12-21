@@ -7,6 +7,7 @@
 //! identically in minimal sandboxes, CI containers, Parts Factory harnesses,
 //! headless `sparksmith stdio --operator`, and `sparksmith render`.
 mod copper_xray;
+mod schematic;
 mod som;
 
 use crate::geom::{Aabb3, Vec3, srgb};
@@ -271,6 +272,23 @@ pub fn render_project_png_base64(
     Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project`.
+pub fn render_schematic_png(project: &Project, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    let w = width_px.clamp(MIN_PX, MAX_PX);
+    let h = height_px.clamp(MIN_PX, MAX_PX);
+    schematic::render_schematic_png(project, w, h)
+}
+
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project` as standard base64 text.
+pub fn render_schematic_png_base64(
+    project: &Project,
+    width_px: u32,
+    height_px: u32,
+) -> Result<String> {
+    let png = render_schematic_png(project, width_px, height_px)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +358,20 @@ mod tests {
             .som_legend
             .ok_or("expected som_legend for highlight_nets")?;
         assert_eq!(slegend["mode"], "spotlight");
+        Ok(())
+    }
+
+    #[test]
+    fn schematic_snapshot_renders_2d_sheet_distinct_from_3d_pcb()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let engine = sparksmith_core::Engine::demo()?;
+        let project = engine.project();
+
+        let sch = render_schematic_png(project, 320, 240)?;
+        assert!(sch.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let pcb = render_project_png(project, SnapshotMode::ThreeD, SnapshotCamera::Iso, 320, 240)?;
+        assert_ne!(sch, pcb, "2D schematic PNG must differ from 3D PCB PNG");
         Ok(())
     }
 }
