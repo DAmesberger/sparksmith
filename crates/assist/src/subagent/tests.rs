@@ -1818,3 +1818,184 @@ fn chat_turn_folds_subagent_usage_into_parent_tally_and_enforces_total_token_bud
     );
     Ok(())
 }
+
+fn collect_markdown_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Fallible {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown_files(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Extract `(preceding_word, domain.verb)` pairs from prompt text and return
+/// any unknown catalog command or wrong MCP verb (`query`/`apply`/`act`/`show`).
+fn check_prompt_catalog_references(
+    source_label: &str,
+    text: &str,
+    known_domains: &std::collections::BTreeSet<&'static str>,
+) -> Vec<String> {
+    use sparksmith_automation::mcp::catalog;
+    use sparksmith_automation::session::metadata::Kind;
+    use sparksmith_core::diagnostics::FindingCode;
+    use std::str::FromStr;
+
+    const FILE_EXTENSIONS: &[&str] = &["sparksmith", "json", "md", "wasm", "pdf", "svg", "txt"];
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let mut errors = Vec::new();
+
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_lowercase() && (i == 0 || !is_ident(bytes[i - 1])) {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_lowercase() {
+                let dot = i;
+                i += 1;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let end = i;
+                // Skip dotted chains like `a.b.c` or identifiers followed by `.` or uppercase.
+                let followed_by_dot = end < bytes.len() && bytes[end] == b'.';
+                let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+                if followed_by_dot || preceded_by_dot {
+                    continue;
+                }
+                let domain = &text[start..dot];
+                let verb = &text[dot + 1..end];
+                let full = &text[start..end];
+                if !known_domains.contains(domain) || FILE_EXTENSIONS.contains(&verb) {
+                    continue;
+                }
+                if FindingCode::from_str(full).is_ok() {
+                    continue;
+                }
+                if catalog::entry(full).is_none() {
+                    errors.push(format!("{source_label}: unknown catalog command `{full}`"));
+                    continue;
+                }
+                // Check explicit preceding MCP verb (`query`, `apply`, `act`, `show`)
+                // or JSON `"op": "<full>"`.
+                let prefix = text[..start].trim_end_matches([' ', '\t', '`']);
+                let verb_word = prefix
+                    .rsplit(|c: char| !c.is_ascii_alphabetic())
+                    .next()
+                    .unwrap_or("");
+                let expected_kind = if prefix.ends_with("\"op\":")
+                    || prefix.ends_with("\"op\": ")
+                    || prefix.ends_with("\"op\":\"")
+                    || prefix.ends_with("\"op\": \"")
+                {
+                    Some(("op", Kind::Operation))
+                } else {
+                    match verb_word {
+                        "query" => Some(("query", Kind::Query)),
+                        "apply" => Some(("apply", Kind::Operation)),
+                        "act" => Some(("act", Kind::Action)),
+                        "show" => Some(("show", Kind::Show)),
+                        _ => None,
+                    }
+                };
+                if let Some((used_verb, kind)) = expected_kind
+                    && let Err(why) = catalog::resolve(kind, full)
+                {
+                    errors.push(format!(
+                        "{source_label}: `{used_verb} {full}` mismatches catalog kind ({why:?})"
+                    ));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    errors
+}
+
+#[test]
+fn shipped_prompts_and_subagent_guidance_resolve_against_live_catalog() -> Fallible {
+    use sparksmith_automation::mcp::catalog;
+
+    let known_domains: std::collections::BTreeSet<&'static str> = catalog::reachable()
+        .filter_map(|e| e.name.split_once('.').map(|(d, _)| d))
+        .collect();
+
+    // Negative self-check: prove the gate catches the exact AUT-09 drift patterns.
+    let drift_sample = "Use `act library.place_from_folder` or `rules.edit` or `schematic.place_symbol`.";
+    let drift_hits = check_prompt_catalog_references("negative-check", drift_sample, &known_domains);
+    assert!(
+        drift_hits.iter().any(|e| e.contains("act library.place_from_folder")),
+        "gate must catch wrong MCP verb: {drift_hits:?}"
+    );
+    assert!(
+        drift_hits.iter().any(|e| e.contains("rules.edit")),
+        "gate must catch non-existent rules.edit: {drift_hits:?}"
+    );
+    assert!(
+        drift_hits.iter().any(|e| e.contains("schematic.place_symbol")),
+        "gate must catch non-existent schematic.place_symbol: {drift_hits:?}"
+    );
+
+    let mut errors = Vec::new();
+
+    // Check every shipped markdown prompt under `library/assist/`.
+    let shipped = sparksmith_io::shipped::ShippedLibrary::locate()?;
+    let assist_dir = shipped.shelf(sparksmith_io::shipped::Shelf::Assist);
+    let mut md_files = Vec::new();
+    collect_markdown_files(&assist_dir, &mut md_files)?;
+    assert!(!md_files.is_empty(), "expected shipped markdown files in {}", assist_dir.display());
+    for path in md_files {
+        let text = std::fs::read_to_string(&path)?;
+        let label = path
+            .strip_prefix(&assist_dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        errors.extend(check_prompt_catalog_references(&label, &text, &known_domains));
+    }
+
+    // Check shipped Rust subagent system & per-role user prompt strings.
+    errors.extend(check_prompt_catalog_references(
+        "subagent::SUBAGENT_SHARED_SYSTEM_PROMPT",
+        subagent_system_prompt(),
+        &known_domains,
+    ));
+    for role in [
+        AgentRole::Research,
+        AgentRole::PartAuthor,
+        AgentRole::Review,
+        AgentRole::LayoutSandbox,
+        AgentRole::Summarize,
+        AgentRole::Coordinator,
+        AgentRole::QuickAsk,
+    ] {
+        let spec = SubagentTaskSpec {
+            id: "check".into(),
+            role,
+            isolation: Isolation::ReadOnly,
+            goal: "verify prompt".into(),
+            context_refs: Vec::new(),
+        };
+        let prompt = subagent_user_prompt(&spec);
+        errors.extend(check_prompt_catalog_references(
+            &format!("subagent_user_prompt({role:?})"),
+            &prompt,
+            &known_domains,
+        ));
+    }
+
+    assert!(
+        errors.is_empty(),
+        "shipped prompt catalog drift detected:\n{}",
+        errors.join("\n")
+    );
+    Ok(())
+}

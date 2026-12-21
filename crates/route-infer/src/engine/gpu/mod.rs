@@ -274,8 +274,10 @@ impl GpuBackend {
             }
         }
 
-        let scope_v = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scope_m = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scopes = ErrorScopesGuard::new(
+            device.push_error_scope(wgpu::ErrorFilter::Validation),
+            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        );
         let mut kinds: Vec<Kernel> = vec![
             Kernel::LoadU8,
             Kernel::LoadF32,
@@ -555,11 +557,7 @@ impl GpuBackend {
             });
         }
         let out_buf = tb(g.output)?.clone();
-        let errs = (
-            pollster::block_on(scope_m.pop()),
-            pollster::block_on(scope_v.pop()),
-        );
-        if let Some(e) = errs.0.or(errs.1) {
+        if let Some(e) = scopes.finish() {
             return Err(InferError::Gpu(format!("setup: {e}")));
         }
         Ok(GpuBackend {
@@ -738,8 +736,11 @@ impl GpuBackend {
             .state
             .lock()
             .map_err(|_| InferError::Gpu("backend state poisoned".into()))?;
-        let scope_v = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scope_m = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scopes = ErrorScopesGuard::new(
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation),
+            self.device
+                .push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        );
         let mut grids = Vec::with_capacity(g.ops.len());
         for (op, ex) in g.ops.iter().zip(&st.ops) {
             let (u, grid) = self.op_params(op, ex.kernel, nb);
@@ -800,14 +801,11 @@ impl GpuBackend {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
+        let _unmap_guard = MappedBufferGuard::new(&st.readback);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(gpu_err)?;
-        let errs = (
-            pollster::block_on(scope_m.pop()),
-            pollster::block_on(scope_v.pop()),
-        );
-        if let Some(e) = errs.0.or(errs.1) {
+        if let Some(e) = scopes.finish() {
             return Err(InferError::Gpu(format!("run: {e}")));
         }
         rx.recv().map_err(gpu_err)?.map_err(gpu_err)?;
@@ -825,7 +823,7 @@ impl GpuBackend {
                 })
                 .collect::<Vec<_>>()
         };
-        st.readback.unmap();
+        drop(_unmap_guard);
         Ok(out)
     }
 }
@@ -939,5 +937,171 @@ impl TensorInferBackend for GpuBackend {
             out.extend(self.run(chunk)?);
         }
         Ok(out)
+    }
+}
+
+trait Unmappable {
+    fn unmap_buffer(&self);
+}
+
+impl Unmappable for wgpu::Buffer {
+    fn unmap_buffer(&self) {
+        self.unmap();
+    }
+}
+
+/// RAII drop guard that unconditionally unmaps a mapped (or pending-map)
+/// readback buffer on every exit path, including early `?` error returns.
+struct MappedBufferGuard<'a, B: Unmappable + ?Sized>(&'a B);
+
+impl<'a, B: Unmappable + ?Sized> MappedBufferGuard<'a, B> {
+    fn new(buffer: &'a B) -> Self {
+        Self(buffer)
+    }
+}
+
+impl<B: Unmappable + ?Sized> Drop for MappedBufferGuard<'_, B> {
+    fn drop(&mut self) {
+        self.0.unmap_buffer();
+    }
+}
+
+trait PoppableScope {
+    type Err;
+    fn pop_blocking(self) -> Option<Self::Err>;
+}
+
+impl PoppableScope for wgpu::ErrorScopeGuard {
+    type Err = wgpu::Error;
+
+    fn pop_blocking(self) -> Option<wgpu::Error> {
+        pollster::block_on(self.pop())
+    }
+}
+
+/// RAII drop guard for a pushed `(outer, inner)` `wgpu` error-scope pair.
+/// Pops in strict LIFO order (`inner` then `outer`) via [`Self::finish`] or
+/// automatically on early error return so scopes never leak on a shared device.
+struct ErrorScopesGuard<S: PoppableScope> {
+    scopes: Option<(S, S)>,
+}
+
+impl<S: PoppableScope> ErrorScopesGuard<S> {
+    fn new(outer: S, inner: S) -> Self {
+        Self {
+            scopes: Some((outer, inner)),
+        }
+    }
+
+    fn finish(mut self) -> Option<S::Err> {
+        let (outer, inner) = self.scopes.take()?;
+        let inner_err = inner.pop_blocking();
+        let outer_err = outer.pop_blocking();
+        inner_err.or(outer_err)
+    }
+}
+
+impl<S: PoppableScope> Drop for ErrorScopesGuard<S> {
+    fn drop(&mut self) {
+        if let Some((outer, inner)) = self.scopes.take() {
+            let _ = inner.pop_blocking();
+            let _ = outer.pop_blocking();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct FakeBuffer {
+        unmaps: Cell<usize>,
+    }
+
+    impl FakeBuffer {
+        fn new() -> Self {
+            Self {
+                unmaps: Cell::new(0),
+            }
+        }
+    }
+
+    impl Unmappable for FakeBuffer {
+        fn unmap_buffer(&self) {
+            self.unmaps.set(self.unmaps.get() + 1);
+        }
+    }
+
+    struct FakeScope {
+        name: &'static str,
+        err: Option<&'static str>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl PoppableScope for FakeScope {
+        type Err = &'static str;
+
+        fn pop_blocking(self) -> Option<Self::Err> {
+            self.log.borrow_mut().push(self.name);
+            self.err
+        }
+    }
+
+    #[test]
+    fn mapped_buffer_guard_unmaps_on_early_error_and_normal_return() {
+        let buf = FakeBuffer::new();
+        let run_with_early_err = || -> std::result::Result<(), &'static str> {
+            let _guard = MappedBufferGuard::new(&buf);
+            Err("simulated scope or recv error after map_async")
+        };
+        assert!(run_with_early_err().is_err());
+        assert_eq!(buf.unmaps.get(), 1);
+
+        let run_ok = || -> std::result::Result<usize, &'static str> {
+            let _guard = MappedBufferGuard::new(&buf);
+            Ok(42)
+        };
+        assert_eq!(run_ok(), Ok(42));
+        assert_eq!(buf.unmaps.get(), 2);
+    }
+
+    #[test]
+    fn error_scopes_guard_pops_lifo_on_early_error_and_finish() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let early_err = || -> std::result::Result<(), &'static str> {
+            let _scopes = ErrorScopesGuard::new(
+                FakeScope {
+                    name: "validation",
+                    err: None,
+                    log: Rc::clone(&log),
+                },
+                FakeScope {
+                    name: "oom",
+                    err: None,
+                    log: Rc::clone(&log),
+                },
+            );
+            Err("early setup or dispatch error")
+        };
+        assert!(early_err().is_err());
+        assert_eq!(*log.borrow(), vec!["oom", "validation"]);
+
+        log.borrow_mut().clear();
+        let scopes = ErrorScopesGuard::new(
+            FakeScope {
+                name: "validation",
+                err: Some("val_err"),
+                log: Rc::clone(&log),
+            },
+            FakeScope {
+                name: "oom",
+                err: None,
+                log: Rc::clone(&log),
+            },
+        );
+        assert_eq!(scopes.finish(), Some("val_err"));
+        assert_eq!(*log.borrow(), vec!["oom", "validation"]);
     }
 }

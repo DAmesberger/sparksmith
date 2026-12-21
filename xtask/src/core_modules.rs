@@ -409,6 +409,10 @@ pub fn check() -> Result<()> {
             }
         }
     }
+    violations.extend(crate::layers::check_pure_core_source(
+        &src,
+        "sparksmith-core",
+    )?);
     if violations.is_empty() {
         println!("core-modules: {} modules follow the module map", MAP.len());
         return Ok(());

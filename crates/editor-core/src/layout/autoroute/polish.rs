@@ -3193,31 +3193,7 @@ fn polish_drc_keys_with(project: &Project, graph: &CopperGraph) -> BTreeMap<Stri
         if f.code.as_str().starts_with("fill.") {
             continue;
         }
-        if f.blocks.is_some()
-            || matches!(
-                f.code.as_str(),
-                "board.clearance"
-                    | "board.overlap"
-                    | "board.outside_outline"
-                    | "board.edge_clearance"
-                    | "board.pad_hole_spacing"
-                    | "board.via_in_pad_open"
-                    | "board.via_dangling"
-                    | "board.track_dangling"
-                    | "board.acute_copper"
-                    | "keepout.track"
-                    | "keepout.via"
-                    | "board.via_class"
-                    | "board.class_layer"
-                    | "reference_plane.split"
-                    | "reference_plane.gap"
-                    | "impedance.mismatch"
-                    | "length.mismatch"
-                    | "pair.uncoupled"
-                    | "pair.gap"
-                    | "pair.skew"
-            )
-        {
+        if f.blocks.is_some() || f.code.is_polish_gate() {
             let key = format!("{}:{}", f.code.as_str(), f.message);
             out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
         }

@@ -44,7 +44,9 @@
 //!   only they may depend on the SDK.
 use crate::{Result, root};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use syn::visit::Visit;
 
 const LAYERS: &[(&str, u8)] = &[
     ("sparksmith-units-derive", 0),
@@ -99,7 +101,28 @@ fn ui_allowed(name: &str, dep: &str) -> bool {
 }
 
 /// The core stays pure so it compiles and runs unchanged on wasm.
-const CORE_FORBIDDEN: &[&str] = &["tempfile"];
+const CORE_FORBIDDEN: &[&str] = &[
+    "tempfile",
+    "cap-std",
+    "walkdir",
+    "fs2",
+    "fs4",
+    "dirs",
+    "directories",
+    "ureq",
+    "reqwest",
+    "hyper",
+    "tokio",
+];
+
+/// Pure crates whose production sources may not invoke `std::fs`, `std::net`,
+/// or `std::process`.
+const PURE_CRATE_SRCS: &[(&str, &str)] = &[
+    ("sparksmith-core", "crates/editor-core/src"),
+    ("sparksmith-firmware", "crates/firmware/src"),
+];
+
+const FORBIDDEN_STD_IO_MODULES: &[&str] = &["fs", "net", "process"];
 
 /// Leaf crates: below every layer, depending on no workspace crate.
 const LEAVES: &[&str] = &["sparksmith-generator-abi", READERS, HUB_CONTRACT];
@@ -193,20 +216,181 @@ fn allowed_solidcraft(name: &str, dep: &str) -> bool {
 }
 
 pub fn check() -> Result<()> {
+    let repo_root = root()?;
     let result = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["metadata", "--locked", "--format-version", "1"])
-        .current_dir(root()?)
+        .current_dir(&repo_root)
         .output()?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
     }
     let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-    let violations = check_metadata(&data)?;
+    let mut violations = check_metadata(&data)?;
+    for (crate_name, rel_src) in PURE_CRATE_SRCS {
+        let src = repo_root.join(rel_src);
+        if src.is_dir() {
+            violations.extend(check_pure_core_source(&src, crate_name)?);
+        }
+    }
+    violations.sort();
+    violations.dedup();
     if violations.is_empty() {
         eprintln!("workspace dependency boundaries passed");
         Ok(())
     } else {
         Err(violations.join("\n").into())
+    }
+}
+
+/// Scan production `.rs` files under `src_dir` for forbidden `std::{fs,net,process}`
+/// references (ignoring `#[cfg(test)]` / `test-fixtures` blocks and `tests/`).
+pub(crate) fn check_pure_core_source(src_dir: &Path, crate_name: &str) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect_non_test_rs(src_dir, &mut files)?;
+    let repo_root = root().ok();
+    let mut violations = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path)?;
+        let label = repo_root
+            .as_deref()
+            .and_then(|r| path.strip_prefix(r).ok())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for hit in find_forbidden_std_io_in_source(&text)? {
+            violations.push(format!(
+                "{label}: pure crate `{crate_name}` uses forbidden `{hit}`; file/network/process effects belong outside core"
+            ));
+        }
+    }
+    Ok(violations)
+}
+
+fn collect_non_test_rs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "tests" || name == "tests.rs" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_non_test_rs(&path, files)?;
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn is_test_or_fixture_cfg(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let tokens = attr
+            .meta
+            .require_list()
+            .map(|list| list.tokens.to_string())
+            .unwrap_or_default();
+        tokens.contains("test")
+    })
+}
+
+fn find_forbidden_std_io_in_source(source: &str) -> Result<Vec<String>> {
+    let ast = syn::parse_file(source)?;
+    let mut visitor = PureIoVisitor {
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&ast);
+    Ok(visitor.hits.into_iter().collect())
+}
+
+struct PureIoVisitor {
+    hits: BTreeSet<String>,
+}
+
+impl PureIoVisitor {
+    fn check_use_tree(&mut self, tree: &syn::UseTree, prefix: &[String]) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                let mut next = prefix.to_vec();
+                next.push(p.ident.to_string());
+                self.record_if_forbidden(&next);
+                self.check_use_tree(&p.tree, &next);
+            }
+            syn::UseTree::Name(n) => {
+                let mut next = prefix.to_vec();
+                next.push(n.ident.to_string());
+                self.record_if_forbidden(&next);
+            }
+            syn::UseTree::Rename(r) => {
+                let mut next = prefix.to_vec();
+                next.push(r.ident.to_string());
+                self.record_if_forbidden(&next);
+            }
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.check_use_tree(item, prefix);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
+    fn record_if_forbidden(&mut self, segs: &[String]) {
+        if segs.len() >= 2
+            && segs[0] == "std"
+            && FORBIDDEN_STD_IO_MODULES.contains(&segs[1].as_str())
+        {
+            self.hits.insert(format!("std::{}", segs[1]));
+        }
+        if segs.len() >= 4
+            && segs[0] == "std"
+            && segs[1] == "os"
+            && matches!(segs[2].as_str(), "unix" | "windows")
+            && matches!(segs[3].as_str(), "fs" | "net" | "process")
+        {
+            self.hits
+                .insert(format!("std::os::{}::{}", segs[2], segs[3]));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for PureIoVisitor {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if is_test_or_fixture_cfg(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if is_test_or_fixture_cfg(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_item_fn(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if is_test_or_fixture_cfg(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_item_impl(self, item);
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if is_test_or_fixture_cfg(&item.attrs) {
+            return;
+        }
+        self.check_use_tree(&item.tree, &[]);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        self.record_if_forbidden(&segs);
+        syn::visit::visit_path(self, path);
     }
 }
 
@@ -441,6 +625,49 @@ mod tests {
                 .any(|v| v.contains("sparksmith-cli") && v.contains("solidcore-record")),
             "{violations:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pure_core_source_gate_catches_std_fs_net_process_outside_tests() -> Result<()> {
+        let bad = r#"
+            use std::fs::File;
+            use std::{io, net::TcpStream};
+            fn leak() {
+                let _ = std::fs::read("x");
+                let _ = std::process::Command::new("sh");
+                let _ = File::open("y");
+                let _ = io::Error::other("z");
+                let _ = std::marker::PhantomData::<TcpStream>;
+            }
+            #[cfg(test)]
+            mod tests {
+                fn allowed() {
+                    let _ = std::fs::read("ok");
+                }
+            }
+            #[cfg(any(test, feature = "test-fixtures"))]
+            mod fixture {
+                fn allowed_fixture() {
+                    let _ = std::fs::read_to_string("ok");
+                }
+            }
+        "#;
+        let hits = find_forbidden_std_io_in_source(bad)?;
+        assert_eq!(hits, vec!["std::fs", "std::net", "std::process"]);
+
+        let clean = r#"
+            use std::path::Path;
+            fn name(p: &Path) -> Option<&str> {
+                p.file_name().and_then(|s| s.to_str())
+            }
+            #[cfg(test)]
+            fn test_only() {
+                let _ = std::fs::read("ok");
+                let _ = std::process::Command::new("ok");
+            }
+        "#;
+        assert!(find_forbidden_std_io_in_source(clean)?.is_empty());
         Ok(())
     }
 }

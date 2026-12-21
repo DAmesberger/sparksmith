@@ -26,7 +26,6 @@ use crate::model::{CopperLayer, Project};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// Feature dimensions shared identically with `tools/train-router/train.py`.
 pub const L3A_NUM_FEATURES: usize = 12;
@@ -36,7 +35,7 @@ pub const L5_NUM_FEATURES: usize = 10;
 pub const L6_NUM_FEATURES: usize = 8;
 
 /// Maximum JSON model file size accepted from disk (16 MiB).
-const MAX_MODEL_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MODEL_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Quantization scale for deterministic integer sorting of model scores.
 const SCORE_QUANT_SCALE: f64 = 1_000_000.0;
 /// Cap on per-region via-site cross-layer portal edges to guarantee < 15 ms CPU.
@@ -94,17 +93,22 @@ impl RoutingStrategy {
         self.l3a.is_some() || self.l3b.is_some() || self.l4.is_some() || self.l6.is_some()
     }
 
-    /// Load optional external JSON models from `dir/manifest.json`, verifying
-    /// every model file's SHA-256 digest before deserializing.
+    /// Load optional external JSON models from `manifest_bytes` and a
+    /// caller-supplied bounded byte reader `read_file` (invoked with validated
+    /// plain basenames only), verifying every model file's size bound and
+    /// SHA-256 digest before deserializing.
     ///
-    /// Returns `Ok(None)` cleanly when `dir/manifest.json` does not exist.
-    pub fn load_from_dir(dir: &Path) -> Result<Option<Self>> {
-        let manifest_path = dir.join("manifest.json");
-        if !manifest_path.is_file() {
-            return Ok(None);
+    /// Returns `Ok(None)` cleanly when the manifest enables no sub-models.
+    pub fn load_from_bytes<F>(manifest_bytes: &[u8], mut read_file: F) -> Result<Option<Self>>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>>,
+    {
+        if manifest_bytes.len() > MAX_MODEL_FILE_BYTES {
+            return Err(Error::Invalid(
+                "routing model manifest exceeds maximum allowed size".into(),
+            ));
         }
-        let manifest_bytes = read_bounded(&manifest_path)?;
-        let manifest: ModelManifest = serde_json::from_slice(&manifest_bytes)
+        let manifest: ModelManifest = serde_json::from_slice(manifest_bytes)
             .map_err(|e| Error::Invalid(format!("model manifest parse error: {e}")))?;
         if manifest.version != 1 {
             return Err(Error::Unsupported(format!(
@@ -114,23 +118,32 @@ impl RoutingStrategy {
         }
 
         let l3a = match manifest.l3a_order {
-            Some(ref entry) => Some(load_verified_json::<L3aModel>(dir, entry)?),
+            Some(ref entry) => Some(load_verified_json::<L3aModel, _>(&mut read_file, entry)?),
             None => None,
         };
         let l3b = match manifest.l3b_portal_gnn {
-            Some(ref entry) => Some(load_verified_json::<PortalGnnModel>(dir, entry)?),
+            Some(ref entry) => Some(load_verified_json::<PortalGnnModel, _>(
+                &mut read_file,
+                entry,
+            )?),
             None => None,
         };
         let l4 = match manifest.l4_floorplan_gnn {
-            Some(ref entry) => Some(load_verified_json::<FloorplanGnnEnsemble>(dir, entry)?),
+            Some(ref entry) => Some(load_verified_json::<FloorplanGnnEnsemble, _>(
+                &mut read_file,
+                entry,
+            )?),
             None => None,
         };
         let l5 = match manifest.l5_flow_placer {
-            Some(ref entry) => Some(load_verified_json::<L5FlowModel>(dir, entry)?),
+            Some(ref entry) => Some(load_verified_json::<L5FlowModel, _>(&mut read_file, entry)?),
             None => None,
         };
         let l6 = match manifest.l6_cost_policy {
-            Some(ref entry) => Some(load_verified_json::<CostSchedulePolicy>(dir, entry)?),
+            Some(ref entry) => Some(load_verified_json::<CostSchedulePolicy, _>(
+                &mut read_file,
+                entry,
+            )?),
             None => None,
         };
 
@@ -183,28 +196,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| Error::Invalid(format!("cannot read model metadata: {e}")))?;
-    if meta.len() as usize > MAX_MODEL_FILE_BYTES {
-        return Err(Error::Invalid(
-            "routing model file exceeds maximum allowed size".into(),
-        ));
-    }
-    std::fs::read(path).map_err(|e| Error::Invalid(format!("cannot read model file: {e}")))
-}
-
-fn load_verified_json<T: for<'de> Deserialize<'de>>(
-    dir: &Path,
-    entry: &ModelManifestEntry,
-) -> Result<T> {
-    if entry.file.contains("..") || entry.file.contains('/') || entry.file.contains('\\') {
+fn load_verified_json<T, F>(read_file: &mut F, entry: &ModelManifestEntry) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
+    if entry.file.is_empty()
+        || entry.file.contains("..")
+        || entry.file.contains('/')
+        || entry.file.contains('\\')
+    {
         return Err(Error::Invalid(
             "routing model manifest filename must be a plain basename".into(),
         ));
     }
-    let path = dir.join(&entry.file);
-    let bytes = read_bounded(&path)?;
+    let bytes = read_file(&entry.file)?;
+    if bytes.len() > MAX_MODEL_FILE_BYTES {
+        return Err(Error::Invalid(
+            "routing model file exceeds maximum allowed size".into(),
+        ));
+    }
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(entry.sha256.trim()) {
         return Err(Error::Invalid(format!(
@@ -1772,14 +1783,25 @@ mod tests {
     }
 
     #[test]
-    fn manifest_loader_verifies_sha256_and_handles_missing_gracefully() {
-        let tmp =
-            std::env::temp_dir().join(format!("sparksmith_strategy_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(std::fs::create_dir_all(&tmp).is_ok());
-
-        // Missing manifest returns Ok(None).
-        assert!(matches!(RoutingStrategy::load_from_dir(&tmp), Ok(None)));
+    fn manifest_loader_verifies_sha256_and_handles_empty_gracefully() {
+        // Empty manifest returns Ok(None).
+        let empty = ModelManifest {
+            version: 1,
+            l3a_order: None,
+            l3b_portal_gnn: None,
+            l4_floorplan_gnn: None,
+            l5_flow_placer: None,
+            l6_cost_policy: None,
+        };
+        let Ok(empty_bytes) = serde_json::to_vec_pretty(&empty) else {
+            return;
+        };
+        assert!(matches!(
+            RoutingStrategy::load_from_bytes(&empty_bytes, |_| {
+                Err(Error::Invalid("unexpected file read".into()))
+            }),
+            Ok(None)
+        ));
 
         let policy = CostSchedulePolicy {
             version: 1,
@@ -1794,7 +1816,6 @@ mod tests {
             return;
         };
         let hash = sha256_hex(&policy_bytes);
-        assert!(std::fs::write(tmp.join("l6_cost_policy.json"), &policy_bytes).is_ok());
 
         let l5 = L5FlowModel {
             version: 1,
@@ -1810,7 +1831,6 @@ mod tests {
             return;
         };
         let l5_hash = sha256_hex(&l5_bytes);
-        assert!(std::fs::write(tmp.join("l5_flow_placer.json"), &l5_bytes).is_ok());
 
         let manifest = ModelManifest {
             version: 1,
@@ -1829,19 +1849,55 @@ mod tests {
         let Ok(manifest_bytes) = serde_json::to_vec_pretty(&manifest) else {
             return;
         };
-        assert!(std::fs::write(tmp.join("manifest.json"), &manifest_bytes).is_ok());
 
-        let loaded = RoutingStrategy::load_from_dir(&tmp);
+        let mut files: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        files.insert("l5_flow_placer.json", l5_bytes);
+        files.insert("l6_cost_policy.json", policy_bytes.clone());
+
+        let loaded = RoutingStrategy::load_from_bytes(&manifest_bytes, |name| {
+            files
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::NotFound(name.into()))
+        });
         assert!(loaded.is_ok());
         assert!(matches!(loaded, Ok(Some(ref s)) if s.l6.is_some() && s.l5.is_some()));
 
         // Tamper with model file -> SHA-256 verification must reject it.
         let mut tampered = policy_bytes;
         tampered.push(b' ');
-        assert!(std::fs::write(tmp.join("l6_cost_policy.json"), &tampered).is_ok());
-        assert!(RoutingStrategy::load_from_dir(&tmp).is_err());
+        files.insert("l6_cost_policy.json", tampered);
+        assert!(
+            RoutingStrategy::load_from_bytes(&manifest_bytes, |name| {
+                files
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound(name.into()))
+            })
+            .is_err()
+        );
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        // Path traversal basename is rejected before invoking the loader.
+        let bad_manifest = ModelManifest {
+            version: 1,
+            l3a_order: None,
+            l3b_portal_gnn: None,
+            l4_floorplan_gnn: None,
+            l5_flow_placer: None,
+            l6_cost_policy: Some(ModelManifestEntry {
+                file: "../escape.json".into(),
+                sha256: "00".repeat(32),
+            }),
+        };
+        let Ok(bad_bytes) = serde_json::to_vec(&bad_manifest) else {
+            return;
+        };
+        assert!(
+            RoutingStrategy::load_from_bytes(&bad_bytes, |_| {
+                Err(Error::Invalid("loader must not run for traversal".into()))
+            })
+            .is_err()
+        );
     }
 
     #[test]
