@@ -46,6 +46,19 @@ fn arrive(paths: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// Route a non-file URL received from the OS (e.g. macOS `application:openURLs:`).
+/// `sparksmith://` deep links are forwarded to [`crate::app::deep_link::enqueue`];
+/// all other schemes (such as `https://`) are ignored.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn arrive_url(raw: &str) -> bool {
+    if crate::app::deep_link::is_deep_link(raw) {
+        crate::app::deep_link::enqueue(raw.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
 /// Whether `path` names a Sparksmith project (`.sparksmith`, in any letter case as Finder
 /// matches it).
 pub fn is_project(path: &Path) -> bool {
@@ -159,14 +172,25 @@ mod native {
         }
     }
 
-    /// Queue the files among `urls` and wake the UI.
+    /// Queue file paths and `sparksmith://` deep links from `urls` and wake the UI.
     fn queue(urls: &NSArray<NSURL>) {
-        // Only file URLs: macOS 27 turns an https URL's path into a file path too.
-        super::arrive(
-            urls.iter()
-                .filter(|u| u.isFileURL())
-                .filter_map(|u| u.to_file_path()),
-        );
+        // Only file URLs become file paths: macOS 27 turns an https URL's path
+        // into a file path too. Non-file URLs using the `sparksmith://` scheme
+        // are forwarded to the deep-link queue; other schemes are ignored.
+        let mut files = Vec::new();
+        for u in urls.iter() {
+            if u.isFileURL() {
+                if let Some(path) = u.to_file_path() {
+                    files.push(path);
+                }
+            } else if let Some(abs) = u.absoluteString() {
+                let raw = abs.to_string();
+                let _ = super::arrive_url(&raw);
+            }
+        }
+        if !files.is_empty() {
+            super::arrive(files);
+        }
     }
 }
 
@@ -225,7 +249,65 @@ mod tests {
         ));
     }
 
-    /// AppKit's URL array: file URLs queue as paths (spaces decoded); other URLs are left out.
+    /// Non-file `sparksmith://` URLs route to `deep_link::enqueue` while other
+    /// schemes (`https://`, `file://`) are ignored.
+    #[test]
+    fn arrive_url_routes_sparksmith_deep_links_and_ignores_other_schemes() {
+        let _turn = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+        take();
+        let _ = crate::app::deep_link::take();
+
+        assert!(arrive_url(
+            "sparksmith://open/project/alice/esp32-node?room=room-42"
+        ));
+        assert!(arrive_url("SPARKSMITH://library?q=10k"));
+        assert!(!arrive_url("https://example.com/w.sparksmith"));
+        assert!(!arrive_url("file:///tmp/board.sparksmith"));
+
+        assert!(take().is_empty(), "deep links must not enter the file queue");
+        assert_eq!(
+            crate::app::deep_link::take(),
+            vec![
+                "sparksmith://open/project/alice/esp32-node?room=room-42".to_owned(),
+                "SPARKSMITH://library?q=10k".to_owned(),
+            ]
+        );
+    }
+
+    /// Linux `packaging/linux/install.sh` must preserve `%u` in the installed
+    /// `.desktop` entry so `x-scheme-handler/sparksmith` receives `sparksmith://` URIs.
+    #[test]
+    fn linux_install_script_preserves_uri_placeholder_in_desktop_entry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packaging")
+            .join("linux");
+        let desktop = std::fs::read_to_string(root.join("io.sparksmith.app.desktop"))
+            .unwrap_or_default();
+        let install =
+            std::fs::read_to_string(root.join("install.sh")).unwrap_or_default();
+
+        assert!(
+            desktop.contains("Exec=sparksmith-desktop %u"),
+            "desktop entry must use %u for URI scheme handling"
+        );
+        assert!(
+            desktop.contains("x-scheme-handler/sparksmith;"),
+            "desktop entry must register x-scheme-handler/sparksmith"
+        );
+        assert!(
+            install.contains("Exec=\"%s\" %%u\\n"),
+            "install.sh must preserve %%u when rewriting Exec= in io.sparksmith.app.desktop"
+        );
+        assert!(
+            !install.contains("Exec=\"%s\" %%f"),
+            "install.sh must not rewrite Exec= to %%f (which drops sparksmith:// URIs)"
+        );
+    }
+
+    /// AppKit's URL array: file URLs queue as paths (spaces decoded); `sparksmith://`
+    /// URLs route to the deep-link queue; other URLs (like `https://`) are left out.
     #[cfg(target_os = "macos")]
     #[test]
     fn finder_urls_queue_their_file_paths() {
@@ -236,15 +318,19 @@ mod tests {
 
         let _turn = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
         take();
+        let _ = crate::app::deep_link::take();
         let urls: Vec<Retained<NSURL>> = [
             NSURL::from_file_path("/tmp/a b.sparksmith"),
             NSURL::URLWithString(&NSString::from_str("https://example.com/w.sparksmith")),
+            NSURL::URLWithString(&NSString::from_str(
+                "sparksmith://open/project/alice/esp32-node?room=room-42",
+            )),
             NSURL::from_file_path("/tmp/c.step"),
         ]
         .into_iter()
         .flatten()
         .collect();
-        assert_eq!(urls.len(), 3, "every URL is built");
+        assert_eq!(urls.len(), 4, "every URL is built");
         let urls = NSArray::from_retained_slice(&urls);
         let any = NSObject::new();
         native::open_urls(&any, sel!(application:openURLs:), &any, &urls);
@@ -254,6 +340,10 @@ mod tests {
                 PathBuf::from("/tmp/a b.sparksmith"),
                 PathBuf::from("/tmp/c.step")
             ]
+        );
+        assert_eq!(
+            crate::app::deep_link::take(),
+            ["sparksmith://open/project/alice/esp32-node?room=room-42"]
         );
     }
 }

@@ -65,6 +65,7 @@ pub(crate) mod deep_link {
     const MAX_VERSION_LEN: usize = 64;
     const MAX_AUTH_PARAM_LEN: usize = 512;
     const MAX_REFDES_LEN: usize = 32;
+    const MAX_ROOM_ID_LEN: usize = 128;
     const MAX_GENERATOR_PARAMS_LEN: usize = 4096;
     const MAX_GENERATOR_PARAMS_KEYS: usize = 64;
 
@@ -74,10 +75,11 @@ pub(crate) mod deep_link {
     /// Standardized `sparksmith://` deep-link actions agreed with `sparksmith-hub`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum DeepLink {
-        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
+        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&room={room_id}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
         OpenProject {
             project: SyncProjectRef,
             revision: Option<SyncHash>,
+            room: Option<String>,
             note: Option<u64>,
             view: Option<String>,
             x_nm: Option<i64>,
@@ -206,6 +208,10 @@ pub(crate) mod deep_link {
                     Some(rev_raw) => Some(parse_hash(rev_raw)?),
                     None => None,
                 };
+                let room = match query_value(&query, "room") {
+                    Some(raw) => Some(validate_room_id(raw)?),
+                    None => None,
+                };
                 let note = match query_value(&query, "note") {
                     Some(raw) => Some(parse_note_id(raw)?),
                     None => None,
@@ -229,6 +235,7 @@ pub(crate) mod deep_link {
                 Ok(DeepLink::OpenProject {
                     project,
                     revision,
+                    room,
                     note,
                     view,
                     x_nm,
@@ -443,6 +450,22 @@ pub(crate) mod deep_link {
         Ok(trimmed.to_owned())
     }
 
+    fn validate_room_id(raw: &str) -> Result<String, String> {
+        if raw.is_empty()
+            || raw.len() > MAX_ROOM_ID_LEN
+            || raw == "."
+            || raw == ".."
+            || raw.starts_with('.')
+            || raw.contains("..")
+            || !raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("invalid room parameter in project link".into());
+        }
+        Ok(raw.to_owned())
+    }
+
     fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
         let mut pairs = Vec::new();
         if query.is_empty() {
@@ -514,6 +537,15 @@ struct SpatialJumpTarget {
     x_nm: Option<i64>,
     y_nm: Option<i64>,
     refdes: Option<String>,
+}
+
+/// Pending Co-op Room join requested by a `sparksmith://open/project/...?room=...`
+/// deep link, held until the opened project finishes loading into the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCoopRoomJoin {
+    project: SyncProjectRef,
+    room_id: String,
+    awaiting_path: Option<PathBuf>,
 }
 
 /// Result of a background Phase B review workspace job, strictly bound to its
@@ -1107,6 +1139,8 @@ pub(super) struct ProjectSyncWindow {
     example_download_job: Option<ExampleDownloadJob>,
     /// Pending spatial review jump target from a `sparksmith://open/project` link.
     pending_spatial_jump: Option<SpatialJumpTarget>,
+    /// Pending Co-op Room join from a `sparksmith://open/project/...?room=...` link.
+    pending_coop_room: Option<PendingCoopRoomJoin>,
     /// Phase B board review workspace state (notes, discipline sign-offs, docs).
     review_state: ReviewWorkspaceState,
     /// Active background Phase B review worker receiver.
@@ -1511,6 +1545,7 @@ impl App {
             deep_link::DeepLink::OpenProject {
                 project,
                 revision,
+                room,
                 note,
                 view,
                 x_nm,
@@ -1537,6 +1572,11 @@ impl App {
                 } else {
                     self.project_sync.pending_spatial_jump = None;
                 }
+                self.project_sync.pending_coop_room = room.map(|room_id| PendingCoopRoomJoin {
+                    project: project.clone(),
+                    room_id,
+                    awaiting_path: None,
+                });
                 self.project_sync.tab = SyncTab::BrowseHub;
                 self.project_sync.open = true;
                 self.start_deep_link_open_project(ctx, project, revision);
@@ -3124,6 +3164,10 @@ impl App {
         project: SyncProjectRef,
         revision: Option<SyncHash>,
     ) {
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
         let registry_url = self.sources.registry_setting().url;
         let store_path = self.project_sync.sync_store_path().ok();
         let (tx, rx) = mpsc::channel();
@@ -3730,6 +3774,32 @@ impl App {
         self.project_sync.last_observed_board_id = active_board_raw;
         self.project_sync.last_observed_opening = current_opening;
 
+        let ready_coop_path = self
+            .project_sync
+            .pending_coop_room
+            .as_ref()
+            .and_then(|p| p.awaiting_path.as_deref())
+            .filter(|p| !self.files.busy() && self.files.path() == Some(*p))
+            .map(Path::to_path_buf);
+        if let Some(target_path) = ready_coop_path
+            && let Some(pending) = self.project_sync.pending_coop_room.take()
+        {
+            if self.project_sync.record.is_none() {
+                self.project_sync.reset_for(Some(target_path));
+            }
+            let already_in_room = matches!(
+                &self.project_sync.coop.status,
+                LiveSessionStatus::Connected { room_id, .. } if room_id == &pending.room_id
+            );
+            if !already_in_room {
+                self.start_coop_room(ctx);
+                if self.project_sync.coop.error.is_none() {
+                    self.project_sync.coop.note =
+                        Some(format!("Joining Co-op Room {}…", pending.room_id));
+                }
+            }
+        }
+
         let signed_in = self.is_canvas_review_signed_in();
         let active_project = self.project_sync.record.as_ref().map(|r| r.project.clone());
         let active_rev = self
@@ -4082,10 +4152,33 @@ impl App {
                             path,
                             record,
                         } => {
+                            let mut coop_room_note: Option<String> = None;
                             if let Some(rec) = &record {
                                 self.project_sync.persist_sync_record(&path, rec);
+                                if let Some(pending) = self.project_sync.pending_coop_room.as_mut()
+                                {
+                                    if pending.project == rec.project {
+                                        pending.awaiting_path = Some(path.clone());
+                                        coop_room_note = Some(format!(
+                                            "joining Co-op Room {}",
+                                            pending.room_id
+                                        ));
+                                    } else {
+                                        self.project_sync.pending_coop_room = None;
+                                    }
+                                }
+                                self.project_sync.close();
+                            } else if let Some(pending) = self.project_sync.pending_coop_room.take()
+                            {
+                                self.project_sync.tab = SyncTab::CurrentProject;
+                                self.project_sync.open = true;
+                                self.project_sync.coop.error = Some(format!(
+                                    "Sign in to Sparksmith Hub to join Co-op Room '{}'.",
+                                    pending.room_id
+                                ));
+                            } else {
+                                self.project_sync.close();
                             }
-                            self.project_sync.close();
                             self.files.request(crate::file_ui::Action::OpenPath(path));
                             if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
                                 match jump.view.as_deref() {
@@ -4102,6 +4195,9 @@ impl App {
                                     review_pins_ui::focus_canvas_note(note_id);
                                 }
                                 let mut detail = Vec::new();
+                                if let Some(note_text) = coop_room_note {
+                                    detail.push(note_text);
+                                }
                                 if let Some(id) = jump.note {
                                     detail.push(format!("note #{id}"));
                                 }
@@ -4124,6 +4220,11 @@ impl App {
                                     Level::Ok,
                                     format!("Opened {label} from Sparksmith Hub{suffix}"),
                                 );
+                            } else if let Some(note_text) = coop_room_note {
+                                self.say(
+                                    Level::Ok,
+                                    format!("Opened {label} from Sparksmith Hub ({note_text})"),
+                                );
                             } else {
                                 self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
                             }
@@ -4145,6 +4246,7 @@ impl App {
                             );
                         }
                         HubJobDone::Failed(why) => {
+                            self.project_sync.pending_coop_room = None;
                             self.project_sync.hub_checked = true;
                             self.project_sync.hub_status = None;
                             self.project_sync.hub_error = Some(why);
@@ -6551,6 +6653,7 @@ mod tests {
                     project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
                 },
                 revision: None,
+                room: None,
                 note: None,
                 view: None,
                 x_nm: None,
@@ -6570,6 +6673,7 @@ mod tests {
                     project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
                 },
                 revision: Some(expected_sha),
+                room: None,
                 note: None,
                 view: None,
                 x_nm: None,
@@ -6659,6 +6763,12 @@ mod tests {
             "sparksmith://open/project/alice/esp32-node?y_nm=nan",
             "sparksmith://open/project/alice/esp32-node?refdes=../U1",
             "sparksmith://open/project/alice/esp32-node?refdes=",
+            // Invalid Co-op room invite query parameters
+            "sparksmith://open/project/alice/esp32-node?room=",
+            "sparksmith://open/project/alice/esp32-node?room=../escape",
+            "sparksmith://open/project/alice/esp32-node?room=room/sub",
+            "sparksmith://open/project/alice/esp32-node?room=.hidden",
+            "sparksmith://open/project/alice/esp32-node?room=room%20space",
         ];
         for bad in cases {
             assert!(
@@ -6683,6 +6793,7 @@ mod tests {
                     project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
                 },
                 revision: Some(expected_sha),
+                room: None,
                 note: Some(42),
                 view: Some("layout".into()),
                 x_nm: Some(12_500_000),
@@ -6701,12 +6812,152 @@ mod tests {
                     project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
                 },
                 revision: None,
+                room: None,
                 note: Some(7),
                 view: Some("3d".into()),
                 x_nm: None,
                 y_nm: None,
                 refdes: None,
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deep_link_parses_coop_room_invite_and_dispatches_join() -> Fallible {
+        let expected_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
+        };
+
+        let invite = deep_link::parse("sparksmith://open/project/alice/esp32-node?room=room-42")?;
+        assert_eq!(
+            invite,
+            deep_link::DeepLink::OpenProject {
+                project: pref.clone(),
+                revision: None,
+                room: Some("room-42".into()),
+                note: None,
+                view: None,
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
+            }
+        );
+
+        let combined = deep_link::parse(&format!(
+            "sparksmith://open/project/alice/esp32-node?rev={SAMPLE_SHA}&room=room_abc.1&note=7&view=layout"
+        ))?;
+        assert_eq!(
+            combined,
+            deep_link::DeepLink::OpenProject {
+                project: pref.clone(),
+                revision: Some(expected_sha),
+                room: Some("room_abc.1".into()),
+                note: Some(7),
+                view: Some("layout".into()),
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
+            }
+        );
+
+        // Dispatching a ?room= invite records PendingCoopRoomJoin, and when the
+        // opened project is unauthenticated (record = None) surfaces a sign-in prompt.
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(false);
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), invite);
+        assert_eq!(
+            ax.app.project_sync.pending_coop_room,
+            Some(PendingCoopRoomJoin {
+                project: pref.clone(),
+                room_id: "room-42".into(),
+                awaiting_path: None,
+            })
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let unauth_path = tmp.path().join("esp32-unauth.sparksmith");
+        let auth_path = tmp.path().join("esp32-auth.sparksmith");
+        let ef = ax.app.engine.to_file();
+        sparksmith_io::write_project(&unauth_path, &ef)?;
+        sparksmith_io::write_project(&auth_path, &ef)?;
+
+        // 1. Unauthenticated open (record: None) tells user to sign in for room-42.
+        let (tx, rx) = mpsc::channel();
+        tx.send(HubJobDone::OpenedProject {
+            label: "alice/esp32-node".into(),
+            path: unauth_path,
+            record: None,
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx));
+        ax.app.poll_project_sync(&ax.ctx);
+        assert!(ax.app.project_sync.pending_coop_room.is_none());
+        assert!(
+            ax.app
+                .project_sync
+                .coop
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("room-42")),
+            "expected sign-in error naming room-42, got {:?}",
+            ax.app.project_sync.coop.error
+        );
+        ax.settle();
+
+        // 2. Authenticated open binds awaiting_path, and once OpenPath loads the
+        //    project, sync_active_board_and_review_target consumes pending_coop_room
+        //    and triggers start_coop_room for room-42.
+        let store_path = tmp.path().join("project-sync.json");
+        ax.app.project_sync.store_path_override = Some(store_path);
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.coop.error = None;
+        ax.app.project_sync.pending_coop_room = Some(PendingCoopRoomJoin {
+            project: pref.clone(),
+            room_id: "room-42".into(),
+            awaiting_path: None,
+        });
+        let rec = LocalSyncRecord::new_for_board(
+            pref,
+            SyncBoardSlug::main(),
+            expected_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(HubJobDone::OpenedProject {
+            label: "alice/esp32-node".into(),
+            path: auth_path.clone(),
+            record: Some(rec),
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx2));
+        ax.app.poll_project_sync(&ax.ctx);
+        assert_eq!(
+            ax.app
+                .project_sync
+                .pending_coop_room
+                .as_ref()
+                .and_then(|p| p.awaiting_path.as_deref()),
+            Some(auth_path.as_path())
+        );
+
+        ax.until("opened project loaded and coop join triggered", |ax| {
+            ax.app.files.path() == Some(auth_path.as_path())
+                && ax.app.project_sync.pending_coop_room.is_none()
+        })?;
+        assert_eq!(
+            ax.app.project_sync.coop.note.as_deref(),
+            Some("Joining Co-op Room room-42…")
+        );
+        assert!(
+            ax.app.project_sync.coop.error.is_none(),
+            "unexpected coop error: {:?}",
+            ax.app.project_sync.coop.error
         );
         Ok(())
     }
@@ -8465,12 +8716,12 @@ mod tests {
 
     #[test]
     fn review_pins_cold_start_hydrates_signed_in_without_opening_review_tab() -> Fallible {
+        let _guard = ax_test_lock();
         review_pins_ui::clear_canvas_pins();
         crate::spot_tool::reset_for_tests();
         assert!(!review_pins_ui::is_canvas_signed_in());
         assert!(!review_pins_ui::can_submit_team_notes());
 
-        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync

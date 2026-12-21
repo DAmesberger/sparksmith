@@ -711,14 +711,31 @@ impl Assistant {
     }
 
     /// Persist the active project's threads to disk when a data dir is available
-    /// (skipped in tests unless `data_dir` is explicitly set).
+    /// (skipped in tests unless `data_dir` is explicitly set, and skipped for
+    /// unsaved untitled documents).
     pub fn persist_threads_if_configured(&self) {
+        if self.threads.is_untitled() {
+            return;
+        }
         let dir = self.threads_persist_dir();
         if let Some(dir) = dir.as_deref() {
             let _ = self
                 .threads
                 .save_current_project(dir, &self.conversation, &self.history);
         }
+    }
+
+    /// Migrate the active project's threads to `project_key` after saving an
+    /// untitled document for the first time or saving to a new path (`Save As`),
+    /// keeping the live conversation, history, and parked threads intact.
+    pub fn document_saved_to(&mut self, project_key: &str) {
+        let persist_dir = self.threads_persist_dir();
+        let _ = self.threads.migrate_project_key(
+            project_key.to_owned(),
+            &self.conversation,
+            &self.history,
+            persist_dir.as_deref(),
+        );
     }
 
     pub fn threads_persist_dir(&self) -> Option<std::path::PathBuf> {
@@ -776,12 +793,7 @@ impl Assistant {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| {
-                format!(
-                    "untitled-{}",
-                    sparksmith_assist::model::new_harness_run_id()
-                )
-            });
+            .unwrap_or_else(threads::fresh_untitled_project_key);
 
         let slot = threads::ActiveThreadSlot {
             conversation: &mut self.conversation,

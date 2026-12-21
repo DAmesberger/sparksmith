@@ -47,6 +47,25 @@ pub fn read_container(path: &Path) -> Result<EditorFile> {
     Ok(read(path, Role::Project, Load::Everything)?.file)
 }
 
+/// Read and validate a project container directly from in-memory bytes without
+/// touching the filesystem (used for decrypted E2EE Hub revisions so plaintext
+/// never lands in a shared temp directory).
+pub fn read_container_bytes(bytes: &[u8]) -> Result<EditorFile> {
+    let length = u64::try_from(bytes.len()).map_err(|_| {
+        Error::TooLarge(format!(
+            "project container exceeds {} MiB",
+            CONTAINER_MAX_BYTES / (1024 * 1024)
+        ))
+    })?;
+    Ok(read_reader(
+        std::io::Cursor::new(bytes),
+        length,
+        Role::Project,
+        Load::Everything,
+    )?
+    .file)
+}
+
 /// Read and validate ALL boards of a multi-board `.sparksmith` ZIP container.
 pub fn read_multi_board_container(path: &Path) -> Result<MultiBoardFile> {
     Ok(read_multi_board_file(File::open(path)?, Role::Project, Load::Everything)?.multi)
@@ -313,8 +332,15 @@ pub(crate) fn read(path: &Path, role: Role, load: Load) -> Result<Contents> {
     read_file(File::open(path)?, role, load)
 }
 
-fn open_verified_archive(mut file: File) -> Result<ZipArchive<File>> {
+fn open_verified_archive(file: File) -> Result<ZipArchive<File>> {
     let length = file.metadata()?.len();
+    open_verified_archive_reader(file, length)
+}
+
+fn open_verified_archive_reader<R: Read + Seek>(
+    mut reader: R,
+    length: u64,
+) -> Result<ZipArchive<R>> {
     if length > CONTAINER_MAX_BYTES {
         return Err(Error::TooLarge(format!(
             "project container exceeds {} MiB",
@@ -322,7 +348,7 @@ fn open_verified_archive(mut file: File) -> Result<ZipArchive<File>> {
         )));
     }
     let mut magic = Vec::with_capacity(ZIP_MAGIC.len());
-    (&mut file)
+    (&mut reader)
         .take(ZIP_MAGIC.len() as u64)
         .read_to_end(&mut magic)?;
     if magic != ZIP_MAGIC {
@@ -335,11 +361,11 @@ fn open_verified_archive(mut file: File) -> Result<ZipArchive<File>> {
             .into(),
         ));
     }
-    file.rewind()?;
+    reader.rewind()?;
     let config = ZipReadConfig {
         archive_offset: ArchiveOffset::Known(0),
     };
-    let archive = ZipArchive::with_config(config, file).map_err(malformed)?;
+    let archive = ZipArchive::with_config(config, reader).map_err(malformed)?;
     if archive.len() > CONTAINER_MAX_ENTRIES {
         return Err(Error::TooLarge(format!(
             "project container holds more than {CONTAINER_MAX_ENTRIES} entries"
@@ -367,7 +393,17 @@ struct ReadRawTree {
 }
 
 fn read_raw_tree(file: File, role: Role, load: Load) -> Result<ReadRawTree> {
-    let mut archive = open_verified_archive(file)?;
+    let length = file.metadata()?.len();
+    read_raw_tree_reader(file, length, role, load)
+}
+
+fn read_raw_tree_reader<R: Read + Seek>(
+    reader: R,
+    length: u64,
+    role: Role,
+    load: Load,
+) -> Result<ReadRawTree> {
+    let mut archive = open_verified_archive_reader(reader, length)?;
 
     let mut tree = FileSet::new();
     let mut recovery: Option<Vec<u8>> = None;
@@ -488,13 +524,23 @@ fn read_raw_tree(file: File, role: Role, load: Load) -> Result<ReadRawTree> {
 }
 
 pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> {
+    let length = file.metadata()?.len();
+    read_reader(file, length, role, load)
+}
+
+fn read_reader<R: Read + Seek>(
+    reader: R,
+    length: u64,
+    role: Role,
+    load: Load,
+) -> Result<Contents> {
     let ReadRawTree {
         tree,
         recovery,
         mut declared_assets,
         mismatch,
         read_bytes,
-    } = read_raw_tree(file, role, load)?;
+    } = read_raw_tree_reader(reader, length, role, load)?;
 
     let recovery_board_id = if role == Role::Recovery {
         recovery

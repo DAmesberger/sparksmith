@@ -47,7 +47,7 @@ else
                 -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
             while IFS= read -r line || [ -n "$line" ]; do
                 case $line in
-                    Exec=*) printf 'Exec="%s" %%f\n' "$exec_path" ;;
+                    Exec=*) printf 'Exec="%s" %%u\n' "$exec_path" ;;
                     *) printf '%s\n' "$line" ;;
                 esac
             done < "$here/share/$file" > "$prefix/share/$file.update"

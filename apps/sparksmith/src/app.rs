@@ -2144,15 +2144,19 @@ impl App {
             return;
         }
         self.project_workspace = workspace::ProjectWorkspace::single_from_engine(&self.engine);
+        let project_key = path.as_ref().map(|p| p.display().to_string());
         if for_run {
             // A run's new project, made after the person's answer: the run
             // carries on in it, so the conversation is kept.
             self.editors_replaced();
         } else {
-            self.document_replaced();
+            self.document_replaced_for(project_key.as_deref());
         }
         match self.files.adopt(&self.engine, path, identity, recovered) {
-            Ok(()) if for_run => self.say(Level::Info, "AI assistant opened a new project"),
+            Ok(()) if for_run => {
+                self.sync_assistant_project_path();
+                self.say(Level::Info, "AI assistant opened a new project");
+            }
             Ok(()) if recovered => {
                 self.say(Level::Info, format!("Recovered {name}; save it to keep it"));
             }
@@ -2200,13 +2204,17 @@ impl App {
         }
         self.engine = active_engine;
         self.project_workspace = ws;
+        let project_key = path.as_ref().map(|p| p.display().to_string());
         if for_run {
             self.editors_replaced();
         } else {
-            self.document_replaced();
+            self.document_replaced_for(project_key.as_deref());
         }
         match self.files.adopt(&self.engine, path, identity, recovered) {
-            Ok(()) if for_run => self.say(Level::Info, "AI assistant opened a new project"),
+            Ok(()) if for_run => {
+                self.sync_assistant_project_path();
+                self.say(Level::Info, "AI assistant opened a new project");
+            }
             Ok(()) if recovered => {
                 self.say(Level::Info, format!("Recovered {name}; save it to keep it"));
             }
@@ -2446,15 +2454,17 @@ impl App {
     /// What every new document resets: the editors' state of the old one,
     /// the last import's report and the conversation.
     fn document_replaced(&mut self) {
+        let project_key = self.files.path().map(|p| p.display().to_string());
+        self.document_replaced_for(project_key.as_deref());
+    }
+
+    fn document_replaced_for(&mut self, project_key: Option<&str>) {
         // Project-scoped multi-thread chat: archives the outgoing project's
         // threads untouched and restores any archived/persisted threads for the
-        // newly opened project (or starts a fresh Main Design thread).
-        let project_key = self
-            .files
-            .path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("untitled-{}", self.engine.opening()));
-        self.assistant.document_opened_for(Some(&project_key));
+        // newly opened project (or starts a fresh Main Design thread). Passing
+        // `None` for untitled documents allocates a fresh unique UUIDv4 key so
+        // unrelated untitled documents never collide across launches.
+        self.assistant.document_opened_for(project_key);
         self.assistant.session.set_online(
             self.sources
                 .online()
@@ -2465,6 +2475,15 @@ impl App {
         self.project_pick = None;
         self.asks.shown = None;
         self.editors_replaced();
+    }
+
+    /// Migrate the assistant's thread workspace key when the active document
+    /// acquires or changes its saved path (`FirstSave`, `Save As`, or assistant save).
+    fn sync_assistant_project_path(&mut self) {
+        if let Some(path) = self.files.path() {
+            let key = path.display().to_string();
+            self.assistant.document_saved_to(&key);
+        }
     }
 
     /// [`Self::document_replaced`] but the conversation: the assistant
@@ -2857,14 +2876,15 @@ impl App {
         let saved = changes
             .iter()
             .any(|c| matches!(c, FileChange::Saved { .. }));
-        match opened {
-            Some(_) => {
+        match &opened {
+            Some(opened_path) => {
                 self.project_workspace =
                     workspace::ProjectWorkspace::single_from_engine(&self.engine);
                 if own {
                     self.editors_replaced();
                 } else {
-                    self.document_replaced();
+                    let key = opened_path.as_ref().map(|p| p.display().to_string());
+                    self.document_replaced_for(key.as_deref());
                 }
             }
             None if saved => {
@@ -2875,6 +2895,9 @@ impl App {
         if let Err(error) = self.files.hosted(&self.engine, changes) {
             self.say(Level::Error, error);
             return;
+        }
+        if saved || (opened.is_some() && own) {
+            self.sync_assistant_project_path();
         }
         self.files
             .observe_workspace(&self.engine, &self.project_workspace, self.now);
@@ -2909,6 +2932,7 @@ impl App {
                     self.project_workspace
                         .adopt_first_save(&given, &self.engine);
                     self.files.first_saved(&self.engine, saved);
+                    self.sync_assistant_project_path();
                 }
                 Effect::ReplaceMultiBoard {
                     multi,
@@ -2928,6 +2952,7 @@ impl App {
                 Effect::Saved => {
                     self.project_workspace.mark_all_saved(&self.engine);
                     self.assembly.mark_workspace_saved();
+                    self.sync_assistant_project_path();
                 }
                 Effect::Close => {
                     self.closing = true;
