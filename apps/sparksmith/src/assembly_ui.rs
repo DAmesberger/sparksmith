@@ -1199,12 +1199,27 @@ impl AssemblyInspectorState {
         let Some(prev) = self.undo_stack.pop() else {
             return Ok(None);
         };
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let current_spec = loaded.spec.clone();
-        loaded.spec = prev.spec;
-        recompute_loaded(loaded)?;
+        let (resolved, report, unified_bom) = match self.solve_candidate_on_loaded(&prev.spec) {
+            Ok(solved) => solved,
+            Err(err) => {
+                if let Some(loaded_mut) = self.loaded.as_mut() {
+                    loaded_mut.solve_error = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let Some(loaded_mut) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        loaded_mut.spec = prev.spec;
+        loaded_mut.resolved = resolved;
+        loaded_mut.report = report;
+        loaded_mut.unified_bom = unified_bom;
+        loaded_mut.solve_error = None;
         self.redo_stack.push(AssemblyUndoEntry {
             label: prev.label.clone(),
             spec: current_spec,
@@ -1223,12 +1238,27 @@ impl AssemblyInspectorState {
         let Some(next) = self.redo_stack.pop() else {
             return Ok(None);
         };
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let current_spec = loaded.spec.clone();
-        loaded.spec = next.spec;
-        recompute_loaded(loaded)?;
+        let (resolved, report, unified_bom) = match self.solve_candidate_on_loaded(&next.spec) {
+            Ok(solved) => solved,
+            Err(err) => {
+                if let Some(loaded_mut) = self.loaded.as_mut() {
+                    loaded_mut.solve_error = Some(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let Some(loaded_mut) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        loaded_mut.spec = next.spec;
+        loaded_mut.resolved = resolved;
+        loaded_mut.report = report;
+        loaded_mut.unified_bom = unified_bom;
+        loaded_mut.solve_error = None;
         self.undo_stack.push(AssemblyUndoEntry {
             label: next.label.clone(),
             spec: current_spec,
@@ -1338,6 +1368,8 @@ impl AssemblyInspectorState {
         self.active_assembly_id = None;
         self.workspace_synced_key = None;
         self.pending_workspace_commit = false;
+        self.container_mechanical_entries.clear();
+        self.container_mechanical_manifest.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.path_input.clear();
@@ -1363,6 +1395,8 @@ impl AssemblyInspectorState {
         self.active_assembly_id = None;
         self.workspace_synced_key = None;
         self.pending_workspace_commit = false;
+        self.container_mechanical_entries.clear();
+        self.container_mechanical_manifest.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.loaded = Some(loaded);
@@ -1475,7 +1509,7 @@ impl AssemblyInspectorState {
             },
         );
         loaded.dirty = true;
-        recompute_loaded(loaded)?;
+        self.recompute_current()?;
         self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
@@ -1517,7 +1551,7 @@ impl AssemblyInspectorState {
         {
             self.mate_editor = None;
         }
-        recompute_loaded(loaded)?;
+        self.recompute_current()?;
         self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
@@ -1543,7 +1577,7 @@ impl AssemblyInspectorState {
         pose: TransformSpec,
         record_undo: bool,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
@@ -1555,21 +1589,10 @@ impl AssemblyInspectorState {
             .ok_or_else(|| format!("Board '{board_id}' not found"))?;
         entry.grounded = grounded;
         entry.initial_pose = pose;
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1600,7 +1623,7 @@ impl AssemblyInspectorState {
         child_board_id: &str,
         mate: AssemblyMate,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
@@ -1613,21 +1636,10 @@ impl AssemblyInspectorState {
         entry.grounded = false;
         let mate_id = mate.id.clone();
         candidate.mates.push(mate);
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1683,11 +1695,11 @@ impl AssemblyInspectorState {
             ],
         );
 
-        let Some(loaded_mut) = self.loaded.as_mut() else {
+        let Some(loaded_ref) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
-        let prev_spec = loaded_mut.spec.clone();
-        let mut candidate = loaded_mut.spec.clone();
+        let prev_spec = loaded_ref.spec.clone();
+        let mut candidate = loaded_ref.spec.clone();
         candidate.mates.retain(|m| {
             m.port_a.board_id() != Some(board_id) && m.port_b.board_id() != Some(board_id)
         });
@@ -1695,21 +1707,10 @@ impl AssemblyInspectorState {
             entry.grounded = true;
             entry.initial_pose = pose;
         }
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded_mut
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded_mut.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded_mut) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded_mut.spec = candidate;
         loaded_mut.resolved = resolved;
         loaded_mut.report = report;
@@ -1739,7 +1740,7 @@ impl AssemblyInspectorState {
         editing_id: Option<&str>,
         connection: AssemblyConnection,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
@@ -1754,21 +1755,10 @@ impl AssemblyInspectorState {
         } else {
             candidate.connections.push(connection);
         }
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1800,7 +1790,7 @@ impl AssemblyInspectorState {
         };
         loaded.spec.connections.retain(|ic| ic.id() != id);
         loaded.dirty = true;
-        recompute_loaded(loaded)?;
+        self.recompute_current()?;
         self.mark_mutated();
         self.error = None;
         self.status_note = Some(format!("Removed connection '{id}'"));
@@ -1809,7 +1799,7 @@ impl AssemblyInspectorState {
 
     /// Add a first-class cross-board [`NetBridge`] and immediately re-run ERC.
     pub fn add_net_bridge(&mut self, mut bridge: NetBridge) -> Result<String, String> {
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         if bridge.id.trim().is_empty() {
@@ -1822,21 +1812,10 @@ impl AssemblyInspectorState {
             return Err(format!("NetBridge '{bridge_id}' already exists"));
         }
         candidate.net_bridges.push(bridge);
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1875,7 +1854,7 @@ impl AssemblyInspectorState {
         };
         bridge.purpose = purpose;
         loaded.dirty = true;
-        recompute_loaded(loaded)?;
+        self.recompute_current()?;
         self.mark_mutated();
         self.error = None;
         self.status_note = Some(format!("Updated Net Bridge '{id}'"));
@@ -1893,7 +1872,7 @@ impl AssemblyInspectorState {
         };
         loaded.spec.net_bridges.retain(|b| b.id != id);
         loaded.dirty = true;
-        recompute_loaded(loaded)?;
+        self.recompute_current()?;
         self.mark_mutated();
         self.error = None;
         self.status_note = Some(format!("Removed Net Bridge '{id}'"));
@@ -1943,7 +1922,7 @@ impl AssemblyInspectorState {
         port_b: PortRef,
         kind: MateKind,
     ) -> Result<String, String> {
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
@@ -1958,21 +1937,10 @@ impl AssemblyInspectorState {
             offset_nm: Nm::ZERO,
             suppressed: false,
         });
-        candidate.validate()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -2495,40 +2463,6 @@ pub(crate) fn transform3_to_intrinsic_xyz_deg(t: &Transform3) -> [f64; 3] {
     [norm(a), norm(b), norm(c)]
 }
 
-fn recompute_loaded(loaded: &mut LoadedAssembly) -> Result<(), String> {
-    if loaded.spec.boards.is_empty() {
-        loaded.resolved = empty_resolved_assembly();
-        loaded.report = empty_check_report();
-        loaded.unified_bom = empty_unified_bom();
-        loaded.solve_error = None;
-        return Ok(());
-    }
-    if let Err(err) = loaded.spec.validate() {
-        loaded.solve_error = Some(err.clone());
-        return Err(err);
-    }
-    let refs: BTreeMap<String, &Project> = loaded
-        .projects
-        .iter()
-        .map(|(k, v)| (k.clone(), v))
-        .collect();
-    let base_dir = loaded.path.as_deref().and_then(Path::parent);
-    let mut cache = MechanicalDesignCache::default();
-    match solve_assembly_full(&loaded.spec, &refs, base_dir, &mut cache) {
-        Ok((resolved, report, unified_bom)) => {
-            loaded.resolved = resolved;
-            loaded.report = report;
-            loaded.unified_bom = unified_bom;
-            loaded.solve_error = None;
-            Ok(())
-        }
-        Err(err) => {
-            loaded.solve_error = Some(err.clone());
-            Err(err)
-        }
-    }
-}
-
 /// Load a Layout B `.sparksmith-asm.json` manifest and solve all boards, mates,
 /// ERC, 3D collisions, and unified BOM.
 pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
@@ -2578,8 +2512,15 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
 
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
     let mut cache = MechanicalDesignCache::default();
-    let (resolved, report, unified_bom) =
-        solve_assembly_full(&spec, &refs, Some(base_dir), &mut cache)?;
+    let (resolved, report, unified_bom) = solve_assembly_with_options(
+        &spec,
+        &refs,
+        Some(base_dir),
+        &BTreeMap::new(),
+        &[],
+        &mut cache,
+        AssemblyCheckOptions::default(),
+    )?;
 
     Ok(LoadedAssembly {
         path: Some(asm_path.to_path_buf()),
@@ -5095,8 +5036,6 @@ impl AssemblyInspectorState {
 
         // Solve only when every referenced board is loaded and the spec is valid;
         // surface any missing-board or solver error explicitly (never silently emit empty BOM).
-        let refs: BTreeMap<String, &Project> =
-            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
         let (resolved, report, unified_bom, solve_error) = if spec.boards.is_empty() {
             (
                 empty_resolved_assembly(),
@@ -5114,22 +5053,8 @@ impl AssemblyInspectorState {
                         .into(),
                 ),
             )
-        } else if let Err(err) = spec.validate() {
-            (
-                empty_resolved_assembly(),
-                empty_check_report(),
-                empty_unified_bom(),
-                Some(err),
-            )
         } else {
-            match solve_assembly_full_with_container(
-                &spec,
-                &refs,
-                None,
-                &self.container_mechanical_entries,
-                &self.container_mechanical_manifest,
-                &mut self.mechanical_cache,
-            ) {
+            match self.solve_spec_with_state(&spec, &projects, None) {
                 Ok((r, rep, bom)) => (r, rep, bom, None),
                 Err(err) => (
                     empty_resolved_assembly(),
@@ -7049,35 +6974,7 @@ fn load_cached_mechanical_designs(
 /// into [`ResolvedAssembly::solve_with`], then run full solid-mesh enclosure
 /// interference & opening-clearance ERC and unified BOM rollup against the
 /// exact solved poses.
-fn solve_assembly_full(
-    spec: &AssemblySpec,
-    projects: &BTreeMap<String, &Project>,
-    base_dir: Option<&Path>,
-    cache: &mut MechanicalDesignCache,
-) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
-    solve_assembly_full_with_container(spec, projects, base_dir, &BTreeMap::new(), &[], cache)
-}
-
-fn solve_assembly_full_with_container(
-    spec: &AssemblySpec,
-    projects: &BTreeMap<String, &Project>,
-    base_dir: Option<&Path>,
-    container_entries: &BTreeMap<String, sparksmith_core::model::PreservedEntry>,
-    mechanical_manifest: &[(String, String)],
-    cache: &mut MechanicalDesignCache,
-) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
-    solve_assembly_full_with_options(
-        spec,
-        projects,
-        base_dir,
-        container_entries,
-        mechanical_manifest,
-        cache,
-        AssemblyCheckOptions::default(),
-    )
-}
-
-fn solve_assembly_full_with_options(
+fn solve_assembly_with_options(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
     base_dir: Option<&Path>,
@@ -7141,20 +7038,27 @@ fn body_explode_z(
 }
 
 impl AssemblyInspectorState {
-    /// Re-run ERC & mechanical interference checks on the currently loaded
-    /// assembly with the active `check_mating_plugs` setting.
-    pub fn recheck_current(&mut self) {
-        let Some(loaded) = self.loaded.as_mut() else {
-            return;
-        };
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        match solve_assembly_full_with_options(
-            &loaded.spec,
+    /// Canonical assembly solver for all workspace sync, edit, undo, redo, and
+    /// recheck paths: always includes embedded container mechanical enclosures,
+    /// reuses `self.mechanical_cache`, and applies `self.check_mating_plugs`.
+    fn solve_spec_with_state(
+        &mut self,
+        spec: &AssemblySpec,
+        projects: &BTreeMap<String, Project>,
+        base_dir: Option<&Path>,
+    ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+        if spec.boards.is_empty() {
+            return Ok((
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+            ));
+        }
+        spec.validate()?;
+        let refs: BTreeMap<String, &Project> =
+            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
+        solve_assembly_with_options(
+            spec,
             &refs,
             base_dir,
             &self.container_mechanical_entries,
@@ -7163,18 +7067,107 @@ impl AssemblyInspectorState {
             AssemblyCheckOptions {
                 check_mating_plugs: self.check_mating_plugs,
             },
-        ) {
+        )
+    }
+
+    /// Solve a candidate [`AssemblySpec`] against the currently loaded projects
+    /// and embedded container mechanicals without mutating `self.loaded`.
+    fn solve_candidate_on_loaded(
+        &mut self,
+        candidate: &AssemblySpec,
+    ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return Err("No active assembly".into());
+        };
+        if candidate.boards.is_empty() {
+            return Ok((
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+            ));
+        }
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        solve_assembly_with_options(
+            candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+            AssemblyCheckOptions {
+                check_mating_plugs: self.check_mating_plugs,
+            },
+        )
+    }
+
+    /// Re-solve `self.loaded` in place through the canonical path that always
+    /// includes embedded container enclosures and active check options.
+    fn recompute_current(&mut self) -> Result<(), String> {
+        let solved = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            if loaded.spec.boards.is_empty() {
+                Ok((
+                    empty_resolved_assembly(),
+                    empty_check_report(),
+                    empty_unified_bom(),
+                ))
+            } else {
+                loaded.spec.validate().and_then(|()| {
+                    let refs: BTreeMap<String, &Project> = loaded
+                        .projects
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v))
+                        .collect();
+                    let base_dir = loaded.path.as_deref().and_then(Path::parent);
+                    solve_assembly_with_options(
+                        &loaded.spec,
+                        &refs,
+                        base_dir,
+                        &self.container_mechanical_entries,
+                        &self.container_mechanical_manifest,
+                        &mut self.mechanical_cache,
+                        AssemblyCheckOptions {
+                            check_mating_plugs: self.check_mating_plugs,
+                        },
+                    )
+                })
+            }
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        match solved {
             Ok((resolved, report, unified_bom)) => {
                 loaded.resolved = resolved;
                 loaded.report = report;
                 loaded.unified_bom = unified_bom;
                 loaded.solve_error = None;
-                self.error = None;
+                Ok(())
             }
             Err(err) => {
                 loaded.solve_error = Some(err.clone());
-                self.error = Some(err);
+                Err(err)
             }
+        }
+    }
+
+    /// Re-run ERC & mechanical interference checks on the currently loaded
+    /// assembly with the active `check_mating_plugs` setting.
+    pub fn recheck_current(&mut self) {
+        if self.loaded.is_none() {
+            return;
+        }
+        match self.recompute_current() {
+            Ok(()) => self.error = None,
+            Err(err) => self.error = Some(err),
         }
     }
 
@@ -7265,7 +7258,7 @@ impl AssemblyInspectorState {
         }
         let offset_nm = Nm::from_mm_f64_rounded(offset_mm).map_err(|e| e.to_string())?;
 
-        let Some(loaded) = self.loaded.as_mut() else {
+        let Some(loaded) = self.loaded.as_ref() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
@@ -7355,22 +7348,11 @@ impl AssemblyInspectorState {
             offset_nm: signed_offset_nm,
             suppressed: false,
         });
-        candidate.validate()?;
 
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
-            &candidate,
-            &refs,
-            base_dir,
-            &self.container_mechanical_entries,
-            &self.container_mechanical_manifest,
-            &mut self.mechanical_cache,
-        )?;
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -9230,8 +9212,15 @@ mod tests {
             projects.iter().map(|(k, v)| (k.clone(), v)).collect();
 
         let mut cache = MechanicalDesignCache::default();
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&spec, &refs, Some(dir.path()), &mut cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_with_options(
+            &spec,
+            &refs,
+            Some(dir.path()),
+            &BTreeMap::new(),
+            &[],
+            &mut cache,
+            AssemblyCheckOptions::default(),
+        )?;
         assert_eq!(cache.len(), 1, ".sc design must be cached after solve");
 
         // 1. Real SolidCraft NamedOrigin resolves through `PortRef::Mechanical`!
@@ -9357,6 +9346,171 @@ mod tests {
         assert!(
             (solved_top_z - 15.0).abs() < 1e-2,
             "expected main top face at z=15.0 mm (5.0 mm clearance from housing z=20.0), got {solved_top_z:.4}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_enclosure_collision_survives_undo_redo_and_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assembly::{
+            AssemblyConnection, LinkedMechanicalRef, NetBridge, NetBridgePurpose, PortRef,
+        };
+        use sparksmith_core::model::container::{
+            AssemblyManifestEntry, MechanicalManifestEntry, PreservedEntry,
+        };
+        use sparksmith_solidcraft::linked_design::LinkedDesign;
+
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let engine = Engine::demo()?;
+
+        // Author a real SolidCraft enclosure that overlaps the grounded main PCB
+        // substrate (`z = 0..1.6`) and store it ONLY as an in-container `.solidcraft`
+        // entry (no external file path on disk).
+        let dir = tempfile::tempdir()?;
+        let sc_path = dir.path().join("housing.solidcraft");
+        let mut sc = LinkedDesign::new("Housing")?;
+        sc.solid_box("CollisionWall", [0.0, 0.0, -2.0], [30.0, 30.0, 6.0])?;
+        let write_sc = |target: &str,
+                        write: &mut dyn FnMut(&str) -> sparksmith_solidcraft::Result<()>|
+         -> sparksmith_solidcraft::Result<()> { write(target) };
+        let sc_str = sc_path.to_str().ok_or("non-utf8 sc path")?;
+        sc.save(sparksmith_solidcraft::native::files::NewFile::new(
+            sc_str, &write_sc,
+        ))?;
+        let sc_bytes = std::fs::read(&sc_path)?;
+        drop(dir);
+
+        let mut ws = crate::app::workspace::ProjectWorkspace::single_from_engine(&engine);
+        let board_id = ws.active_board_id().to_owned();
+
+        let mut spec = AssemblySpec::new(
+            "EmbeddedEnclosureUndo",
+            vec![BoardEntry {
+                id: board_id.clone(),
+                title: Some("Main PCB".into()),
+                prefix: Some("B1".into()),
+                board_id: Some(board_id.clone()),
+                project_path: None,
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
+                substrate: BoardSubstrate::Rigid,
+                thickness_override_nm: None,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::in_container("housing", "housing"));
+
+        let asm_json = serde_json::to_vec_pretty(&spec)?;
+        ws.assemblies.push(AssemblyManifestEntry {
+            id: "main-asm".into(),
+            name: "EmbeddedEnclosureUndo".into(),
+            path: "assemblies/main-asm.json".into(),
+        });
+        ws.mechanical.push(MechanicalManifestEntry {
+            id: "housing".into(),
+            path: "mechanical/housing.solidcraft".into(),
+        });
+        ws.extra_entries.insert(
+            "assemblies/main-asm.json".into(),
+            PreservedEntry::Text(Arc::from(asm_json)),
+        );
+        ws.extra_entries.insert(
+            "mechanical/housing.solidcraft".into(),
+            PreservedEntry::Binary(Arc::from(sc_bytes)),
+        );
+
+        let mut state = AssemblyInspectorState::default();
+        state.select_workspace_assembly("main-asm");
+        state.sync_from_workspace(&ws, &engine, 1);
+
+        let has_enclosure_collision = |st: &AssemblyInspectorState| -> bool {
+            st.loaded
+                .as_ref()
+                .is_some_and(|l| l.report.has_code("assembly.enclosure_collision_3d"))
+        };
+
+        assert!(
+            has_enclosure_collision(&state),
+            "initial sync must detect embedded enclosure collision, findings: {:?}",
+            state.loaded.as_ref().map(|l| &l.report.findings)
+        );
+
+        // 1. Move board far clear of the enclosure -> collision disappears.
+        let clear_pose = TransformSpec::new(
+            [
+                Nm::from_mm_f64_rounded(200.0)?,
+                Nm::from_mm_f64_rounded(200.0)?,
+                Nm::ZERO,
+            ],
+            [Angle::ZERO; 3],
+        );
+        state.apply_board_pose(&board_id, true, clear_pose)?;
+        assert!(
+            !has_enclosure_collision(&state),
+            "board moved clear of enclosure should not collide"
+        );
+
+        // 2. Undo must restore the colliding pose AND still detect the embedded enclosure collision!
+        let undone = state.undo()?;
+        assert!(undone.is_some(), "expected undo entry");
+        assert!(
+            has_enclosure_collision(&state),
+            "undo dropped embedded enclosure collision from report! findings: {:?}",
+            state.loaded.as_ref().map(|l| &l.report.findings)
+        );
+
+        // 3. Redo back to clear, then undo again to colliding.
+        let redone = state.redo()?;
+        assert!(redone.is_some(), "expected redo entry");
+        assert!(!has_enclosure_collision(&state));
+        state.undo()?;
+        assert!(
+            has_enclosure_collision(&state),
+            "second undo must still detect embedded enclosure collision"
+        );
+
+        // 4. Net-bridge purpose update & removal (previously called `recompute_loaded`)
+        //    must also keep detecting the embedded enclosure collision.
+        let bridge_id = state.add_net_bridge(NetBridge {
+            id: "br1".into(),
+            connection_id: None,
+            board_a: board_id.clone(),
+            net_a: "GND".into(),
+            board_b: board_id.clone(),
+            net_b: "GND".into(),
+            purpose: NetBridgePurpose::StarGround,
+            note: None,
+        })?;
+        assert!(has_enclosure_collision(&state));
+        state.set_net_bridge_purpose(&bridge_id, NetBridgePurpose::SignalAlias)?;
+        assert!(
+            has_enclosure_collision(&state),
+            "set_net_bridge_purpose dropped embedded enclosure collision"
+        );
+        state.remove_net_bridge(&bridge_id)?;
+        assert!(
+            has_enclosure_collision(&state),
+            "remove_net_bridge dropped embedded enclosure collision"
+        );
+
+        // 5. Connection removal (previously called `recompute_loaded`) must preserve it too.
+        state.upsert_connection(
+            None,
+            AssemblyConnection::DirectMate {
+                id: "ic1".into(),
+                port_a: PortRef::component(&board_id, "J1", "mate"),
+                port_b: PortRef::component(&board_id, "J2", "mate"),
+                pin_map: sparksmith_assembly::PinMapMode::OneToOne,
+                isolated: false,
+            },
+        )?;
+        assert!(has_enclosure_collision(&state));
+        state.remove_connection("ic1")?;
+        assert!(
+            has_enclosure_collision(&state),
+            "remove_connection dropped embedded enclosure collision"
         );
         Ok(())
     }
