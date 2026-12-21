@@ -25,10 +25,13 @@
 //!
 //! A fabricator that expects another convention is configured with these
 //! options: its origin, `ViewedFromBottom` with `mirror_bottom_x` for
-//! bottom-view machines, and [`RotationOffset`]s. Each offset adds degrees
-//! to every part whose package name matches a `*`/`?` pattern; the first
-//! matching offset applies, after the bottom-side rule. This is for a house
-//! whose zero orientation differs from the library's.
+//! bottom-view machines, and [`RotationOffset`]s. Each offset rotates every
+//! part whose package name matches a `*`/`?` pattern in the component's own
+//! view — adding degrees to top parts and to bottom parts under
+//! `ViewedFromBottom`, and subtracting degrees from bottom parts under
+//! `ViewedFromTop` so both views describe the same physical orientation. The
+//! first matching offset applies, after the bottom-side rule. This is for a
+//! house whose zero orientation differs from the library's.
 //!
 //! # CSV
 //!
@@ -90,9 +93,11 @@ pub enum BottomRotation {
     ViewedFromBottom,
 }
 
-/// A rotation added to every part whose package label matches `package`
-/// (`*` and `?` wildcards), for a fabricator whose zero orientation
-/// differs from the library's.
+/// A rotation offset in the component's own view applied to every part whose
+/// package label matches `package` (`*` and `?` wildcards), for a fabricator
+/// whose zero orientation differs from the library's. Added to top parts and
+/// bottom parts under [`BottomRotation::ViewedFromBottom`], and subtracted
+/// from bottom parts under [`BottomRotation::ViewedFromTop`].
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RotationOffset {

@@ -1782,6 +1782,89 @@ mod tests {
         Ok(())
     }
 
+    /// Regression for FAB-04: under the default `ViewedFromTop` bottom-side
+    /// convention, a package rotation offset is specified in the component's
+    /// own view and must be subtracted on bottom parts in BOTH writer and
+    /// read-back verifier so single-board export passes verification.
+    #[test]
+    fn bottom_viewed_from_top_with_rotation_offset_passes_readback() -> Result<()> {
+        use sparksmith_core::fabrication::{
+            BottomRotation, Outputs, PlacementConvention, PlacementOrigin, RotationOffset,
+            assembly,
+        };
+        let project = sparksmith_core::Engine::showcase()?.project().clone();
+        let base_rows = assembly::rows(
+            &project,
+            &PlacementConvention {
+                origin: PlacementOrigin::BoardOrigin,
+                bottom: BottomRotation::ViewedFromTop,
+                mirror_bottom_x: false,
+                rotation_offsets: Vec::new(),
+            },
+        )?;
+        let r3_base = base_rows
+            .iter()
+            .find(|r| r.designator == "R3" && r.side == sparksmith_core::model::Layer::Bottom)
+            .ok_or_else(|| Error::Invalid("showcase must have bottom part R3".into()))?;
+
+        let dir = tempfile::tempdir()?;
+        let out_dir = dir.path().join("fab-offset-top-view");
+        let mut req = request(&out_dir, false);
+        req.options.placement = PlacementConvention {
+            origin: PlacementOrigin::BoardOrigin,
+            bottom: BottomRotation::ViewedFromTop,
+            mirror_bottom_x: false,
+            rotation_offsets: vec![RotationOffset {
+                package: "*".into(),
+                degrees: 90.0,
+            }],
+        };
+        req.options.outputs = Outputs {
+            gerber: false,
+            drill: false,
+            assembly: true,
+            drawings: false,
+            odb: false,
+            ipc2581: false,
+        };
+        req.options.creation_date = Some("2026-11-24T00:00:00Z".into());
+        let report = export(
+            &project,
+            &Default::default(),
+            &req,
+            &Default::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )?;
+        assert!(report.timings.iter().any(|t| t.step == "read back"));
+
+        let pos_bottom_path = std::fs::read_dir(&out_dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("-pos-bottom.csv"))
+            })
+            .ok_or_else(|| Error::Invalid("expected pos-bottom.csv".into()))?;
+        let csv = std::fs::read_to_string(pos_bottom_path)?;
+        let r3_line = csv
+            .lines()
+            .find(|l| l.starts_with("R3,"))
+            .ok_or_else(|| Error::Invalid("expected R3 in pos-bottom.csv".into()))?;
+        let cols: Vec<&str> = r3_line.split(',').collect();
+        let written_deg: f64 = cols
+            .get(5)
+            .ok_or_else(|| Error::Invalid("rotation column".into()))?
+            .parse()
+            .map_err(|e: std::num::ParseFloatError| Error::Invalid(e.to_string()))?;
+        let expected_deg = (r3_base.rotation_deg - 90.0).rem_euclid(360.0);
+        let diff = (written_deg - expected_deg).rem_euclid(360.0);
+        assert!(
+            diff.min(360.0 - diff) < 0.01,
+            "expected R3 bottom ViewedFromTop rotation {expected_deg:.3}, got {written_deg:.3}"
+        );
+        Ok(())
+    }
+
     /// Copper off the board, as an import keeps it: refused until it is
     /// accepted, then released with the drawings, read back as it is.
     #[test]

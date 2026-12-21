@@ -401,11 +401,16 @@ fn places(r: &Reading<'_, '_>, side: Layer) -> Fallible<Vec<Place>> {
                 x = -x;
             }
         }
-        angle += convention
+        let offset = convention
             .rotation_offsets
             .iter()
             .find(|o| crate::rules::glob_matches(&o.package, &package))
             .map_or(0.0, |o| o.degrees);
+        if side == Layer::Bottom && convention.bottom == BottomRotation::ViewedFromTop {
+            angle -= offset;
+        } else {
+            angle += offset;
+        }
         out.push(Place {
             designator: instance.designator.clone(),
             value: assembly::instance_value(project, instance, &decision)?,

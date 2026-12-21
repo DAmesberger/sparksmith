@@ -22,10 +22,12 @@ pub use sparksmith_hub_contract::fab_order::{
 };
 pub use sparksmith_io::fab_order::{
     AISLER_PROJECT_ID_EXTENSION_KEY, AISLER_PROJECT_ID_METADATA_KEY, FabGateStatus,
-    FabGateViolation, FabGateWarning, FabPackageError, FabProfileGateReport, VerifiedFabPackage,
-    build_public_hub_fab_zip, build_verified_fab_zip, check_fab_profile_compatibility,
-    clear_aisler_project_id, compute_fab_compatibility, get_aisler_project_id,
-    read_project_aisler_id, set_aisler_project_id, validate_aisler_project_id,
+    FabGateViolation, FabGateWarning, FabPackageError, FabProfileGateReport,
+    PANEL_ORDER_UNSUPPORTED_CODE, PreparedFabOrder, VerifiedFabPackage, build_public_hub_fab_zip,
+    build_verified_fab_zip, build_verified_fab_zip_for_profile,
+    build_verified_fab_zip_from_snapshot, check_fab_profile_compatibility, clear_aisler_project_id,
+    compute_fab_compatibility, get_aisler_project_id, prepare_fab_order, read_project_aisler_id,
+    set_aisler_project_id, validate_aisler_project_id,
 };
 
 use crate::model::Endpoint;

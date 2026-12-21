@@ -83,6 +83,34 @@ impl<'a> ProductionSnapshot<'a> {
         })
     }
 
+    /// Resolve `project` under `profile` and, when switching profiles on a
+    /// board whose copper pours are already computed, refill every copper pour
+    /// in memory under the target profile's rules so preflight, writers and
+    /// geometric read-back all see the exact same refilled copper.
+    ///
+    /// Fails cleanly if `profile` cannot be applied or if copper refill fails;
+    /// never silently falls back to stale copper.
+    pub fn resolve_refilled(project: &'a Project, profile: Option<&RuleProfile>) -> Result<Self> {
+        let switched = profile.is_some_and(|p| project.rules.profile.as_ref() != Some(p));
+        let mut snapshot = Self::resolve(project, profile)?;
+        if switched
+            && !snapshot.project.fills.is_empty()
+            && snapshot.project.fills.iter().all(|f| f.computed.is_some())
+        {
+            let candidate = snapshot.project.to_mut();
+            let recomputed = crate::layout::fill::refill(
+                candidate,
+                crate::layout::fill::RefillTarget::All,
+            )?;
+            for (id, copper) in recomputed {
+                if let Some(fill) = candidate.fills.iter_mut().find(|f| f.id == id) {
+                    fill.computed = Some(copper);
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// The project every check and writer reads.
     pub fn project(&self) -> &Project {
         &self.project
