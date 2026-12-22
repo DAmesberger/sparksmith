@@ -1039,7 +1039,7 @@ impl Default for AssemblyInspectorState {
             add_board_path_input: String::new(),
             export_dir_input: String::new(),
             panel_prefer: AssemblyPanelPrefer::Auto,
-            panel_include_odb: true,
+            panel_include_odb: false,
             loaded: None,
             panel_plan: None,
             mate_editor: None,

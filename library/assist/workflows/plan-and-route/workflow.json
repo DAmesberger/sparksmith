@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "plan-and-route",
-  "version": "1.11",
+  "version": "1.12",
   "harness_profile": "compact",
   "title": "Plan and route",
   "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
@@ -14,7 +14,7 @@
     {"module": "project", "major": 3, "minor": 0},
     {"module": "rules", "major": 3, "minor": 0},
     {"module": "plan", "major": 3, "minor": 0},
-    {"module": "layout", "major": 3, "minor": 0},
+    {"module": "layout", "major": 4, "minor": 0},
     {"module": "checks", "major": 3, "minor": 0},
     {"module": "assist", "major": 1, "minor": 1},
     {"module": "view", "major": 1, "minor": 0}

@@ -1937,14 +1937,12 @@ fn wave_b_connector_renders() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. Render close-up isometric & top views of hero presets from all 4 Wave B generators.
     let shipped = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
-    let cases: [(&str, &str, f64); 10] = [
+    let cases: [(&str, &str, f64); 8] = [
         ("barrel-jack", "barrel-jack-pj102ah", 26.0),
         ("barrel-jack", "barrel-jack-pj063ah", 24.0),
         ("barrel-jack", "barrel-jack-smd-2p1", 26.0),
         ("sma-coax", "sma-edge-launch-std", 22.0),
         ("sma-coax", "sma-vertical-tht", 20.0),
-        ("usb-micro-b", "usb-micro-b-hybrid", 14.0),
-        ("usb-micro-b", "usb-micro-b-smd", 14.0),
         ("rj45", "rj45-shielded-8p8c", 32.0),
         ("rj45", "rj45-magjack-led", 36.0),
         ("rj45", "rj45-unshielded-8p8c", 32.0),

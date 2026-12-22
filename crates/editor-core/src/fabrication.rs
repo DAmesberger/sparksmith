@@ -36,6 +36,9 @@ pub mod suggest;
 mod tests;
 pub mod variants_archive;
 
+/// Temporary refusal message for ODB++ export in v0.3.5.
+pub const ODB_DISABLED_MESSAGE: &str = "ODB++ export is temporarily disabled in v0.3.5 while component rotation and drill plating types are verified against an external viewer. Export Gerber X2 + Excellon instead.";
+
 pub use assembly::{BottomRotation, PlacementConvention, PlacementOrigin, RotationOffset};
 pub use drawing::DrawingData;
 pub use drill::{DrillHole, DrillTable, DrillTool, HoleFeature, HoleFunction};
@@ -648,7 +651,7 @@ fn fabrication_files(
         files.extend(order::file(project, identity, stem));
     }
     if options.outputs.odb {
-        files.push(odb::archive_file(project, identity, options, stem)?);
+        return Err(Error::Invalid(ODB_DISABLED_MESSAGE.into()));
     }
     if options.outputs.ipc2581 {
         files.push(ipc2581::file(project, identity, options, stem)?);

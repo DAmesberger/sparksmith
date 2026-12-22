@@ -100,8 +100,10 @@ pub(crate) fn source_nets(schematic: &Schematic) -> Vec<BTreeSet<SourcePin>> {
             for pin in pins {
                 let p = schematic::pin_on_sheet(symbol, pin.at);
                 if is_power {
-                    points.insert(p);
-                    sets.union(at(p), Node::Name(None, symbol.value.clone()));
+                    if schematic::power_symbol_pin_names_net(pin) {
+                        points.insert(p);
+                        sets.union(at(p), Node::Name(None, symbol.value.clone()));
+                    }
                     continue;
                 }
                 if pin.unit != 0 && pin.unit != unit {
@@ -314,6 +316,57 @@ mod tests {
         // Pins that meet nothing are nets of their own.
         assert_ne!(net_of(pin("R1", "1")), net_of(pin("R2", "1")));
         assert_eq!(nets.len(), 6, "{nets:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn pwr_flag_on_two_rails_keeps_rails_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        let lib = r#"(symbol "Original:Two" (in_bom yes) (on_board yes)
+          (symbol "Two_1_1"
+            (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1"))
+            (pin passive line (at 2.54 0 180) (length 1.27) (name "~") (number "2"))))
+        (symbol "power:+3V3" (power) (in_bom yes) (on_board yes)
+          (symbol "+3V3_0_1" (pin power_in line (at 0 0 90) (length 0) hide (name "+3V3") (number "1"))))
+        (symbol "power:+5V" (power) (in_bom yes) (on_board yes)
+          (symbol "+5V_0_1" (pin power_in line (at 0 0 90) (length 0) hide (name "+5V") (number "1"))))
+        (symbol "power:PWR_FLAG" (power) (in_bom yes) (on_board yes)
+          (symbol "PWR_FLAG_0_1" (pin power_out line (at 0 0 90) (length 0) (name "pwr") (number "1"))))"#;
+        let symbol = |lib_id: &str, reference: &str, value: &str, x: f64, y: f64| {
+            format!(
+                r#"(symbol (lib_id "{lib_id}") (at {x} {y} 0) (unit 1)
+                  (property "Reference" "{reference}" (at 0 0 0))
+                  (property "Value" "{value}" (at 0 0 0))
+                  (instances (project "t" (path "/00000000-0000-4000-8000-000000000001" (reference "{reference}") (unit 1)))))"#
+            )
+        };
+        let text = format!(
+            r#"(kicad_sch (version 20231120) (generator "t")
+              (uuid "00000000-0000-4000-8000-000000000001") (paper "A4")
+              (lib_symbols {lib})
+              {r1} {r2} {p3v3} {flag1} {p5v} {flag2}
+              (wire (pts (xy 7.46 10) (xy 2.54 10)))
+              (wire (pts (xy 7.46 30) (xy 2.54 30))))"#,
+            r1 = symbol("Original:Two", "R1", "10k", 10.0, 10.0),
+            r2 = symbol("Original:Two", "R2", "10k", 10.0, 30.0),
+            p3v3 = symbol("power:+3V3", "#PWR01", "+3V3", 7.46, 10.0),
+            flag1 = symbol("power:PWR_FLAG", "#FLG01", "PWR_FLAG", 2.54, 10.0),
+            p5v = symbol("power:+5V", "#PWR02", "+5V", 7.46, 30.0),
+            flag2 = symbol("power:PWR_FLAG", "#FLG02", "PWR_FLAG", 2.54, 30.0),
+        );
+        let mut files = BTreeMap::new();
+        files.insert("t.kicad_sch".to_owned(), text.into_bytes());
+        let schematic = schematic::read(schematic::SchematicFiles {
+            root: "t.kicad_sch",
+            files: &files,
+        })?;
+        let pin = |r: &str, n: &str| (r.to_owned(), n.to_owned());
+        let nets = source_nets(&schematic);
+        let net_of = |p: SourcePin| nets.iter().position(|n| n.contains(&p));
+        assert_ne!(
+            net_of(pin("R1", "1")),
+            net_of(pin("R2", "1")),
+            "PWR_FLAG on +3V3 and +5V must never short the two rails together: {nets:?}"
+        );
         Ok(())
     }
 }

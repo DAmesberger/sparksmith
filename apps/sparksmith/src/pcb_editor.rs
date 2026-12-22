@@ -878,7 +878,7 @@ impl Default for PcbEditor {
             selected_pad: None,
             hovered_board_at: None,
             pin_swap: None,
-            allow_pin_swap_autoroute: true,
+            allow_pin_swap_autoroute: false,
             hover_card: hover_card::HoverCard::default(),
         }
     }

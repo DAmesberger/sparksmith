@@ -35,6 +35,7 @@ use super::labels::{self, NewLabel};
 use super::sheets::{self, NewSheetPin, NewSheetSymbol};
 use super::wiring::{self, WireTarget};
 use super::{PlacedUnit, Result, hierarchy, invalid, placed_unit, scene, sheet_point};
+use crate::diagnostics::Error;
 use crate::geometry::{Bounds, Point, Transform2};
 use crate::ids::{Endpoint, Id, SheetId, TerminalId};
 use crate::instances;
@@ -534,6 +535,16 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
         wire_max_distance_mm,
         &mut report,
     )?;
+
+    if ElectricalSignature::capture(project) != before_sig
+        || connected_partition(project) != before_partition
+    {
+        *project = pre_layout_snapshot;
+        return Err(Error::Invalid(
+            "schematic.auto_layout refused to commit because electrical connectivity changed; schematic left unchanged."
+                .into(),
+        ));
+    }
 
     report.verification = Some(drawing_verify::verify_sheets(
         project,
@@ -1066,6 +1077,16 @@ fn auto_paginate_multi_sheet(
     hierarchy::reconcile(pre_split_project, project, true, || false)?;
     wiring::tidy(project)?;
     nets::reconcile(project)?;
+
+    if ElectricalSignature::capture(project) != *before_sig
+        || connected_partition(project) != *before_partition
+    {
+        *project = pre_split_project.clone();
+        return Err(Error::Invalid(
+            "schematic.auto_layout refused to commit because electrical connectivity changed; schematic left unchanged."
+                .into(),
+        ));
+    }
 
     let mut all_sheets = vec![root_sheet];
     all_sheets.extend(child_sheets.iter().map(|(s, _, _)| *s));
@@ -7947,6 +7968,155 @@ mod tests {
             crate::erc::checks(&proj).len() <= before_erc,
             "auto-layout must not introduce ERC regressions"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_layout_refuses_to_commit_when_electrical_signature_changes_on_hierarchical_sheet()
+    -> Result<()> {
+        let mut engine = Engine::default();
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let r1 = place_at(&mut engine, &res_f, "R1", [20.0, -20.0])?;
+        let root_sheet = engine.project().sheets.first();
+
+        // Create a child sheet with a SheetSymbol + SheetPin "EN" on the root sheet.
+        let Outcome::SheetSymbolPlaced {
+            symbol: sym_id,
+            child: child_sheet,
+        } = apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::PlaceSheetSymbol {
+                sheet: Some(root_sheet),
+                child: None,
+                name: Some("Child".into()),
+                position: sheet_point([60.0, -20.0])?,
+                size: sheet_point([30.48, 20.32])?,
+            }),
+        )?
+        else {
+            return Err(Error::Invalid("expected SheetSymbolPlaced".into()));
+        };
+        let Outcome::SheetPinsAdded { pins } = apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::AddSheetPin {
+                symbol: sym_id,
+                name: "EN".into(),
+                shape: PortShape::Bidirectional,
+                side: SheetSide::Left,
+                offset: Nm::from_mm_f64_rounded(5.08)?,
+            }),
+        )?
+        else {
+            return Err(Error::Invalid("expected SheetPinsAdded".into()));
+        };
+        let pin_id = *pins
+            .first()
+            .ok_or_else(|| Error::Invalid("expected sheet pin id".into()))?;
+
+        // Place R2 on the child sheet.
+        let Outcome::InstancePlaced { instance: r2, .. } = apply(
+            &mut engine,
+            Operation::Instance(InstanceCommand::Place(crate::instances::NewInstance {
+                component: res_f.r1(),
+                designator: Some("R2".into()),
+                properties: Vec::new(),
+                representation: Some(res_f.symbol),
+                unit: None,
+                physical: None,
+                sheet: Some(child_sheet),
+                position: Some(pt([30.0, -20.0])),
+            })),
+        )?
+        else {
+            return Err(Error::Invalid("expected InstancePlaced".into()));
+        };
+
+        let mut proj = engine.project().clone();
+
+        // Attach Hierarchical label "EN" to R2:1 on the child sheet.
+        let r2_pin1 = Endpoint {
+            instance: r2,
+            terminal: TerminalId(1),
+        };
+        let r2_pos = crate::schematic::pin_position(&proj, r2_pin1).unwrap_or([30.0, -20.0]);
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: child_sheet,
+                name: "EN".into(),
+                kind: LabelKind::Hierarchical {
+                    shape: PortShape::Bidirectional,
+                },
+                position: sheet_point(r2_pos)?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::Terminal(r2_pin1)),
+            },
+        )?;
+
+        // On the root sheet, connect SheetPin "EN" to Local label "EN" (protected)
+        // AND attach Local label "EN" to R1:1 (unprotected).
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: root_sheet,
+                name: "EN".into(),
+                kind: LabelKind::Local,
+                position: sheet_point([55.0, -25.08])?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::SheetPin(SheetPinRef { sheet_pin: pin_id })),
+            },
+        )?;
+        let r1_pin1 = Endpoint {
+            instance: r1,
+            terminal: TerminalId(1),
+        };
+        let r1_pos = crate::schematic::pin_position(&proj, r1_pin1).unwrap_or([20.0, -20.0]);
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: root_sheet,
+                name: "EN".into(),
+                kind: LabelKind::Local,
+                position: sheet_point(r1_pos)?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::Terminal(r1_pin1)),
+            },
+        )?;
+
+        wiring::tidy(&mut proj)?;
+        nets::reconcile(&mut proj)?;
+        let before_sig = ElectricalSignature::capture(&proj);
+        assert!(
+            before_sig
+                .connected_partition
+                .iter()
+                .any(|grp| grp.contains(&r1_pin1) && grp.contains(&r2_pin1)),
+            "precondition: R1:1 and R2:1 must share net EN across the sheet pin"
+        );
+        let before_proj = proj.clone();
+
+        let err = auto_layout(
+            &mut proj,
+            AutoLayoutParams {
+                sheet: Some(root_sheet),
+                ..AutoLayoutParams::default()
+            },
+        )
+        .err()
+        .ok_or_else(|| {
+            Error::Invalid(
+                "auto_layout must refuse to commit when electrical connectivity changes".into(),
+            )
+        })?;
+        assert!(
+            matches!(err, Error::Invalid(ref msg) if msg.contains("electrical connectivity changed")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            proj, before_proj,
+            "refused auto_layout must restore the schematic unchanged"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
         Ok(())
     }
 }

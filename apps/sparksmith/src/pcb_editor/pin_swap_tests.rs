@@ -508,8 +508,8 @@ fn interactive_pin_swap_highlights_candidates_applies_and_undoes() -> TestResult
     let ctx = egui::Context::default();
     let mut editor = PcbEditor::default();
     assert!(
-        editor.allow_pin_swap_autoroute,
-        "Autoroute allow_pin_swap checkbox must default to checked"
+        !editor.allow_pin_swap_autoroute,
+        "Autoroute allow_pin_swap checkbox must default to unchecked"
     );
 
     crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
@@ -562,12 +562,18 @@ fn interactive_pin_swap_highlights_candidates_applies_and_undoes() -> TestResult
     engine.undo()?;
     assert_eq!(*engine.project(), before);
 
-    editor.allow_pin_swap_autoroute = false;
     editor.on_tool("autoroute", &engine);
     let brief = editor
         .take_pending_autoroute()
         .ok_or("expected autoroute brief")?;
     assert!(!brief.allow_pin_swap);
+
+    editor.allow_pin_swap_autoroute = true;
+    editor.on_tool("autoroute", &engine);
+    let brief_on = editor
+        .take_pending_autoroute()
+        .ok_or("expected autoroute brief")?;
+    assert!(brief_on.allow_pin_swap);
 
     Ok(())
 }

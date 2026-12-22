@@ -104,6 +104,15 @@ pub struct LibPin {
     pub electrical: String,
 }
 
+/// Whether a pin on a KiCad power symbol (`(power)`) names a global net.
+///
+/// Only `power_in` pins on power symbols (e.g. `+3V3`, `+5V`, `GND`) create a
+/// global rail connection; `power_out` ERC markers such as `PWR_FLAG` do not
+/// name or merge nets.
+pub(crate) fn power_symbol_pin_names_net(pin: &LibPin) -> bool {
+    pin.electrical == "power_in"
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LibSymbol {
     pub power: bool,

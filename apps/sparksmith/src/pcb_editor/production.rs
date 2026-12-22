@@ -3959,7 +3959,7 @@ mod track_b_tests {
         let mut d = ProductionDialog::new(None, Some(tmp.path().to_path_buf()));
         d.panel.mode = PanelMode::Mixed;
         d.panel.mixed.add_board_from_path(extra_path)?;
-        d.options.outputs.odb = true;
+        d.options.outputs.odb = false;
         d.start_mixed_panel_suggest(&ctx, &engine);
         d.wait_mixed_suggest();
         let plan = d.panel.mixed.plan.clone().ok_or("missing mixed plan")?;

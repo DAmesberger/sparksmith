@@ -923,7 +923,7 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
         "intents": ["test subagents", "fan out specialists", "apply winning candidate"],
         "needs": [
             {"module": "project", "major": 3, "minor": 1},
-            {"module": "layout", "major": 3, "minor": 1},
+            {"module": "layout", "major": 4, "minor": 0},
             {"module": "assist", "major": 1, "minor": 0}
         ],
         "reach": {

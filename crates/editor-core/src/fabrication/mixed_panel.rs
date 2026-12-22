@@ -1323,9 +1323,7 @@ fn generate_mixed_panel_with_identity(
         files.extend(mixed_panel_assembly_files(boards, resolved, options, stem)?);
     }
     if options.outputs.odb {
-        files.push(super::odb::mixed_panel_archive_file(
-            &stackup, boards, resolved, identity, options, stem,
-        )?);
+        return Err(Error::Invalid(super::ODB_DISABLED_MESSAGE.into()));
     }
     Ok(files)
 }

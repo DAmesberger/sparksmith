@@ -94,11 +94,11 @@ pub struct AutorouteBrief {
     /// Explicit `prefer` entries override or extend floorplan hints on the same net.
     #[serde(default = "yes")]
     pub prefer_floorplan: bool,
-    /// When true (the default), allow deterministic function-aware pin-swap
+    /// When true, allow deterministic function-aware pin-swap
     /// optimization across unlocked non-strapping pins (declared `SwapGroup`s
     /// and compatible MCU alternate-function pins) with atomic schematic
-    /// backpropagation.
-    #[serde(default = "yes")]
+    /// backpropagation. Defaults to `false` (opt-in).
+    #[serde(default)]
     pub allow_pin_swap: bool,
     /// Detailed routing mode passed to `router::plan` / `pair_plan`.
     #[serde(default)]
@@ -142,7 +142,7 @@ impl Default for AutorouteBrief {
             rip_up_existing: false,
             refill_pours: true,
             prefer_floorplan: true,
-            allow_pin_swap: true,
+            allow_pin_swap: false,
             mode: RouteMode::Shove,
             prior_model: None,
             prior_tuning: None,

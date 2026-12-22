@@ -765,7 +765,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "011f97f53f8e6cc2",
+      "schema_digest": "2c692f52f8c0092b",
       "examples": []
     }
   },
@@ -1896,7 +1896,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dc16aee374815752",
+      "schema_digest": "cc362466be24dc2e",
       "examples": []
     }
   },
@@ -2358,7 +2358,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8c0ca73827fa1a28",
+      "schema_digest": "2c692f52f8c0092b",
       "examples": []
     }
   },
