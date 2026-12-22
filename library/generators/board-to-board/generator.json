@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "board-to-board.wasm",
-    "sha256": "27ff8798d3a542f74ba30780d1870a417b42c97e4f55998719b2b56625977184"
+    "sha256": "5aeceed9a310fa19bf17a479181a4e4549cbd4844b5341ec807162f418f642c0"
   },
   "name": "board-to-board",
   "parts": [

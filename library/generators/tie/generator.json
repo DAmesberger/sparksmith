@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "tie.wasm",
-    "sha256": "0dcb48d8e66728fa09dedd325d2e9cf38d484f7faa149ab21389966b88420f6d"
+    "sha256": "d8a667a2160ec8a5471370cdc4e063a38669c3a61f808368ecf61c0431ac9e14"
   },
   "name": "tie",
   "parts": [

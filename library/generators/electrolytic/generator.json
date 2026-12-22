@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "electrolytic.wasm",
-    "sha256": "29fdcd82c3899e31e3bf8291b1d332182cc846fc29a6af47ee7b8a338cc9d3ce"
+    "sha256": "854089cb114f5ecf028c3b15bc7900634a7c56d51ee321d1fdda929fa872e90a"
   },
   "name": "electrolytic",
   "parts": [
