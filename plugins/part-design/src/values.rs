@@ -725,6 +725,132 @@ pub fn check_thermal_via_guidance(
     })
 }
 
+/// Maximum keep-out overhang beyond a module edge (matches `generators/module`: 50 mm).
+const MAX_MODULE_KEEPOUT_NM: i64 = 50_000_000;
+
+/// Prompt guidance appended to `param_list` for RF `module` packages so the
+/// model explicitly checks for any printed antenna / copper keep-out zone.
+pub fn module_keepout_prompt_hint(generator: &str) -> &'static str {
+    if generator == "module" {
+        "\n- RF module keep-out: if the datasheet specifies an antenna or copper keep-out zone, give keepout_left, keepout_right, keepout_top (or top-level `keepout`: {\"left\", \"right\", \"top\", \"page\", \"scope\"}) as printed with units (e.g. \"15 mm\"); omit when none is printed."
+    } else {
+        ""
+    }
+}
+
+/// Optional structured keep-out block accepted alongside `params` on `package-values`
+/// for RF `module` packages (zero-float integer/text deserialization).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct KeepoutBlock {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub left: Option<crate::lengths::Shown>,
+    #[serde(default)]
+    pub right: Option<crate::lengths::Shown>,
+    #[serde(default)]
+    pub top: Option<crate::lengths::Shown>,
+    #[serde(default)]
+    pub page: u32,
+    #[serde(default)]
+    pub scope: String,
+}
+
+/// Validate and apply RF module antenna/copper keep-out parameters (`keepout`,
+/// `keepout_left`, `keepout_right`, `keepout_top`), returning every positive
+/// keep-out dimension `(key, nm)` that must be verified via `value_on_page`
+/// together with any explicit keep-out citation page.
+pub fn apply_module_keepout(
+    generator: &str,
+    params: &mut BTreeMap<String, crate::lengths::Param>,
+    block: Option<&KeepoutBlock>,
+) -> Result<(Vec<(String, i64)>, u32), String> {
+    if generator != "module" {
+        return Ok((Vec::new(), 0));
+    }
+    let mut cited_page = 0u32;
+    let mut block_active = false;
+    if let Some(kb) = block {
+        let scope = kb.scope.trim();
+        if !scope.is_empty()
+            && !matches!(scope, "all_copper" | "component_side" | "opposite_side")
+        {
+            return Err(format!(
+                "keepout scope \"{scope}\" is invalid; use \"all_copper\", \"component_side\", or \"opposite_side\"."
+            ));
+        }
+        cited_page = kb.page;
+        if kb.enabled == Some(false) {
+            params.insert("keepout".into(), crate::lengths::Param::Flag(false));
+            return Ok((Vec::new(), 0));
+        }
+        let mut parse_side = |key: &str, raw: Option<&crate::lengths::Shown>| -> Result<bool, String> {
+            let Some(shown) = raw else {
+                return Ok(false);
+            };
+            let trimmed = shown.0.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            let Some(val_nm) = crate::lengths::length_nm(trimmed) else {
+                return Err(format!(
+                    "{key}: \"{trimmed}\" is not a valid keep-out length as printed (e.g. \"15 mm\")."
+                ));
+            };
+            params.insert(key.into(), crate::lengths::Param::Whole(val_nm));
+            Ok(true)
+        };
+        let mut any_field = false;
+        any_field |= parse_side("keepout_left", kb.left.as_ref())?;
+        any_field |= parse_side("keepout_right", kb.right.as_ref())?;
+        any_field |= parse_side("keepout_top", kb.top.as_ref())?;
+        block_active = kb.enabled == Some(true) || any_field;
+    }
+
+    let mut checks = Vec::new();
+    for key in ["keepout_left", "keepout_right", "keepout_top"] {
+        if let Some(&crate::lengths::Param::Whole(val_nm)) = params.get(key) {
+            if val_nm < 0 {
+                return Err(format!(
+                    "{key} cannot be negative ({} mm); give a non-negative printed keep-out dimension.",
+                    mm(val_nm)
+                ));
+            }
+            if val_nm > MAX_MODULE_KEEPOUT_NM {
+                return Err(format!(
+                    "{key} ({} mm) exceeds the 50 mm module keep-out limit.",
+                    mm(val_nm)
+                ));
+            }
+            if val_nm > 0 {
+                checks.push((key.to_string(), val_nm));
+            }
+        }
+    }
+
+    let antenna_positive = matches!(
+        params.get("antenna_length"),
+        Some(crate::lengths::Param::Whole(n)) if *n > 0
+    );
+    if block_active && checks.is_empty() && !antenna_positive {
+        let explicit_zero = ["keepout_left", "keepout_right", "keepout_top"]
+            .iter()
+            .any(|k| matches!(params.get(*k), Some(crate::lengths::Param::Whole(0))));
+        if explicit_zero || block.is_some_and(|b| b.enabled == Some(true)) {
+            return Err(
+                "Degenerate keep-out geometry: give at least one positive keepout_left, keepout_right, keepout_top, or antenna_length dimension.".into(),
+            );
+        }
+    }
+
+    if !checks.is_empty() || block_active {
+        params.insert("keepout".into(), crate::lengths::Param::Flag(true));
+    }
+
+    Ok((checks, cited_page))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1060,51 @@ mod tests {
         }));
         // When all 12 vias are emitted in the footprint, no missing-via review finding is needed.
         assert!(check_thermal_via_guidance(&guidance, 12).is_none());
+    }
+
+    #[test]
+    fn e1_module_keepout_block_validation_and_negative_controls() -> Result<(), String> {
+        // Positive: structured KeepoutBlock sets keepout=true and returns all positive checks + cited page.
+        let mut params = BTreeMap::new();
+        let kb = KeepoutBlock {
+            enabled: Some(true),
+            left: Some(crate::lengths::Shown("15 mm".into())),
+            right: Some(crate::lengths::Shown("15 mm".into())),
+            top: Some(crate::lengths::Shown("10 mm".into())),
+            page: 10,
+            scope: "all_copper".into(),
+        };
+        let (checks, page) = apply_module_keepout("module", &mut params, Some(&kb))?;
+        assert_eq!(page, 10);
+        assert_eq!(params.get("keepout"), Some(&crate::lengths::Param::Flag(true)));
+        assert_eq!(
+            checks,
+            alloc::vec![
+                ("keepout_left".into(), 15_000_000),
+                ("keepout_right".into(), 15_000_000),
+                ("keepout_top".into(), 10_000_000),
+            ]
+        );
+
+        // Negative controls: invalid scope, negative extent, and degenerate zero-only block are refused.
+        let mut bad_scope_params = BTreeMap::new();
+        let bad_scope = KeepoutBlock {
+            scope: "top_silk".into(),
+            ..Default::default()
+        };
+        assert!(apply_module_keepout("module", &mut bad_scope_params, Some(&bad_scope)).is_err());
+
+        let mut bad_zero_params = BTreeMap::new();
+        let bad_zero = KeepoutBlock {
+            enabled: Some(true),
+            left: Some(crate::lengths::Shown("0 mm".into())),
+            ..Default::default()
+        };
+        assert!(apply_module_keepout("module", &mut bad_zero_params, Some(&bad_zero)).is_err());
+
+        let mut bad_neg_params = BTreeMap::new();
+        bad_neg_params.insert("keepout_top".into(), crate::lengths::Param::Whole(-1_000_000));
+        assert!(apply_module_keepout("module", &mut bad_neg_params, None).is_err());
+        Ok(())
     }
 }

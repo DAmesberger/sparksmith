@@ -563,7 +563,13 @@ pub fn lands(
 ) -> Result<BTreeMap<String, Param>, Vec<String>> {
     let mut out = BTreeMap::new();
     let mut absent = Vec::new();
+    let explicit_row_span = ["land_row_span", "land_inner_span", "land_outer_span"]
+        .iter()
+        .any(|k| matches!(params.get(*k), Some(Param::Whole(n)) if *n > 0));
     for (key, rule) in &family.lands.rules {
+        if key == "land_offset" && explicit_row_span {
+            continue;
+        }
         let mut total: i64 = 0;
         let mut whole = true;
         for (operand, times) in &rule.sum {
@@ -617,6 +623,47 @@ pub fn lands(
         out.insert(key.clone(), Param::Text(value.clone()));
     }
     Ok(out)
+}
+
+/// Forward stated exposed thermal pad dimensions (`stated.ep_width`,
+/// `stated.ep_length`) into `gull-wing` generator parameters (`ep_width`,
+/// `ep_length`) whenever the datasheet land pattern states an exposed pad
+/// (e.g. HTSSOP PowerPAD, HSOP, eTSSOP, eLQFP) and `params` did not already
+/// supply positive dimensions. Non-EP gull-wing packages leave `ep_width` and
+/// `ep_length` completely omitted. Also strips any injected `land_offset` when
+/// an explicit `land_row_span` / `land_inner_span` / `land_outer_span` is
+/// already provided so gull-wing never rejects them as mutually exclusive.
+pub fn apply_gull_wing_exposed_pad(
+    generator: &str,
+    stated: &BTreeMap<String, i64>,
+    params: &mut BTreeMap<String, Param>,
+) -> bool {
+    if generator != "gull-wing" {
+        return false;
+    }
+    let mut changed = false;
+    let explicit_span = ["land_row_span", "land_inner_span", "land_outer_span"]
+        .iter()
+        .any(|k| matches!(params.get(*k), Some(Param::Whole(n)) if *n > 0));
+    if explicit_span && params.remove("land_offset").is_some() {
+        changed = true;
+    }
+    let stated_w = stated.get("ep_width").copied().filter(|&n| n > 0);
+    let stated_l = stated.get("ep_length").copied().filter(|&n| n > 0);
+    if let (Some(w), Some(l)) = (stated_w, stated_l) {
+        let missing_or_zero = |map: &BTreeMap<String, Param>, key: &str| {
+            !matches!(map.get(key), Some(Param::Whole(n)) if *n > 0)
+        };
+        if missing_or_zero(params, "ep_width") {
+            params.insert("ep_width".into(), Param::Whole(w));
+            changed = true;
+        }
+        if missing_or_zero(params, "ep_length") {
+            params.insert("ep_length".into(), Param::Whole(l));
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -961,5 +1008,26 @@ mod tests {
             preset_contradiction(&flat_constraints, &sot666_preset, &defaults),
             None
         );
+    }
+
+    #[test]
+    fn c1_gull_wing_exposed_pad_helper_populates_ep_and_skips_conflicting_land_offset() {
+        let mut stated = BTreeMap::new();
+        stated.insert("ep_width".to_string(), 2_460_000);
+        stated.insert("ep_length".to_string(), 3_550_000);
+        let mut params = BTreeMap::new();
+        params.insert("land_row_span".to_string(), Param::Whole(5_800_000));
+        params.insert("land_offset".to_string(), Param::Whole(112_500));
+        assert!(apply_gull_wing_exposed_pad("gull-wing", &stated, &mut params));
+        assert_eq!(params.get("ep_width"), Some(&Param::Whole(2_460_000)));
+        assert_eq!(params.get("ep_length"), Some(&Param::Whole(3_550_000)));
+        assert!(!params.contains_key("land_offset"));
+
+        // Non-EP gull-wing: untouched
+        let empty_stated = BTreeMap::new();
+        let mut non_ep = BTreeMap::new();
+        assert!(!apply_gull_wing_exposed_pad("gull-wing", &empty_stated, &mut non_ep));
+        assert!(!non_ep.contains_key("ep_width"));
+        assert!(!non_ep.contains_key("ep_length"));
     }
 }

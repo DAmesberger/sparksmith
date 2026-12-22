@@ -1058,6 +1058,18 @@ pub struct State {
     /// How many times the pin-table page range was revised mid-run (max 2).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub page_revisions: u32,
+    /// Ordering-scheme page observed during `pub-read` / `pub-more` (0 if none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ordering_scheme_page: u32,
+    /// Pending composed ordering-scheme submission awaiting verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_scheme: Option<publish::ComposedScheme>,
+    /// Stored segment-by-segment derivation provenance for a composed MPN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mpn_derivation: Vec<publish::SchemeDerivation>,
+    /// Explicit datasheet page citing RF module keep-out dimensions (0 = default).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub keepout_page: u32,
 }
 
 /// A reply, an answer or a child's result the plugin reads, decoded; or
@@ -1397,7 +1409,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ("document", state.pages.document.clone()),
                 ("pages", pages_to_read(&state.pages)),
             ]),
-            &[],
+            &["/text"],
         ),
         "package" => Request::Model {
             id: entry.id,
@@ -1420,7 +1432,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
         "params" => Request::Data {
             id: entry.id,
             file: state.values.clone(),
-            want: vec!["/params".into()],
+            want: vec!["/params".into(), "/keepout".into()],
         },
         "match" => {
             // What is known of the package: its code, its terminals, its pitch,
@@ -1496,27 +1508,34 @@ fn request_for(state: &State, entry: &Open) -> Request {
             ]),
             &[],
         ),
-        "values" => Request::Model {
-            id: entry.id,
-            prompt: "package-values".into(),
-            values: text_map(&[
-                ("attempt", state.attempt.to_string()),
-                ("code", state.code.clone()),
-                ("generator", state.generator.clone()),
-                ("note", state.note.clone()),
-                ("params", state.param_list.clone()),
-                ("part", state.part.clone()),
-                ("preset", preset_words(state)),
-            ]),
-            context: vec![if state.values_text.is_empty() {
-                state.text.clone()
-            } else {
-                state.values_text.clone()
-            }],
-            schema: "package-values".into(),
-            tools: Vec::new(),
-            samples: 1,
-        },
+        "values" => {
+            let params_with_hint = format!(
+                "{}{}",
+                state.param_list,
+                values::module_keepout_prompt_hint(&state.generator)
+            );
+            Request::Model {
+                id: entry.id,
+                prompt: "package-values".into(),
+                values: text_map(&[
+                    ("attempt", state.attempt.to_string()),
+                    ("code", state.code.clone()),
+                    ("generator", state.generator.clone()),
+                    ("note", state.note.clone()),
+                    ("params", params_with_hint),
+                    ("part", state.part.clone()),
+                    ("preset", preset_words(state)),
+                ]),
+                context: vec![if state.values_text.is_empty() {
+                    state.text.clone()
+                } else {
+                    state.values_text.clone()
+                }],
+                schema: "package-values".into(),
+                tools: Vec::new(),
+                samples: 1,
+            }
+        }
         "make" => make_call(state, entry.id, false),
         "values-check" => make_call(state, entry.id, true),
         "lands" => {
@@ -1634,7 +1653,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 "library.value_on_page",
                 json(&OnPage {
                     document: &state.pages.document,
-                    page: drawn_page(&state.pages, key),
+                    page: if key.starts_with("keepout_") && state.keepout_page > 0 {
+                        state.keepout_page
+                    } else {
+                        drawn_page(&state.pages, key)
+                    },
                     unit: "mm",
                     value: values::mm(nm),
                 }),
@@ -2478,9 +2501,12 @@ fn stated_page(pages: &Pages) -> u32 {
 /// the land-pattern page when separate from the package drawing.
 fn is_land_param(key: &str) -> bool {
     key.starts_with("land_")
+        || key.starts_with("keepout_")
         || matches!(
             key,
-            "pad_clearance"
+            "ep_width"
+                | "ep_length"
+                | "pad_clearance"
                 | "mask_web"
                 | "thermal_via_pitch"
                 | "thermal_via_drill"
@@ -3249,6 +3275,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 custom_mpn_actor: String::new(),
                 pin_polarity_evidence: String::new(),
                 page_revisions: 0,
+                ordering_scheme_page: 0,
+                pending_scheme: None,
+                mpn_derivation: Vec::new(),
+                keepout_page: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -3921,6 +3951,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     struct View {
                         #[serde(rename = "/params", default)]
                         params: BTreeMap<String, lengths::Given>,
+                        #[serde(rename = "/keepout", default)]
+                        keepout: Option<values::KeepoutBlock>,
                     }
                     let given: View = match refusal {
                         None if !cut => crate::decoded(&view, "the engine's reply")?,
@@ -3932,6 +3964,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             values_refused(&mut state, why)
                         }
                         Ok(mut params) => {
+                            match values::apply_module_keepout(
+                                &state.generator,
+                                &mut params,
+                                given.keepout.as_ref(),
+                            ) {
+                                Err(why) => {
+                                    state.values_by_generator = false;
+                                    let requests = values_refused(&mut state, why);
+                                    return Ok((state, requests));
+                                }
+                                Ok((_, keepout_page)) => {
+                                    state.keepout_page = keepout_page;
+                                }
+                            }
                             // No preset: the form decides its own choices, and
                             // a value the family needs that the model left out
                             // goes back, never to a generator default.
@@ -4051,6 +4097,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     // family's own land parameters (otherwise the generator's
                     // estimate).
                     state.drawn_check.clear();
+                    let numbers = match refusal {
+                        None => stated_numbers(&view)?,
+                        Some(_) => BTreeMap::new(),
+                    };
                     if state.family.is_some() {
                         state.drawn_check = state
                             .read_params
@@ -4064,11 +4114,27 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 _ => None,
                             })
                             .collect();
-                        let numbers = match refusal {
-                            None => stated_numbers(&view)?,
-                            Some(_) => BTreeMap::new(),
-                        };
                         from_land_pattern(&mut state, &numbers);
+                    }
+                    if forms::apply_gull_wing_exposed_pad(
+                        &state.generator,
+                        &numbers,
+                        &mut state.read_params,
+                    ) && !state.asked_params.is_empty()
+                    {
+                        state.asked_params = codec::hex(&codec::sha256(
+                            json(&lengths::Bare(&state.read_params)).as_bytes(),
+                        ));
+                    }
+                    if state.generator == "module" {
+                        for key in ["keepout_left", "keepout_right", "keepout_top"] {
+                            if let Some(lengths::Param::Whole(nm)) = state.read_params.get(key)
+                                && *nm > 0
+                                && !state.drawn_check.iter().any(|(k, _)| k == key)
+                            {
+                                state.drawn_check.push((key.to_string(), *nm));
+                            }
+                        }
                     }
                     for (at, given) in given.iter().enumerate() {
                         if *given {
@@ -4246,6 +4312,23 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("read", None) => {
                     state.text = handle;
+                    if !cut && state.pages.ordering > 0 && !view.is_empty() {
+                        #[derive(Default, Deserialize)]
+                        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                        struct Text {
+                            #[serde(rename = "/text", default)]
+                            text: String,
+                        }
+                        if let Ok(read_text) = crate::decoded::<Text>(&view, "the engine's reply")
+                            && let publish::EarlyOrderingCheck::Inadmissible { page, reason } =
+                                publish::check_early_ordering_admissibility(&state, &read_text.text)
+                        {
+                            let reqs =
+                                publish::start_early_ordering_check(&mut state, page, reason);
+                            state.open.sort_by_key(|o| o.id);
+                            return Ok((state, reqs));
+                        }
+                    }
                     state.attempt = 1;
                     state.note.clear();
                     ask(&mut state, "package", Phase::Package)
@@ -7041,6 +7124,382 @@ mod tests {
         assert!(
             bad_reqs.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.id == "pages/revise")),
             "oversized range must re-open pages/revise: {bad_reqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c1_gull_wing_exposed_pad_forwards_htssop_powerpad_and_keeps_non_ep_clean()
+    -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. Positive: 0860 DRV8874PWPR (16-pin HTSSOP PowerPAD, 2.46 x 3.55 mm exposed pad)
+        let mut st = started("Texas Instruments DRV8874PWPR")?;
+        st.pages = Pages {
+            document: "drv8874.pdf".into(),
+            pin_table: 3,
+            drawing: 39,
+            land_pattern: 40,
+            ordering: 34,
+            ..Default::default()
+        };
+        st.code = "HTSSOP (PWP)".into();
+        st.form = "dual-gull-wing".into();
+        st.terminals = 17;
+        st.generator = "gull-wing".into();
+        st.lengths = vec![
+            "pitch".into(),
+            "body_length".into(),
+            "body_width".into(),
+            "span".into(),
+            "lead_width".into(),
+            "foot_length".into(),
+            "land_width".into(),
+            "land_length".into(),
+            "land_offset".into(),
+            "land_row_span".into(),
+            "ep_width".into(),
+            "ep_length".into(),
+        ];
+        let mut rules = BTreeMap::new();
+        for (k, op) in [
+            ("land_width", "stated.pad_width"),
+            ("land_length", "stated.pad_length"),
+        ] {
+            let mut sum = BTreeMap::new();
+            sum.insert(op.to_string(), 1);
+            rules.insert(k.to_string(), forms::Rule { sum, divide: 1 });
+        }
+        let mut off_sum = BTreeMap::new();
+        off_sum.insert("stated.row_span".to_string(), 1);
+        off_sum.insert("span".to_string(), -1);
+        off_sum.insert("foot_length".to_string(), 1);
+        rules.insert(
+            "land_offset".to_string(),
+            forms::Rule {
+                sum: off_sum,
+                divide: 2,
+            },
+        );
+        st.family = Some(forms::Family {
+            generator: "gull-wing".into(),
+            compatible: Vec::new(),
+            set: BTreeMap::from([("sides".to_string(), "two".to_string())]),
+            required: vec![
+                "leads".into(),
+                "pitch".into(),
+                "body_length".into(),
+                "body_width".into(),
+                "span".into(),
+                "lead_width".into(),
+                "foot_length".into(),
+            ],
+            lands: forms::Lands {
+                set: BTreeMap::new(),
+                rules,
+            },
+        });
+        st.values = "blob:vals".into();
+        st.open.clear();
+        let params_entry = open(&mut st, "params", 0);
+        // Model omits ep_width/ep_length in `params` (or supplies ep_terminal) while stating
+        // exposed_pad 2.46 x 3.55 mm in `stated`, and also supplies explicit `land_row_span`.
+        let params_view = r#"{"/params":{
+            "leads": 8,
+            "pitch": "0.65 mm",
+            "body_length": "5.0 mm",
+            "body_width": "4.4 mm",
+            "span": "6.4 mm",
+            "lead_width": "0.24 mm",
+            "foot_length": "0.625 mm",
+            "land_row_span": "5.8 mm",
+            "ep_terminal": "PAD"
+        }}"#;
+        let (st, reqs) = step(Some(st), reply_ok(params_entry.id, params_view))?;
+        let stated_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected stated Data request: {reqs:?}"))?;
+        let stated_view = r#"{"/stated":{
+            "count": 16,
+            "pitch": {"value": "0.65"},
+            "row_span": {"value": "5.8"},
+            "pad": {"width": "0.45", "length": "1.5"},
+            "exposed_pad": {"width": "2.46", "length": "3.55"}
+        }}"#;
+        let (mut st, reqs) = step(Some(st), reply_ok(stated_id, stated_view))?;
+        assert_eq!(
+            st.read_params.get("ep_width"),
+            Some(&lengths::Param::Whole(2_460_000)),
+            "gull-wing must populate ep_width from stated exposed_pad: {:?}",
+            st.read_params
+        );
+        assert_eq!(
+            st.read_params.get("ep_length"),
+            Some(&lengths::Param::Whole(3_550_000)),
+            "gull-wing must populate ep_length from stated exposed_pad: {:?}",
+            st.read_params
+        );
+        assert_eq!(
+            st.read_params.get("ep_terminal"),
+            Some(&lengths::Param::Text("PAD".into())),
+            "gull-wing must preserve ep_terminal: {:?}",
+            st.read_params
+        );
+        assert!(
+            !st.read_params.contains_key("land_offset"),
+            "explicit land_row_span must not collide with injected land_offset: {:?}",
+            st.read_params
+        );
+        // Satisfy all parallel value_on_page checks and verify make_call serializes ep_width/ep_length.
+        let check_ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(!check_ids.is_empty(), "expected value_on_page checks: {reqs:?}");
+        let mut last_reqs = Vec::new();
+        for call_id in check_ids {
+            let (next_st, next_reqs) = step(
+                Some(st),
+                reply_ok(call_id, r#"{"/found":true,"/page_text":"text","/matches/*/words":["2.46"]}"#),
+            )?;
+            st = next_st;
+            last_reqs = next_reqs;
+        }
+        let make_params = last_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { entry, params, .. } if entry == "library.generate_part" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected library.generate_part call: {last_reqs:?}"))?;
+        assert!(make_params.contains("\"ep_width\":2460000"), "{make_params}");
+        assert!(make_params.contains("\"ep_length\":3550000"), "{make_params}");
+        assert!(make_params.contains("\"ep_terminal\":\"PAD\""), "{make_params}");
+
+        // 2. Negative control: non-EP gull-wing package keeps ep_width/ep_length omitted.
+        let mut st_no_ep = started("Texas Instruments SN74HC595DR")?;
+        st_no_ep.generator = "gull-wing".into();
+        st_no_ep.preset = "gull-wing-soic-16-3.9".into();
+        st_no_ep.lengths = vec!["body_length".into(), "ep_width".into(), "ep_length".into()];
+        st_no_ep.values = "blob:soic".into();
+        st_no_ep.open.clear();
+        let p_entry = open(&mut st_no_ep, "params", 0);
+        let (st_no_ep, reqs) = step(
+            Some(st_no_ep),
+            reply_ok(p_entry.id, r#"{"/params":{"body_length":"9.9 mm"}}"#),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request for SOIC")?;
+        let (st_no_ep, _) = step(
+            Some(st_no_ep),
+            reply_ok(s_id, r#"{"/stated":{"count":16,"pitch":{"value":"1.27"}}}"#),
+        )?;
+        assert!(!st_no_ep.read_params.contains_key("ep_width"));
+        assert!(!st_no_ep.read_params.contains_key("ep_length"));
+        assert!(!st_no_ep.read_params.contains_key("ep_terminal"));
+        Ok(())
+    }
+
+    #[test]
+    fn e1_module_keepout_forwards_dimensions_and_verifies_on_page() -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. Positive: ESP32-S3-WROOM-1-N8 module with datasheet-cited keepout dimensions.
+        let mut st = started("Espressif ESP32-S3-WROOM-1-N8")?;
+        st.pages = Pages {
+            document: "esp32-s3-wroom-1.pdf".into(),
+            pin_table: 11,
+            drawing: 42,
+            land_pattern: 45,
+            ordering: 3,
+            ..Default::default()
+        };
+        st.generator = "module".into();
+        st.preset = "module-esp32-s3-wroom-1".into();
+        st.attempts_values = 3;
+        st.lengths = vec![
+            "width".into(),
+            "length".into(),
+            "keepout_left".into(),
+            "keepout_right".into(),
+            "keepout_top".into(),
+        ];
+        st.values = "blob:esp-vals".into();
+        st.open.clear();
+
+        // Module values prompt must explicitly ask for antenna/copper keep-out zone.
+        let val_entry = open(&mut st, "values", 0);
+        let val_req = request_for(&st, &val_entry);
+        let Request::Model { values: mv, .. } = val_req else {
+            return Err("expected values Model request".into());
+        };
+        let mv_map: BTreeMap<String, String> = crate::decoded(&mv, "values prompt map")?;
+        assert!(
+            mv_map
+                .get("params")
+                .is_some_and(|p| p.to_lowercase().contains("keepout") || p.to_lowercase().contains("keep-out")),
+            "module values prompt must explicitly ask for antenna/copper keep-out zone: {mv_map:?}"
+        );
+        st.open.clear();
+
+        let p_entry = open(&mut st, "params", 0);
+        let (st, reqs) = step(
+            Some(st),
+            reply_ok(
+                p_entry.id,
+                r#"{"/params":{"keepout_left":"15 mm","keepout_right":"15 mm","keepout_top":"15 mm"}}"#,
+            ),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected stated request: {reqs:?}"))?;
+        let (mut st, reqs) = step(
+            Some(st),
+            reply_ok(s_id, r#"{"/stated":{"count":40,"pitch":{"value":"1.27"}}}"#),
+        )?;
+        assert_eq!(st.read_params.get("keepout"), Some(&lengths::Param::Flag(true)));
+        assert_eq!(st.read_params.get("keepout_left"), Some(&lengths::Param::Whole(15_000_000)));
+        assert_eq!(st.read_params.get("keepout_right"), Some(&lengths::Param::Whole(15_000_000)));
+        assert_eq!(st.read_params.get("keepout_top"), Some(&lengths::Param::Whole(15_000_000)));
+        // Must verify keepout dimensions against datasheet via library.value_on_page!
+        let keepout_checks: Vec<_> = reqs
+            .iter()
+            .filter(|r| matches!(r, Request::Call { entry, params, .. } if entry == "library.value_on_page" && params.contains("\"15\"")))
+            .collect();
+        assert_eq!(
+            keepout_checks.len(),
+            3,
+            "all three positive keepout dimensions must be checked via value_on_page: {reqs:?}"
+        );
+
+        // Satisfy all parallel value_on_page calls -> library.generate_part receives keepout params!
+        let check_ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(!check_ids.is_empty(), "expected value_on_page checks: {reqs:?}");
+        let mut pending_reqs = Vec::new();
+        for call_id in check_ids {
+            let (next_st, next_reqs) = step(
+                Some(st),
+                reply_ok(call_id, r#"{"/found":true,"/page_text":"text","/matches/*/words":["15 mm"]}"#),
+            )?;
+            st = next_st;
+            pending_reqs = next_reqs;
+        }
+        let make_params = pending_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { entry, params, .. } if entry == "library.generate_part" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected library.generate_part call: {pending_reqs:?}"))?;
+        assert!(make_params.contains("\"keepout\":true"), "{make_params}");
+        assert!(make_params.contains("\"keepout_left\":15000000"), "{make_params}");
+        assert!(make_params.contains("\"keepout_right\":15000000"), "{make_params}");
+        assert!(make_params.contains("\"keepout_top\":15000000"), "{make_params}");
+
+        // 2. Negative control: unprinted keep-out dimension on text page MUST be refused!
+        let mut st_bad = started("Espressif ESP32-S3-WROOM-1-N8")?;
+        st_bad.pages = Pages {
+            document: "esp32-s3-wroom-1.pdf".into(),
+            pin_table: 11,
+            drawing: 42,
+            land_pattern: 45,
+            ordering: 3,
+            ..Default::default()
+        };
+        st_bad.generator = "module".into();
+        st_bad.preset = "module-esp32-s3-wroom-1".into();
+        st_bad.attempts_values = 3;
+        st_bad.attempt = 1;
+        st_bad.lengths = vec!["keepout_left".into(), "keepout_right".into(), "keepout_top".into()];
+        st_bad.values = "blob:esp-bad".into();
+        st_bad.open.clear();
+        let p_bad = open(&mut st_bad, "params", 0);
+        let (st_bad, reqs) = step(
+            Some(st_bad),
+            reply_ok(p_bad.id, r#"{"/params":{"keepout_top":"27 mm"}}"#),
+        )?;
+        let s_bad = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request for bad keepout")?;
+        let (st_bad, reqs) = step(Some(st_bad), reply_ok(s_bad, r#"{"/stated":{}}"#))?;
+        let check_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected value_on_page for keepout_top: {reqs:?}"))?;
+        let (st_bad, reqs) = step(
+            Some(st_bad),
+            reply_ok(check_id, r#"{"/found":false,"/page_text":"text","/words":"27 mm not found on page 45"}"#),
+        )?;
+        assert_eq!(st_bad.on_page, "missing");
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            "unprinted keepout dimension must refuse and re-ask package-values: {reqs:?}"
+        );
+
+        // 3. Negative control: negative keepout dimension MUST be refused before generation!
+        let mut st_neg = started("Espressif ESP32-S3-WROOM-1-N8")?;
+        st_neg.generator = "module".into();
+        st_neg.preset = "module-esp32-s3-wroom-1".into();
+        st_neg.attempts_values = 3;
+        st_neg.lengths = vec!["keepout_left".into(), "keepout_right".into(), "keepout_top".into()];
+        st_neg.values = "blob:esp-neg".into();
+        st_neg.open.clear();
+        let p_neg = open(&mut st_neg, "params", 0);
+        let (st_neg, neg_reqs) = step(
+            Some(st_neg),
+            reply_ok(p_neg.id, r#"{"/params":{"keepout_left":"-5 mm"}}"#),
+        )?;
+        assert_eq!(st_neg.phase, Phase::Values, "negative keepout must be refused back to Values");
+        assert!(
+            neg_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            "negative keepout must re-ask package-values: {neg_reqs:?}"
         );
         Ok(())
     }

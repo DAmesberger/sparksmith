@@ -84,6 +84,53 @@ impl MakerRead {
         }
     }
 }
+/// One segment of a composed order code derived from a printed ordering scheme.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct SchemeSegment {
+    /// Segment text contributed to the canonical order code (e.g. `"STM32"`, `"C"`, `"-"`).
+    pub text: String,
+    /// Exact verbatim quote from the cited ordering-scheme page defining this segment
+    /// (may be omitted ONLY for a literal single-character separator `"-"` or `"/"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+    /// Optional human-readable meaning of this segment (e.g. `"48 pins"`, `"LQFP"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub meaning: String,
+    /// Optional explicit page number; 0 defaults to the cited ordering page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+}
+
+/// Structured composed-scheme submission on `pub-number`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct ComposedScheme {
+    #[serde(default)]
+    pub segments: Vec<SchemeSegment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pattern: String,
+}
+
+/// Stored provenance entry recording one segment of a composed order code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct SchemeDerivation {
+    pub segment: String,
+    pub quote: String,
+    pub page: u32,
+}
+
+/// Outcome of the early fail-fast admissibility check run immediately after
+/// step 1 (`pages` + `read`) before spending 30 steps on package/pins/marking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EarlyOrderingCheck {
+    Admissible,
+    Inadmissible { page: u32, reason: String },
+}
+
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
 pub const KIND_MAKER: &str = "part.manufacturer";
@@ -240,6 +287,8 @@ const MARKING_RESOLVED_LOCATION: &str =
 const PACKAGE_MISMATCH_LOCATION: &str =
     "ordering table (package conflicts with drafted package; confirm identity)";
 const FALLBACK_REVIEW_LOCATION: &str = "page text outside ordering table (confirm identity)";
+const ORDERING_SCHEME_LOCATION: &str =
+    "ordering scheme on page (submit scheme segments to verify composed code)";
 
 fn is_review_only_location(location: &str) -> bool {
     matches!(
@@ -250,6 +299,7 @@ fn is_review_only_location(location: &str) -> bool {
             | MARKING_RESOLVED_LOCATION
             | PACKAGE_MISMATCH_LOCATION
             | FALLBACK_REVIEW_LOCATION
+            | ORDERING_SCHEME_LOCATION
     ) || location.contains("visual review")
 }
 
@@ -1514,6 +1564,410 @@ fn page_has_ordering_heading(words: &[String]) -> bool {
                 | ("order", "information" | "code" | "codes")
         )
     })
+}
+
+/// Broader ordering-scheme heading/context matcher covering ordering keys,
+/// schemes, nomenclature, and combination rules (e.g. STM32 "Ordering
+/// information scheme", Broadcom "Ordering Information", Richtek "Ordering
+/// Information", "How to order", "Part numbering system").
+fn page_has_ordering_heading_extended(words: &[String]) -> bool {
+    if page_has_ordering_heading(words) {
+        return true;
+    }
+    let two = words.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            (
+                "ordering",
+                "scheme"
+                    | "key"
+                    | "format"
+                    | "syntax"
+                    | "options"
+                    | "option"
+                    | "nomenclature"
+                    | "designation"
+                    | "matrix"
+                    | "details"
+                    | "part"
+            ) | (
+                "order",
+                "scheme" | "key" | "entry" | "entries" | "option" | "options" | "format"
+            ) | ("product", "identification" | "nomenclature")
+                | ("device", "nomenclature" | "ordering")
+        )
+    });
+    if two {
+        return true;
+    }
+    words.windows(3).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str(), w[2].as_str()),
+            ("how", "to", "order")
+                | (
+                    "part",
+                    "number",
+                    "scheme"
+                        | "system"
+                        | "format"
+                        | "key"
+                        | "coding"
+                        | "nomenclature"
+                        | "designation"
+                        | "structure"
+                        | "decoder"
+                        | "decoding"
+                        | "table"
+                        | "options"
+                )
+        )
+    })
+}
+
+/// Whether `page` carries an ordering-information / ordering-scheme context
+/// (heading or table schema plus scheme-definition attributes), preventing
+/// random words from unrelated prose pages from ever being pieced together.
+fn page_has_ordering_scheme(page: &PageTokens) -> bool {
+    let has_table = page.lines.iter().any(|l| l.schema.is_some());
+    let has_context = has_table || page_has_ordering_heading_extended(&page.words);
+    if !has_context {
+        return false;
+    }
+    if has_table {
+        return true;
+    }
+    let mut cues: Vec<&str> = Vec::new();
+    for w in &page.words {
+        let s = w.as_str();
+        if matches!(
+            s,
+            "scheme"
+                | "option"
+                | "options"
+                | "package"
+                | "pin"
+                | "pins"
+                | "temperature"
+                | "temp"
+                | "packing"
+                | "packaging"
+                | "tape"
+                | "reel"
+                | "tube"
+                | "tray"
+                | "voltage"
+                | "flash"
+                | "memory"
+                | "family"
+                | "subfamily"
+                | "plating"
+                | "rohs"
+                | "green"
+                | "suffix"
+                | "prefix"
+                | "combine"
+                | "marking"
+                | "grade"
+                | "example"
+                | "legend"
+                | "code"
+        ) && !cues.contains(&s)
+        {
+            cues.push(s);
+            if cues.len() >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract the raw text belonging strictly to `target_page` from `=== page N ===`
+/// delimited document text.
+fn page_raw_text(text: &str, target_page: u32) -> Option<String> {
+    let mut on = false;
+    let mut saw_page = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            on = number == target_page;
+            if on {
+                saw_page = true;
+            }
+            continue;
+        }
+        if on {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    saw_page.then_some(out)
+}
+
+/// Normalize Unicode hyphens, lowercase, and collapse whitespace runs to single
+/// ASCII spaces for strict verbatim-quote containment checks.
+fn collapse_norm(s: &str) -> String {
+    let norm = normalize_hyphens(s).to_lowercase();
+    let mut out = String::with_capacity(norm.len());
+    for tok in norm.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Whether `quote` appears verbatim (modulo Unicode hyphen & whitespace
+/// normalization) on `page_raw`.
+fn quote_verbatim_on_page(page_raw: &str, quote: &str) -> bool {
+    let q = collapse_norm(quote);
+    !q.is_empty() && collapse_norm(page_raw).contains(&q)
+}
+
+/// Whether `seg_text` appears as a printed code token inside `quote` (never as
+/// an arbitrary substring buried inside a prose word like `"C"` in `"Commercial"`).
+fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
+    let seg = normalize_hyphens(seg_text.trim()).to_lowercase();
+    if seg.is_empty() {
+        return false;
+    }
+    let q = normalize_hyphens(quote).to_lowercase();
+    for tok in q.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '/'
+                    | '|'
+                    | '•'
+                    | '·'
+                    | '"'
+                    | '\''
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+            )
+    }) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == seg {
+            return true;
+        }
+        if !seg.contains('-') && tok.split('-').any(|sub| !sub.is_empty() && sub == seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_literal_separator(seg_text: &str) -> bool {
+    matches!(normalize_hyphens(seg_text.trim()).as_str(), "-" | "/")
+}
+
+/// Extract any package family and explicit pin count(s) stated in an ordering
+/// scheme segment quote (e.g. `"C = 48/49 pins"` -> `(None, [48, 49])`,
+/// `"T = LQFP"` -> `(Some("qfp"), [])`, `"H = LQFP-64"` -> `(Some("qfp"), [64])`).
+fn extract_quote_package_and_pins(quote: &str) -> (Option<&'static str>, Vec<u32>) {
+    let norm = normalize_hyphens(quote);
+    let fam = package_family(&norm);
+    let mut pins: Vec<u32> = Vec::new();
+    let push_pin = |pins: &mut Vec<u32>, n: u32| {
+        if (2..=512).contains(&n) && !pins.contains(&n) {
+            pins.push(n);
+        }
+    };
+    let tokens: Vec<String> = norm
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '|' | '"' | '\''
+                )
+        })
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        // 1. Package token with hyphenated pin count (`lqfp-64`, `tsot-23-5`, `dip-8`).
+        if package_family(tok).is_some() {
+            if let Some(n) = package_token_pins(tok) {
+                push_pin(&mut pins, n);
+            } else if !tok.contains('-') {
+                // Glued trailing digits on non-numeric-outline packages (`lqfp64`, `qfn48`, `tssop16`).
+                let prefix_end = tok
+                    .find(|c: char| c.is_ascii_digit())
+                    .unwrap_or(tok.len());
+                let prefix = &tok[..prefix_end];
+                let suffix = &tok[prefix_end..];
+                if !matches!(
+                    prefix,
+                    "sot" | "tsot" | "to" | "sc" | "sod" | "do"
+                ) && let Some(n) = parse_pin_segment(suffix)
+                {
+                    push_pin(&mut pins, n);
+                }
+            }
+        }
+        // 2. Hyphenated `<N>-pin` / `<N>-lead` token (e.g. `48-pin`, `64-lead`).
+        if let Some(head) = tok
+            .strip_suffix("-pin")
+            .or_else(|| tok.strip_suffix("-pins"))
+            .or_else(|| tok.strip_suffix("-lead"))
+            .or_else(|| tok.strip_suffix("-leads"))
+        {
+            for part in head.split('/') {
+                if let Ok(n) = part.parse::<u32>() {
+                    push_pin(&mut pins, n);
+                }
+            }
+        }
+        // 3. Separate `<N> pins` / `<N>/<M> pins` / `<N> leads` phrase.
+        if matches!(tok.as_str(), "pin" | "pins" | "lead" | "leads")
+            && i > 0
+        {
+            for part in tokens[i - 1].split('/') {
+                if let Ok(n) = part.parse::<u32>() {
+                    push_pin(&mut pins, n);
+                }
+            }
+        }
+    }
+    (fam, pins)
+}
+
+/// Whether `concatenated` matches the requested canonical order code in
+/// `state.part` (case-insensitive, with Unicode hyphen normalization).
+fn matches_requested_order_code(part: &str, concatenated: &str) -> bool {
+    let want_last = normalize_hyphens(crate::part_number(part));
+    if want_last.eq_ignore_ascii_case(concatenated) {
+        return true;
+    }
+    let words: Vec<String> = part
+        .split_whitespace()
+        .map(normalize_hyphens)
+        .collect();
+    for start in 0..words.len() {
+        let suffix = words[start..].join(" ");
+        if suffix.eq_ignore_ascii_case(concatenated) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Early fail-fast admissibility check run immediately after step 1 (`pages` +
+/// `read`): proceeds normally if the cited ordering page prints the requested
+/// MPN verbatim (or hyphen-normalized) OR contains an ordering-information /
+/// ordering-scheme table; otherwise flags immediately so the author can revise
+/// the ordering page or stop early instead of failing at `part.publish`.
+pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrderingCheck {
+    let page = state.pages.ordering;
+    if page == 0 {
+        return EarlyOrderingCheck::Admissible;
+    }
+    let Some(raw) = page_raw_text(text, page) else {
+        return EarlyOrderingCheck::Admissible;
+    };
+    if !crate::searchable(&raw) {
+        return EarlyOrderingCheck::Admissible;
+    }
+    let pages = pages_of(text);
+    let Some(page_tok) = pages.iter().find(|p| p.page == page) else {
+        return EarlyOrderingCheck::Admissible;
+    };
+    if !number_decision(state, text, page).candidates.is_empty() {
+        return EarlyOrderingCheck::Admissible;
+    }
+    if page_has_ordering_scheme(page_tok) {
+        return EarlyOrderingCheck::Admissible;
+    }
+    EarlyOrderingCheck::Inadmissible {
+        page,
+        reason: format!(
+            "Neither \"{}\" nor an ordering-information/ordering-scheme table was found on cited ordering page {} of {}.",
+            state.part, page, state.pages.document
+        ),
+    }
+}
+
+/// Surface the early ordering-page admissibility card right after `read`,
+/// allowing the author to revise `pages.ordering` (`B7` style), stop early,
+/// or explicitly continue anyway.
+pub fn start_early_ordering_check(state: &mut State, page: u32, reason: String) -> Vec<Request> {
+    let decision = Decision {
+        id: "pages/ordering-admissibility".into(),
+        kind: crate::KIND_PAGES.into(),
+        question: crate::pins::cut(format!(
+            "{reason} Submit a corrected ordering page number (e.g. {{\"fields\":{{\"ordering\":\"124\"}}}}), stop now, or continue anyway?"
+        )),
+        candidates: vec![
+            Candidate {
+                value: "stop".into(),
+                title: crate::pins::cut(format!(
+                    "Stop now — order code and ordering scheme absent from page {page}"
+                )),
+                evidence: vec![on_page(state, page, "ordering page check", &reason)],
+            },
+            Candidate {
+                value: "continue".into(),
+                title: "Continue anyway — search the full datasheet at publish".into(),
+                evidence: vec![on_page(state, page, "ordering page check", &reason)],
+            },
+        ],
+        answer: None,
+        status: Status::Person,
+    };
+    state.asking = Some(decision);
+    ask(state, "pub-ordering-early", Phase::Reading)
+}
+
+/// Build the `part/number` decision card when the ordering page prints an
+/// ordering scheme rather than the full concatenated order code.
+fn scheme_number_decision(state: &State, scheme_page: u32) -> Decision {
+    let canonical = normalize_hyphens(crate::part_number(&state.part));
+    let note_prefix = if state.note.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", state.note)
+    };
+    Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "{note_prefix}\"{}\" is not printed verbatim on page {scheme_page}, which shows an ordering scheme. Submit `scheme.segments` (each segment `text` + verbatim `quote` from page {scheme_page}) to verify the composed order code.",
+            state.part
+        )),
+        candidates: vec![Candidate {
+            value: canonical.clone(),
+            title: crate::pins::cut(format!(
+                "{canonical} (compose from ordering scheme on page {scheme_page} with cited segments)"
+            )),
+            evidence: vec![on_page(
+                state,
+                scheme_page,
+                ORDERING_SCHEME_LOCATION,
+                "ordering scheme",
+            )],
+        }],
+        answer: None,
+        status: Status::Person,
+    }
 }
 
 /// How strongly a printed match on a page establishes MPN identity.
@@ -3271,6 +3725,54 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 )
             }
         }
+        "pub-verify-scheme" => {
+            let default_page = if state.ordering_scheme_page > 0 {
+                state.ordering_scheme_page
+            } else {
+                number_page(state)
+            };
+            let mut needed: Vec<u32> = vec![default_page];
+            if let Some(scheme) = &state.pending_scheme {
+                for seg in &scheme.segments {
+                    if seg.page > 0 && !needed.contains(&seg.page) {
+                        needed.push(seg.page);
+                    }
+                }
+            }
+            needed.sort_unstable();
+            let covered_by_name_text = !state.name_text.is_empty()
+                && needed.iter().all(|&p| p == 1 || p == number_page(state));
+            if covered_by_name_text {
+                Request::Data {
+                    id,
+                    file: state.name_text.clone(),
+                    want: vec!["/text".into()],
+                }
+            } else {
+                let pages_arg = needed
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                call(
+                    "assist.document_text",
+                    crate::text_map(&[
+                        ("document", state.pages.document.clone()),
+                        ("pages", pages_arg),
+                    ]),
+                    &["/text"],
+                    false,
+                )
+            }
+        }
+        "pub-ordering-early" => {
+            let decision = state.asking.clone()?;
+            Request::Decide {
+                id,
+                decision,
+                recommended: String::new(),
+            }
+        }
         "pub-maker-image" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -3905,6 +4407,14 @@ pub fn replied(
             }
             let page = state.number_page;
             let lines = lines_of(&text.text, page);
+            if state.ordering_scheme_page == 0
+                && pages_of(&text.text)
+                    .iter()
+                    .find(|p| p.page == page)
+                    .is_some_and(page_has_ordering_scheme)
+            {
+                state.ordering_scheme_page = page;
+            }
             let decision = number_decision(state, &text.text, page);
             match state.number_search {
                 // Following the ordering table: the number is taken where
@@ -3932,6 +4442,11 @@ pub fn replied(
                     // table): offer visual-review MPN confirmation so the Part
                     // is preserved for human confirmation rather than dropped.
                     if state.pages.ordering == 0 {
+                        if state.ordering_scheme_page > 0 {
+                            let scheme_dec =
+                                scheme_number_decision(state, state.ordering_scheme_page);
+                            return put(state, "pub-number", Phase::PartNumber, scheme_dec, "");
+                        }
                         if state.number_page_blind {
                             state.flag(
                                 "part.number.visual_only",
@@ -3965,6 +4480,11 @@ pub fn replied(
                         return ask(state, "pub-more", Phase::PartNumber);
                     }
                     if state.number_best[0] == 0 {
+                        if state.ordering_scheme_page > 0 {
+                            let scheme_dec =
+                                scheme_number_decision(state, state.ordering_scheme_page);
+                            return put(state, "pub-number", Phase::PartNumber, scheme_dec, "");
+                        }
                         if state.number_page_blind {
                             let first = number_page(state);
                             state.flag(
@@ -4468,8 +4988,284 @@ pub fn replied(
             let text: Text = decode!(state, view, "the engine's reply");
             verify_custom_mpn(state, &text.text)
         }
+        "pub-verify-scheme" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Text {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let text: Text = decode!(state, view, "the engine's reply");
+            verify_composed_scheme(state, &text.text)
+        }
         _ => Vec::new(),
     }
+}
+
+/// Strictly verify a composed order code derived from a printed ordering scheme:
+/// - At least 2 segments (and >= 2 non-separator segments), no empty segment text
+/// - Concatenation (with Unicode hyphen normalization) equals the exact requested
+///   canonical order code (and any explicitly submitted `value`)
+/// - Every cited page has genuine ordering-scheme context (never unrelated prose)
+/// - Every non-separator segment's `quote` appears verbatim on the cited page
+/// - Every non-separator segment's `text` appears as a printed code token inside `quote`
+/// - Any package family or pin count named in a segment quote does not contradict
+///   the drafted package or terminal count
+/// - Records `by: "composed_from_scheme"` and full `(segment, quote, page)` derivation provenance.
+fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
+    let submitted_value = normalize_hyphens(state.custom_mpn.trim());
+    let actor = core::mem::take(&mut state.custom_mpn_actor);
+    state.custom_mpn.clear();
+    let Some(scheme) = state.pending_scheme.take() else {
+        return ask(state, "pub-number", Phase::PartNumber);
+    };
+    let by = crate::respondent(&actor);
+    let default_page = if state.ordering_scheme_page > 0 {
+        state.ordering_scheme_page
+    } else {
+        number_page(state)
+    };
+    let reject = |state: &mut State, why: String| -> Vec<Request> {
+        state.note = crate::pins::cut(why);
+        if let Some(asked) = state.asking.as_mut() {
+            asked.question = crate::pins::cut(format!(
+                "Composed order code refused: {} Resubmit valid ordering-scheme segments.",
+                state.note
+            ));
+        }
+        ask(state, "pub-number", Phase::PartNumber)
+    };
+
+    if scheme.segments.len() < 2 {
+        return reject(
+            state,
+            "at least 2 ordering-scheme segments are required (a single unverified blob is not allowed).".into(),
+        );
+    }
+    let mut non_sep_count = 0usize;
+    let mut concatenated = String::new();
+    for seg in &scheme.segments {
+        let seg_text = normalize_hyphens(seg.text.trim());
+        if seg_text.is_empty() {
+            return reject(state, "each ordering-scheme segment must have non-empty `text`.".into());
+        }
+        if !is_literal_separator(&seg_text) {
+            non_sep_count += 1;
+        }
+        concatenated.push_str(&seg_text);
+    }
+    if non_sep_count < 2 {
+        return reject(
+            state,
+            "at least 2 non-separator ordering-scheme segments are required.".into(),
+        );
+    }
+    if !has_digit(&concatenated)
+        || is_density_token(&concatenated)
+        || package_family(&concatenated).is_some()
+    {
+        return reject(
+            state,
+            format!("\"{concatenated}\" is not a valid orderable part number."),
+        );
+    }
+    if !submitted_value.is_empty() && !submitted_value.eq_ignore_ascii_case(&concatenated) {
+        return reject(
+            state,
+            format!(
+                "concatenated segments \"{concatenated}\" do not equal submitted value \"{submitted_value}\"."
+            ),
+        );
+    }
+    if !matches_requested_order_code(&state.part, &concatenated) {
+        return reject(
+            state,
+            format!(
+                "concatenated segments \"{concatenated}\" do not equal the requested order code in \"{}\".",
+                state.part
+            ),
+        );
+    }
+
+    let pages = pages_of(text);
+    let drafted_pkg = drafted_package_family(state);
+    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
+    let mut derivation: Vec<SchemeDerivation> = Vec::new();
+    let mut evidence: Vec<Evidence> = Vec::new();
+    let mut seg_labels: Vec<String> = Vec::new();
+
+    for seg in &scheme.segments {
+        let seg_text = normalize_hyphens(seg.text.trim());
+        let seg_page = if seg.page > 0 { seg.page } else { default_page };
+        let Some(page_tok) = pages.iter().find(|p| p.page == seg_page) else {
+            return reject(
+                state,
+                format!("cited ordering-scheme page {seg_page} was not read."),
+            );
+        };
+        if !page_has_ordering_scheme(page_tok) {
+            return reject(
+                state,
+                format!(
+                    "page {seg_page} does not contain an ordering-information or ordering-scheme section; cannot compose order codes from unrelated prose."
+                ),
+            );
+        }
+        let Some(raw) = page_raw_text(text, seg_page) else {
+            return reject(
+                state,
+                format!("cited ordering-scheme page {seg_page} has no text."),
+            );
+        };
+        if is_literal_separator(&seg_text) {
+            if !seg.quote.trim().is_empty() {
+                if !quote_verbatim_on_page(&raw, &seg.quote) {
+                    return reject(
+                        state,
+                        format!(
+                            "separator quote \"{}\" is not printed verbatim on page {seg_page}.",
+                            seg.quote
+                        ),
+                    );
+                }
+                if !normalize_hyphens(&seg.quote).contains(&seg_text) {
+                    return reject(
+                        state,
+                        format!(
+                            "separator \"{seg_text}\" is not present in its quote \"{}\".",
+                            seg.quote
+                        ),
+                    );
+                }
+            } else if !normalize_hyphens(&raw).contains(&seg_text) {
+                return reject(
+                    state,
+                    format!(
+                        "separator \"{seg_text}\" does not appear on ordering-scheme page {seg_page}."
+                    ),
+                );
+            }
+            seg_labels.push(seg_text);
+            continue;
+        }
+        let quote_trim = seg.quote.trim();
+        if quote_trim.is_empty() {
+            return reject(
+                state,
+                format!("segment \"{seg_text}\" must cite a verbatim `quote` from page {seg_page}."),
+            );
+        }
+        if !quote_verbatim_on_page(&raw, quote_trim) {
+            return reject(
+                state,
+                format!(
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" is not printed verbatim on page {seg_page}."
+                ),
+            );
+        }
+        if !segment_token_in_quote(&seg_text, quote_trim) {
+            return reject(
+                state,
+                format!(
+                    "segment \"{seg_text}\" does not appear as a printed code token inside quote \"{quote_trim}\"."
+                ),
+            );
+        }
+        let (q_pkg, q_pins) = extract_quote_package_and_pins(quote_trim);
+        if let (Some(want_fam), Some(got_fam)) = (drafted_pkg, q_pkg)
+            && got_fam != want_fam
+        {
+            return reject(
+                state,
+                format!(
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" names package {got_fam}, contradicting drafted package {want_fam}."
+                ),
+            );
+        }
+        if let Some(want_pins) = drafted_pins
+            && !q_pins.is_empty()
+            && !q_pins.contains(&want_pins)
+        {
+            return reject(
+                state,
+                format!(
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" names {:?}-pin package, contradicting drafted {want_pins}-pin package.",
+                    q_pins
+                ),
+            );
+        }
+        derivation.push(SchemeDerivation {
+            segment: seg_text.clone(),
+            quote: quote_trim.to_string(),
+            page: seg_page,
+        });
+        evidence.push(on_page(
+            state,
+            seg_page,
+            &format!("ordering scheme segment \"{seg_text}\""),
+            quote_trim,
+        ));
+        seg_labels.push(seg_text);
+    }
+
+    let canonical = if !submitted_value.is_empty() {
+        submitted_value
+    } else {
+        concatenated
+    };
+    let deriv_summary = crate::pins::cut(
+        derivation
+            .iter()
+            .map(|d| format!("{}(p.{})", d.segment, d.page))
+            .collect::<Vec<_>>()
+            .join(" + "),
+    );
+    let asked = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "Which words of \"{}\" are the manufacturer's part number?",
+            state.part
+        )),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    let mut settled = decision(
+        &asked.id,
+        &asked.kind,
+        asked.question,
+        answer(
+            &canonical,
+            "composed_from_scheme",
+            crate::pins::cut(format!(
+                "Composed from printed ordering scheme on page {default_page} (submitted by {}): {} = {canonical}.",
+                crate::actor_phrase(by),
+                seg_labels.join(" + ")
+            )),
+            vec![verified("composed-from-scheme", true, &deriv_summary)],
+            Confidence::High,
+        ),
+        Status::Settled,
+    );
+    settled.candidates = asked.candidates;
+    settled.candidates.retain(|c| c.value != canonical);
+    settled.candidates.push(Candidate {
+        value: canonical.clone(),
+        title: crate::pins::cut(format!(
+            "{canonical}, composed from ordering scheme on page {default_page}"
+        )),
+        evidence,
+    });
+    state.mpn = canonical;
+    state.mpn_derivation = derivation;
+    state.mpn_source.clear();
+    state.note.clear();
+    let mut requests = vec![Request::Record {
+        decisions: vec![settled],
+    }];
+    requests.extend(ask(state, "pub-reread", Phase::Manufacturer));
+    requests
 }
 
 /// Strictly verify an exact printed order code submitted directly on `pub-number`
@@ -4560,16 +5356,149 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
 pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> Vec<Request> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct EarlyFields {
+        #[serde(default)]
+        ordering: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Chosen {
         #[serde(default)]
         value: String,
+        #[serde(default)]
+        scheme: Option<ComposedScheme>,
+        #[serde(default)]
+        segments: Vec<SchemeSegment>,
+        #[serde(default)]
+        fields: EarlyFields,
     }
     let chosen: Chosen = decode!(state, values, "the respondent's answer");
     let Some(asked) = state.asking.clone() else {
         return Vec::new();
     };
     let by = crate::respondent(actor);
+    if what == "pub-ordering-early" {
+        let raw_page = if !chosen.fields.ordering.trim().is_empty() {
+            chosen.fields.ordering.trim()
+        } else {
+            chosen.value.trim()
+        };
+        if raw_page.eq_ignore_ascii_case("stop") {
+            let mut settled = asked;
+            settled.answer = Some(answer(
+                "stop",
+                by,
+                format!(
+                    "Stopped early by {} after ordering-page admissibility check.",
+                    crate::actor_phrase(by)
+                ),
+                Vec::new(),
+                Confidence::High,
+            ));
+            settled.status = Status::Settled;
+            state.asking = None;
+            let mut requests = vec![Request::Record {
+                decisions: vec![settled],
+            }];
+            requests.extend(unpublished(
+                state,
+                &format!(
+                    "stopped early: neither \"{}\" nor an ordering scheme was found on page {}",
+                    state.part, state.pages.ordering
+                ),
+            ));
+            return requests;
+        }
+        if raw_page.eq_ignore_ascii_case("continue") {
+            let mut settled = asked;
+            settled.answer = Some(answer(
+                "continue",
+                by,
+                format!(
+                    "{} chose to continue despite missing order code / scheme on page {}.",
+                    crate::actor_phrase(by),
+                    state.pages.ordering
+                ),
+                Vec::new(),
+                Confidence::Low,
+            ));
+            settled.status = Status::Settled;
+            state.asking = None;
+            state.flag(
+                "ordering.early_admissibility",
+                None,
+                format!(
+                    "Cited ordering page {} did not show \"{}\" or an ordering scheme; continuing.",
+                    state.pages.ordering, state.part
+                ),
+            );
+            state.attempt = 1;
+            state.note.clear();
+            let mut requests = vec![Request::Record {
+                decisions: vec![settled],
+            }];
+            requests.extend(ask(state, "package", Phase::Package));
+            return requests;
+        }
+        let max_page = state
+            .sheets
+            .iter()
+            .find(|s| s.title == state.pages.document)
+            .or_else(|| state.sheets.first())
+            .map_or(0, |s| s.pages);
+        if let Ok(new_page) = raw_page.parse::<u32>()
+            && new_page > 0
+            && (max_page == 0 || new_page <= max_page)
+        {
+            state.pages.ordering = new_page;
+            state.page_revisions = state.page_revisions.saturating_add(1);
+            state.asking = None;
+            let revised = decision(
+                "pages/revise",
+                crate::KIND_PAGES,
+                format!(
+                    "Which page of {} holds the ordering information of {}?",
+                    state.pages.document, state.part
+                ),
+                answer(
+                    &new_page.to_string(),
+                    by,
+                    format!(
+                        "Ordering page revised by {} to page {} of {}.",
+                        crate::actor_phrase(by),
+                        new_page,
+                        state.pages.document
+                    ),
+                    vec![verified("page-in-document", true, "")],
+                    Confidence::Medium,
+                ),
+                Status::Settled,
+            );
+            let mut requests = vec![Request::Record {
+                decisions: vec![revised],
+            }];
+            requests.extend(ask(state, "read", Phase::Reading));
+            return requests;
+        }
+        return ask(state, "pub-ordering-early", Phase::Reading);
+    }
     let chosen_norm = normalize_hyphens(chosen.value.trim());
+    // Composed ordering-scheme submission on `pub-number` (either `scheme.segments`
+    // or top-level `segments`) always goes through strict scheme verification.
+    if what == "pub-number" {
+        let submitted_scheme = chosen.scheme.or_else(|| {
+            (!chosen.segments.is_empty()).then_some(ComposedScheme {
+                segments: chosen.segments,
+                pattern: String::new(),
+            })
+        });
+        if let Some(scheme) = submitted_scheme {
+            state.pending_scheme = Some(scheme);
+            state.custom_mpn = chosen_norm;
+            state.custom_mpn_actor = by.into();
+            return ask(state, "pub-verify-scheme", Phase::PartNumber);
+        }
+    }
     // Not one of the listed candidates: for `pub-number`, allow submitting an
     // exact printed order code and verify it strictly against the ordering page.
     let Some(taken) = asked
@@ -4589,6 +5518,17 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
         };
         return ask(state, what, phase);
     };
+    // An ordering-scheme placeholder candidate MUST NOT settle without verified
+    // `scheme.segments` provenance.
+    if what == "pub-number"
+        && taken
+            .evidence
+            .iter()
+            .all(|e| e.location == ORDERING_SCHEME_LOCATION)
+    {
+        state.note = "Composed order codes require `scheme.segments` citing each printed segment quote on the ordering page.".into();
+        return ask(state, "pub-number", Phase::PartNumber);
+    }
     // The folder: recorded once the write answers, with what it wrote; or
     // now, kept in this project.
     if what == "pub-folder" {
@@ -6289,6 +7229,477 @@ mod review_tests {
                 "refused custom MPN {bad:?} must re-open pub-number decision: {bad_reqs:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a1_composed_scheme_accepts_stm32_6n138_and_rt9080_with_derivation_provenance()
+    -> Result<(), String> {
+        // 1. 0489: STMicroelectronics STM32F072CBT6 (p. 124 ordering information scheme)
+        let stm32_p124 = page_text(
+            124,
+            "7 Ordering information scheme\n\
+             Example: STM32 F 072 C B T 6\n\
+             Device family\n\
+             STM32 = ARM-based 32-bit microcontroller\n\
+             Product type\n\
+             F = General-purpose\n\
+             Device subfamily\n\
+             072 = STM32F072xx\n\
+             Pin count\n\
+             C = 48/49 pins\n\
+             R = 64 pins\n\
+             Flash memory size\n\
+             8 = 64 Kbytes\n\
+             B = 128 Kbytes\n\
+             Package\n\
+             T = LQFP\n\
+             U = UFQFPN\n\
+             Temperature range\n\
+             6 = Industrial temperature range, -40 to 85 °C\n\
+             Packing\n\
+             TR = tape and reel\n\
+             xxx = programmed parts\n",
+        );
+        let mut st = crate::tests::started("STMicroelectronics STM32F072CBT6")?;
+        st.sheets = vec![crate::Sheet {
+            title: "stm32f072.pdf".into(),
+            pages: 128,
+        }];
+        st.pages.document = "stm32f072.pdf".into();
+        st.pages.ordering = 124;
+        st.code = "LQFP48".into();
+        st.terminals = 48;
+        let read_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            stm32_p124.as_str(),
+        )]));
+        // Step through pub-read: since p. 124 is an ordering scheme, it must NOT end unpublished
+        // with 0 Parts — it must open `pub-number` so composed segments can be submitted.
+        let mut reqs = replied(&mut st, "pub-read", "blob:p124".into(), &read_view, None, false);
+        // Follow any whole-doc search pages if still searching.
+        while st.phase == Phase::PartNumber
+            && st.open.iter().any(|o| o.what == "pub-more")
+        {
+            let empty_view = crate::json(&alloc::collections::BTreeMap::from([(
+                "/text",
+                page_text(st.number_page, "Unrelated page content without order code.\n").as_str(),
+            )]));
+            st.open.clear();
+            reqs = replied(&mut st, "pub-more", "blob:more".into(), &empty_view, None, false);
+        }
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.kind == KIND_NUMBER)),
+            "ordering-scheme page must open pub-number decision instead of aborting via number_none: {reqs:?}"
+        );
+        let scheme_answer = r#"{
+            "value": "STM32F072CBT6",
+            "scheme": {
+                "segments": [
+                    {"text": "STM32", "quote": "STM32 = ARM-based 32-bit microcontroller", "meaning": "Device family"},
+                    {"text": "F", "quote": "F = General-purpose", "meaning": "Product type"},
+                    {"text": "072", "quote": "072 = STM32F072xx", "meaning": "Subfamily"},
+                    {"text": "C", "quote": "C = 48/49 pins", "meaning": "Pin count"},
+                    {"text": "B", "quote": "B = 128 Kbytes", "meaning": "Flash size"},
+                    {"text": "T", "quote": "T = LQFP", "meaning": "Package"},
+                    {"text": "6", "quote": "6 = Industrial temperature range, -40 to 85 °C", "meaning": "Temperature"}
+                ]
+            }
+        }"#;
+        let verify_reqs = answered_by(&mut st, "pub-number", scheme_answer, "agent");
+        assert!(
+            st.open.iter().any(|o| o.what == "pub-verify-scheme"),
+            "scheme submission must trigger pub-verify-scheme verification: {verify_reqs:?}"
+        );
+        st.open.clear();
+        let settled_reqs = replied(
+            &mut st,
+            "pub-verify-scheme",
+            "blob:p124".into(),
+            &read_view,
+            None,
+            false,
+        );
+        assert_eq!(st.mpn, "STM32F072CBT6");
+        let rec = settled_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected recorded composed part.number decision: {settled_reqs:?}"))?;
+        let ans = rec.answer.as_ref().ok_or("expected answer on part.number")?;
+        assert_eq!(ans.value, "STM32F072CBT6");
+        assert_eq!(ans.by, "composed_from_scheme");
+        let cand = rec
+            .candidates
+            .iter()
+            .find(|c| c.value == "STM32F072CBT6")
+            .ok_or("expected composed candidate with derivation evidence")?;
+        assert!(
+            cand.evidence.len() >= 7,
+            "derivation provenance must record every segment (segment, quote, page): {:?}",
+            cand.evidence
+        );
+        assert!(cand.evidence.iter().all(|e| e.page == 124));
+
+        // 2. 0235: Broadcom 6N138-000E (p. 3 part number + option column)
+        let broadcom_p3 = page_text(
+            3,
+            "Ordering Information\n\
+             To order, choose a part number from the part number column and combine with the desired option from the option column to form an order entry.\n\
+             Part Number  Option  Package  Packing\n\
+             6N138 / 6N139  -000E (RoHS)  300 mil DIP-8  50 per tube\n",
+        );
+        let mut st2 = crate::tests::started("Broadcom 6N138-000E")?;
+        st2.pages.document = "6n138.pdf".into();
+        st2.pages.ordering = 3;
+        st2.code = "DIP-8".into();
+        st2.terminals = 8;
+        st2.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Confirm part number".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+        let broadcom_ans = r#"{
+            "value": "6N138-000E",
+            "segments": [
+                {"text": "6N138", "quote": "6N138 / 6N139"},
+                {"text": "-", "quote": ""},
+                {"text": "000E", "quote": "-000E (RoHS)"}
+            ]
+        }"#;
+        let _ = answered_by(&mut st2, "pub-number", broadcom_ans, "agent");
+        assert!(st2.open.iter().any(|o| o.what == "pub-verify-scheme"));
+        let b_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            broadcom_p3.as_str(),
+        )]));
+        let b_reqs = replied(&mut st2, "pub-verify-scheme", "blob:p3".into(), &b_view, None, false);
+        assert_eq!(st2.mpn, "6N138-000E");
+        assert!(
+            b_reqs.iter().any(|r| matches!(r, Request::Record { decisions } if decisions.iter().any(|d| d.answer.as_ref().is_some_and(|a| a.by == "composed_from_scheme")))),
+            "6N138-000E must record composed_from_scheme provenance: {b_reqs:?}"
+        );
+
+        // 3. 0292: Richtek RT9080-33GJ5 (p. 1 ordering key, including Unicode hyphen normalization)
+        let richtek_p1 = page_text(
+            1,
+            "Ordering Information\n\
+             RT9080-xxGJ5\n\
+             Package Type\n\
+             J5 : TSOT-23-5\n\
+             Lead Plating System\n\
+             G : Green (Halogen Free and Pb Free)\n\
+             Output Voltage\n\
+             33 : 3.3V\n",
+        );
+        let mut st3 = crate::tests::started("Richtek RT9080\u{2011}33GJ5")?;
+        st3.pages.document = "rt9080.pdf".into();
+        st3.pages.ordering = 1;
+        st3.code = "TSOT-23-5".into();
+        st3.terminals = 5;
+        st3.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Confirm part number".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+        let richtek_ans = r#"{
+            "value": "RT9080-33GJ5",
+            "segments": [
+                {"text": "RT9080", "quote": "RT9080-xxGJ5"},
+                {"text": "-", "quote": ""},
+                {"text": "33", "quote": "33 : 3.3V"},
+                {"text": "G", "quote": "G : Green (Halogen Free and Pb Free)"},
+                {"text": "J5", "quote": "J5 : TSOT-23-5"}
+            ]
+        }"#;
+        let _ = answered_by(&mut st3, "pub-number", richtek_ans, "agent");
+        assert!(st3.open.iter().any(|o| o.what == "pub-verify-scheme"));
+        let r_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            richtek_p1.as_str(),
+        )]));
+        let _ = replied(&mut st3, "pub-verify-scheme", "blob:p1".into(), &r_view, None, false);
+        assert_eq!(st3.mpn, "RT9080-33GJ5");
+        Ok(())
+    }
+
+    #[test]
+    fn a1_composed_scheme_strict_negative_controls() -> Result<(), String> {
+        let stm32_p124 = page_text(
+            124,
+            "7 Ordering information scheme\n\
+             STM32 = ARM-based 32-bit microcontroller\n\
+             F = General-purpose\n\
+             072 = STM32F072xx\n\
+             C = 48/49 pins\n\
+             R = 64 pins\n\
+             B = 128 Kbytes\n\
+             T = LQFP\n\
+             H = LQFP-64\n\
+             6 = Commercial and Industrial temperature range, -40 to 85 °C\n",
+        );
+        let prose_p5 = page_text(
+            5,
+            "2 Functional overview\n\
+             The STM32 F 072 C B T 6 core runs at 48 MHz with internal oscillators.\n\
+             It supports SPI, I2C, and USART interfaces.\n",
+        );
+        let run_case = |page_num: u32, page_txt: &str, payload: &str| -> Result<(State, Vec<Request>), String> {
+            let mut st = crate::tests::started("STMicroelectronics STM32F072CBT6")?;
+            st.pages.document = "stm32f072.pdf".into();
+            st.pages.ordering = page_num;
+            st.code = "LQFP48".into();
+            st.terminals = 48;
+            st.asking = Some(Decision {
+                id: "part/number".into(),
+                kind: KIND_NUMBER.into(),
+                question: "Confirm part number".into(),
+                candidates: Vec::new(),
+                answer: None,
+                status: Status::Person,
+            });
+            let _ = answered_by(&mut st, "pub-number", payload, "agent");
+            let view = crate::json(&alloc::collections::BTreeMap::from([("/text", page_txt)]));
+            let reqs = replied(&mut st, "pub-verify-scheme", "blob:p".into(), &view, None, false);
+            Ok((st, reqs))
+        };
+
+        // (a) Quote NOT printed on the page -> refused
+        let (st_a, reqs_a) = run_case(
+            124,
+            &stm32_p124,
+            r#"{"value":"STM32F072CBT6","segments":[
+                {"text":"STM32","quote":"STM32 = FABRICATED QUOTE NOT ON PAGE"},
+                {"text":"F","quote":"F = General-purpose"},
+                {"text":"072","quote":"072 = STM32F072xx"},
+                {"text":"C","quote":"C = 48/49 pins"},
+                {"text":"B","quote":"B = 128 Kbytes"},
+                {"text":"T","quote":"T = LQFP"},
+                {"text":"6","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"}
+            ]}"#,
+        )?;
+        assert!(st_a.mpn.is_empty(), "(a) unprinted quote must be refused");
+        assert!(reqs_a.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (b) Segment text NOT present as a printed code token in its quote ("C" inside "Commercial") -> refused
+        let (st_b, reqs_b) = run_case(
+            124,
+            &stm32_p124,
+            r#"{"value":"STM32F072CBT6","segments":[
+                {"text":"STM32","quote":"STM32 = ARM-based 32-bit microcontroller"},
+                {"text":"F","quote":"F = General-purpose"},
+                {"text":"072","quote":"072 = STM32F072xx"},
+                {"text":"C","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"},
+                {"text":"B","quote":"B = 128 Kbytes"},
+                {"text":"T","quote":"T = LQFP"},
+                {"text":"6","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"}
+            ]}"#,
+        )?;
+        assert!(st_b.mpn.is_empty(), "(b) segment text not a token in quote must be refused");
+        assert!(reqs_b.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (c) Concatenation != requested MPN -> refused
+        let (st_c, reqs_c) = run_case(
+            124,
+            &stm32_p124,
+            r#"{"value":"STM32F072C8T6","segments":[
+                {"text":"STM32","quote":"STM32 = ARM-based 32-bit microcontroller"},
+                {"text":"F","quote":"F = General-purpose"},
+                {"text":"072","quote":"072 = STM32F072xx"},
+                {"text":"C","quote":"C = 48/49 pins"},
+                {"text":"8","quote":"8 = 64 Kbytes"},
+                {"text":"T","quote":"T = LQFP"},
+                {"text":"6","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"}
+            ]}"#,
+        )?;
+        assert!(st_c.mpn.is_empty(), "(c) concatenation mismatch vs requested MPN must be refused");
+        assert!(reqs_c.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (d) Piecing characters together from unrelated non-ordering prose -> refused
+        let (st_d, reqs_d) = run_case(
+            5,
+            &prose_p5,
+            r#"{"value":"STM32F072CBT6","segments":[
+                {"text":"STM32","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"F","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"072","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"C","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"B","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"T","quote":"The STM32 F 072 C B T 6 core"},
+                {"text":"6","quote":"The STM32 F 072 C B T 6 core"}
+            ]}"#,
+        )?;
+        assert!(st_d.mpn.is_empty(), "(d) unrelated non-ordering prose must be refused");
+        assert!(reqs_d.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (e) Segment naming LQFP-64 while drafted package is 48-pin -> refused
+        let (st_e, reqs_e) = run_case(
+            124,
+            &stm32_p124,
+            r#"{"value":"STM32F072CBT6","segments":[
+                {"text":"STM32","quote":"STM32 = ARM-based 32-bit microcontroller"},
+                {"text":"F","quote":"F = General-purpose"},
+                {"text":"072","quote":"072 = STM32F072xx"},
+                {"text":"C","quote":"C = 48/49 pins"},
+                {"text":"B","quote":"B = 128 Kbytes"},
+                {"text":"T","quote":"H = LQFP-64"},
+                {"text":"6","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"}
+            ]}"#,
+        )?;
+        assert!(st_e.mpn.is_empty(), "(e) conflicting LQFP-64 segment for 48-pin draft must be refused");
+        assert!(reqs_e.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (e2) Explicit pin-count conflict even when segment token matches ("R = 64 pins" on 48-pin draft)
+        let mut st_e2 = crate::tests::started("STMicroelectronics STM32F072RBT6")?;
+        st_e2.pages.document = "stm32f072.pdf".into();
+        st_e2.pages.ordering = 124;
+        st_e2.code = "LQFP48".into();
+        st_e2.terminals = 48;
+        st_e2.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Confirm part number".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+        let _ = answered_by(
+            &mut st_e2,
+            "pub-number",
+            r#"{"value":"STM32F072RBT6","segments":[
+                {"text":"STM32","quote":"STM32 = ARM-based 32-bit microcontroller"},
+                {"text":"F","quote":"F = General-purpose"},
+                {"text":"072","quote":"072 = STM32F072xx"},
+                {"text":"R","quote":"R = 64 pins"},
+                {"text":"B","quote":"B = 128 Kbytes"},
+                {"text":"T","quote":"T = LQFP"},
+                {"text":"6","quote":"6 = Commercial and Industrial temperature range, -40 to 85 °C"}
+            ]}"#,
+            "agent",
+        );
+        let view124 = crate::json(&alloc::collections::BTreeMap::from([("/text", stm32_p124.as_str())]));
+        let reqs_e2 = replied(&mut st_e2, "pub-verify-scheme", "blob:p124".into(), &view124, None, false);
+        assert!(st_e2.mpn.is_empty(), "(e2) 64-pin scheme segment on 48-pin draft must be refused");
+        assert!(reqs_e2.iter().any(|r| matches!(r, Request::Decide { .. })));
+
+        // (f) Single-segment unverified blob -> refused
+        let (st_f, _) = run_case(
+            124,
+            &stm32_p124,
+            r#"{"value":"STM32F072CBT6","segments":[{"text":"STM32F072CBT6","quote":"7 Ordering information scheme"}]}"#,
+        )?;
+        assert!(st_f.mpn.is_empty(), "(f) single-segment blob must be refused");
+
+        Ok(())
+    }
+
+    #[test]
+    fn a1_early_admissibility_flags_absent_non_scheme_ordering_page() -> Result<(), String> {
+        // Negative/fail-fast: cited ordering page 50 is unrelated electrical prose with NEITHER
+        // the requested MPN NOR an ordering-scheme table -> must surface immediate early card
+        // right after "read" instead of proceeding into Phase::Package!
+        let mut st = crate::tests::started("STMicroelectronics STM32F072CBT6")?;
+        st.sheets = vec![crate::Sheet {
+            title: "stm32f072.pdf".into(),
+            pages: 128,
+        }];
+        st.pages = crate::Pages {
+            document: "stm32f072.pdf".into(),
+            pin_table: 34,
+            drawing: 115,
+            ordering: 50,
+            ..Default::default()
+        };
+        st.open.clear();
+        let entry = crate::open(&mut st, "read", 0);
+        let unrelated_p50 = page_text(
+            50,
+            "6.3 Electrical characteristics\n\
+             All voltages are referenced to VSS unless otherwise specified.\n\
+             Typical values are measured at TA = 25 C and VDD = 3.3 V.\n",
+        );
+        let view = crate::json(&alloc::collections::BTreeMap::from([("/text", unrelated_p50.as_str())]));
+        let (st_after, reqs) = crate::step(
+            Some(st),
+            sparksmith_generator_sdk::step::wire::Event::Reply {
+                id: entry.id,
+                handle: "blob:read".into(),
+                view,
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert_ne!(
+            st_after.phase,
+            Phase::Package,
+            "absent/non-scheme ordering page must NOT silently proceed into Package phase"
+        );
+        let early_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Decide { id, decision, recommended }
+                    if decision.id == "pages/ordering-admissibility" && recommended.is_empty() =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected immediate early admissibility card: {reqs:?}"))?;
+
+        // Revising ordering page to p. 124 (real ordering scheme) re-reads and proceeds cleanly!
+        let (st_rev, rev_reqs) = crate::step(
+            Some(st_after),
+            sparksmith_generator_sdk::step::wire::Event::Answer {
+                id: early_id,
+                action: "choose".into(),
+                values: r#"{"fields":{"ordering":"124"}}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert_eq!(st_rev.pages.ordering, 124);
+        let read2_id = rev_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text" && params.contains("124") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected re-read with revised ordering page 124: {rev_reqs:?}"))?;
+
+        let scheme_p124 = page_text(
+            124,
+            "7 Ordering information scheme\n\
+             STM32 = ARM-based 32-bit microcontroller\n\
+             C = 48/49 pins\n\
+             T = LQFP\n\
+             6 = Industrial temperature range, -40 to 85 C\n",
+        );
+        let view124 = crate::json(&alloc::collections::BTreeMap::from([("/text", scheme_p124.as_str())]));
+        let (st_ok, ok_reqs) = crate::step(
+            Some(st_rev),
+            sparksmith_generator_sdk::step::wire::Event::Reply {
+                id: read2_id,
+                handle: "blob:read2".into(),
+                view: view124,
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert_eq!(st_ok.phase, Phase::Package, "valid ordering-scheme page must proceed to Package");
+        assert!(ok_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
         Ok(())
     }
 }
