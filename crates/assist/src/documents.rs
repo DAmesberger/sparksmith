@@ -15,6 +15,7 @@
 //! session is a window's renders a page on the run's thread first
 //! ([`PageRenderer`]), so the window never waits for it.
 pub mod page_map;
+mod symbol_pua;
 
 pub use page_map::{DocumentProvenance, PageMap, PageMapError, PinnedPageMap, sha256_hex};
 
@@ -270,23 +271,55 @@ fn isolated<T: Send + 'static>(
     }
 }
 
-/// Layout-aware `pdf_extract::OutputDev` that checks horizontal gaps and
-/// baseline jumps on **every** character (not only at `begin_word` boundaries),
-/// preventing table columns separated by `Tc` character spacing, `TJ` offsets,
-/// `Td`/`Tm` moves, or non-standard CTMs from fusing adjacent numbers/cells.
+/// One contiguous text run sharing a baseline direction `(ux, uy)` in upright
+/// viewer coordinates.
+struct TextSpan {
+    text: String,
+    ux: f64,
+    uy: f64,
+    first_x: f64,
+    first_y: f64,
+    first_glyph_w: f64,
+    first_fs: f64,
+    last_x: f64,
+    last_y: f64,
+    last_glyph_w: f64,
+    last_fs: f64,
+    along_start: f64,
+    along_end: f64,
+    perp: f64,
+    max_fs: f64,
+    starts_with_space: bool,
+    ends_with_space: bool,
+}
+
+/// Layout-aware `pdf_extract::OutputDev` that:
+/// - honors PDF page `/Rotate` (`90`/`180`/`270`) into upright viewer space,
+/// - groups characters along each run's own rotated baseline vector `(ux, uy)`
+///   so vertical pin labels (`PD3`) and sideways tables stay intact,
+/// - checks horizontal gaps and baseline jumps on **every** character so
+///   adjacent table columns separated by `Tc`, `TJ`, `Td`/`Tm`, or CTM shifts
+///   never fuse,
+/// - rejoins wrapped left-column table cells split across vertically centered
+///   sibling columns, and
+/// - maps Symbol-font PUA codepoints (`U+F020..=U+F0FF`) to real Unicode.
 struct LayoutTextOutput {
     out: String,
-    flip_ctm: pdf_extract::Transform,
-    has_prev: bool,
-    last_x_start: f64,
-    last_end: f64,
-    last_y: f64,
-    last_font_size: f64,
-    last_was_space: bool,
+    rotation_deg: i32,
+    page_ctm: pdf_extract::Transform,
+    spans: Vec<TextSpan>,
 }
 
 /// Minimum horizontal gap (as a fraction of em size) that inserts a space.
 const WORD_GAP_RATIO: f64 = 0.18;
+
+/// Minimum baseline-direction gap (as a fraction of em size) that starts a
+/// separate layout span (distinguishing table columns from intra-cell words).
+const SPAN_GAP_RATIO: f64 = 1.5;
+
+/// Minimum dot product between two unit baseline vectors to consider them
+/// identically oriented (`cos(25°) ≈ 0.906`).
+const SAME_ORIENT_DOT: f64 = 0.9;
 
 /// Minimum vertical baseline gap (as a fraction of em size) that inserts a
 /// blank line (paragraph / table-row break). Tighter vertical jumps — such as
@@ -360,21 +393,196 @@ fn fallback_glyph_width(ch: &str) -> f64 {
     total.clamp(0.0, 2.0)
 }
 
+fn unit_baseline(bx: f64, by: f64) -> (f64, f64) {
+    let len = bx.hypot(by);
+    if !len.is_finite() || len <= 1e-9 {
+        return (1.0, 0.0);
+    }
+    let ux = bx / len;
+    let uy = by / len;
+    // Snap near-cardinal orientations (within ~1.8°) so 0°/90°/180°/270°
+    // runs have exact axis-aligned baselines without floating-point drift.
+    if ux.abs() > 0.9995 {
+        (ux.signum(), 0.0)
+    } else if uy.abs() > 0.9995 {
+        (0.0, uy.signum())
+    } else {
+        (ux, uy)
+    }
+}
+
+/// Build the affine transform mapping PDF user space into upright top-down
+/// viewer coordinates for a page with `/Rotate` = `rotation_deg`.
+fn page_viewer_ctm(media_box: &pdf_extract::MediaBox, rotation_deg: i32) -> pdf_extract::Transform {
+    match rotation_deg.rem_euclid(360) {
+        90 => pdf_extract::Transform::row_major(
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            -media_box.lly,
+            -media_box.llx,
+        ),
+        180 => pdf_extract::Transform::row_major(
+            -1.0,
+            0.0,
+            0.0,
+            1.0,
+            media_box.urx,
+            -media_box.lly,
+        ),
+        270 => pdf_extract::Transform::row_major(
+            0.0,
+            -1.0,
+            -1.0,
+            0.0,
+            media_box.ury,
+            media_box.urx,
+        ),
+        _ => pdf_extract::Transform::row_major(
+            1.0,
+            0.0,
+            0.0,
+            -1.0,
+            -media_box.llx,
+            media_box.ury,
+        ),
+    }
+}
+
+/// Rejoin wrapped multi-line table cells whose continuation line appears after
+/// vertically-centered sibling columns in the PDF content stream (for example
+/// `INVERTING` at `y`, `2 I Inverting signal input` at `y + 0.56*fs`, `INPUT`
+/// at `y + 1.12*fs`).
+fn reorder_wrapped_cells(spans: &mut [TextSpan]) {
+    let mut i = 0;
+    while i + 2 < spans.len() {
+        if spans[i].text.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let max_j = (i + 13).min(spans.len());
+        for j in (i + 2)..max_j {
+            if spans[j].text.trim().is_empty() {
+                continue;
+            }
+            let same_orient =
+                spans[i].ux * spans[j].ux + spans[i].uy * spans[j].uy >= SAME_ORIENT_DOT;
+            if !same_orient {
+                break;
+            }
+            let ref_fs = spans[i].max_fs.max(spans[j].max_fs).max(1.0);
+            let dy = spans[j].perp - spans[i].perp;
+            if dy < ref_fs * 0.7 || dy > ref_fs * 1.8 {
+                continue;
+            }
+            let col_aligned = (spans[j].along_start - spans[i].along_start).abs() <= ref_fs * 1.5
+                || (spans[j].along_start <= spans[i].along_end
+                    && spans[i].along_start <= spans[j].along_end);
+            if !col_aligned {
+                continue;
+            }
+            let col_right = spans[i].along_end.max(spans[j].along_end);
+            let intervening_ok = spans[(i + 1)..j].iter().all(|mid| {
+                let mid_orient =
+                    spans[i].ux * mid.ux + spans[i].uy * mid.uy >= SAME_ORIENT_DOT;
+                let mid_fs = ref_fs.max(mid.max_fs);
+                mid_orient
+                    && mid.along_start > col_right + mid_fs * 0.5
+                    && mid.perp > spans[i].perp + mid_fs * 0.25
+                    && mid.perp < spans[j].perp - mid_fs * 0.25
+            });
+            if !intervening_ok {
+                continue;
+            }
+            let next_is_sibling = spans.get(j + 1).is_some_and(|next| {
+                let next_orient =
+                    spans[j].ux * next.ux + spans[j].uy * next.uy >= SAME_ORIENT_DOT;
+                next_orient && (next.perp - spans[j].perp).abs() <= ref_fs * 0.4
+            });
+            if next_is_sibling {
+                continue;
+            }
+            spans[(i + 1)..=j].rotate_right(1);
+            break;
+        }
+        i += 1;
+    }
+}
+
 impl LayoutTextOutput {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_rotation(0)
+    }
+
+    fn with_rotation(rotation_deg: i32) -> Self {
         Self {
             out: String::new(),
-            flip_ctm: pdf_extract::Transform::identity(),
-            has_prev: false,
-            last_x_start: 0.0,
-            last_end: 0.0,
-            last_y: 0.0,
-            last_font_size: 10.0,
-            last_was_space: false,
+            rotation_deg: match rotation_deg.rem_euclid(360) {
+                90 => 90,
+                180 => 180,
+                270 => 270,
+                _ => 0,
+            },
+            page_ctm: pdf_extract::Transform::identity(),
+            spans: Vec::new(),
         }
     }
 
-    fn finish(self) -> String {
+    fn flush_spans(&mut self) {
+        if self.spans.is_empty() {
+            return;
+        }
+        reorder_wrapped_cells(&mut self.spans);
+        let mut prev: Option<&TextSpan> = None;
+        for span in &self.spans {
+            if let Some(prev) = prev {
+                let ref_fs = span.first_fs.max(prev.last_fs).max(1.0);
+                let same_orient = span.ux * prev.ux + span.uy * prev.uy >= SAME_ORIENT_DOT;
+                if !same_orient {
+                    let prev_end_x = prev.last_x + prev.last_glyph_w * prev.ux;
+                    let prev_end_y = prev.last_y + prev.last_glyph_w * prev.uy;
+                    let dist = (span.first_x - prev_end_x).hypot(span.first_y - prev_end_y);
+                    if dist > ref_fs * PARAGRAPH_GAP_RATIO {
+                        self.out.push_str("\n\n");
+                    } else {
+                        self.out.push('\n');
+                    }
+                } else {
+                    let dx = span.first_x - prev.last_x;
+                    let dy = span.first_y - prev.last_y;
+                    let step_along = dx * span.ux + dy * span.uy;
+                    let d_perp = (-dx * span.uy + dy * span.ux).abs();
+                    let gap = step_along - prev.last_glyph_w;
+                    let mut broke_line = false;
+                    if d_perp > ref_fs * PARAGRAPH_GAP_RATIO {
+                        self.out.push_str("\n\n");
+                        broke_line = true;
+                    } else if d_perp > ref_fs * 0.5
+                        && (step_along < prev.last_glyph_w || d_perp > ref_fs * 0.8)
+                    {
+                        self.out.push('\n');
+                        broke_line = true;
+                    }
+                    if !broke_line
+                        && !span.starts_with_space
+                        && !prev.ends_with_space
+                        && (gap > ref_fs * WORD_GAP_RATIO
+                            || step_along + span.first_glyph_w < -ref_fs * 0.5)
+                    {
+                        self.out.push(' ');
+                    }
+                }
+            }
+            self.out.push_str(&span.text);
+            prev = Some(span);
+        }
+        self.spans.clear();
+    }
+
+    fn finish(mut self) -> String {
+        self.flush_spans();
         self.out
     }
 }
@@ -386,20 +594,13 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
         media_box: &pdf_extract::MediaBox,
         _art_box: Option<(f64, f64, f64, f64)>,
     ) -> std::result::Result<(), pdf_extract::OutputError> {
-        self.flip_ctm = pdf_extract::Transform::row_major(
-            1.0,
-            0.0,
-            0.0,
-            -1.0,
-            0.0,
-            media_box.ury - media_box.lly,
-        );
-        self.has_prev = false;
-        self.last_was_space = false;
+        self.flush_spans();
+        self.page_ctm = page_viewer_ctm(media_box, self.rotation_deg);
         Ok(())
     }
 
     fn end_page(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.flush_spans();
         Ok(())
     }
 
@@ -414,8 +615,10 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
         if ch.is_empty() {
             return Ok(());
         }
-        let position = trm.post_transform(&self.flip_ctm);
+        let mapped = symbol_pua::map_symbol_pua(ch);
+        let position = trm.post_transform(&self.page_ctm);
         let (x, y) = (position.m31, position.m32);
+        let (ux, uy) = unit_baseline(position.m11, position.m12);
         let sx = trm.m11.hypot(trm.m12);
         let sy = trm.m21.hypot(trm.m22);
         let scale = if sx > 0.0 && sy > 0.0 {
@@ -427,42 +630,63 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
         let effective_w = if width.is_finite() && width > 0.0 {
             width.min(2.0)
         } else {
-            fallback_glyph_width(ch)
+            fallback_glyph_width(&mapped)
         };
         let advance_scale = if sx > 0.0 { sx } else { scale };
         let glyph_w = effective_w * font_size.abs() * advance_scale;
-        let is_space = ch.chars().all(char::is_whitespace);
+        let is_space = mapped.chars().all(char::is_whitespace);
+        let along = x * ux + y * uy;
+        let perp = -x * uy + y * ux;
 
-        if self.has_prev {
-            let ref_fs = fs.max(self.last_font_size).max(1.0);
-            let dy = (y - self.last_y).abs();
-            let mut broke_line = false;
-            if dy > ref_fs * PARAGRAPH_GAP_RATIO {
-                self.out.push_str("\n\n");
-                broke_line = true;
-            } else if dy > ref_fs * 0.5 && (x < self.last_end || dy > ref_fs * 0.8) {
-                self.out.push('\n');
-                broke_line = true;
-            }
-
-            if !broke_line && !is_space && !self.last_was_space {
-                let gap = x - self.last_end;
-                if gap > ref_fs * WORD_GAP_RATIO || x + glyph_w < self.last_x_start - ref_fs * 0.5 {
-                    // Single space separates both words and table columns (as
-                    // well as out-of-order same-line spans) without turning
-                    // two-column headers like "Device Code" into double spaces.
-                    self.out.push(' ');
+        if let Some(span) = self.spans.last_mut() {
+            let same_orient = ux * span.ux + uy * span.uy >= SAME_ORIENT_DOT;
+            if same_orient {
+                let ref_fs = fs.max(span.last_fs).max(1.0);
+                let dx = x - span.last_x;
+                let dy = y - span.last_y;
+                let step_along = dx * ux + dy * uy;
+                let d_perp = (-dx * uy + dy * ux).abs();
+                let gap = step_along - span.last_glyph_w;
+                if d_perp <= ref_fs * 0.5
+                    && gap <= ref_fs * SPAN_GAP_RATIO
+                    && step_along + glyph_w >= -ref_fs * 0.5
+                {
+                    if !is_space && !span.ends_with_space && gap > ref_fs * WORD_GAP_RATIO {
+                        span.text.push(' ');
+                    }
+                    span.text.push_str(&mapped);
+                    span.last_x = x;
+                    span.last_y = y;
+                    span.last_glyph_w = glyph_w;
+                    span.last_fs = fs;
+                    span.along_start = span.along_start.min(along);
+                    span.along_end = span.along_end.max(along + glyph_w);
+                    span.max_fs = span.max_fs.max(fs);
+                    span.ends_with_space = is_space;
+                    return Ok(());
                 }
             }
         }
 
-        self.out.push_str(ch);
-        self.has_prev = true;
-        self.last_x_start = x;
-        self.last_end = x + glyph_w;
-        self.last_y = y;
-        self.last_font_size = fs;
-        self.last_was_space = is_space;
+        self.spans.push(TextSpan {
+            text: mapped.into_owned(),
+            ux,
+            uy,
+            first_x: x,
+            first_y: y,
+            first_glyph_w: glyph_w,
+            first_fs: fs,
+            last_x: x,
+            last_y: y,
+            last_glyph_w: glyph_w,
+            last_fs: fs,
+            along_start: along,
+            along_end: along + glyph_w,
+            perp,
+            max_fs: fs,
+            starts_with_space: is_space,
+            ends_with_space: is_space,
+        });
         Ok(())
     }
 
@@ -479,28 +703,101 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
     }
 }
 
-fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
-    let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|e| e.to_string())?;
-    if doc.is_encrypted() {
-        doc.decrypt("").map_err(|e| e.to_string())?;
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_owned()
     }
-    let page_numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
-    if page_numbers.is_empty() {
+}
+
+/// Run a third-party PDF extraction closure inside `catch_unwind`, converting
+/// any panic into a clean `Err` message rather than unwinding.
+fn catch_pdf_panic<T>(
+    context: &str,
+    f: impl FnOnce() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => Err(format!(
+            "{context}: PDF reader panicked ({})",
+            panic_payload_message(payload)
+        )),
+    }
+}
+
+/// Read the inheritable `/Rotate` degree value (`0`, `90`, `180`, or `270`)
+/// from a PDF page dictionary or its ancestor `/Pages` tree.
+fn page_rotation_degrees(doc: &pdf_extract::Document, page_id: pdf_extract::ObjectId) -> i32 {
+    let mut current = Some(page_id);
+    for _ in 0..32 {
+        let Some(id) = current else {
+            break;
+        };
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(obj) = dict.get(b"Rotate") {
+            let resolved = match obj {
+                pdf_extract::Object::Reference(r) => doc.get_object(*r).ok(),
+                other => Some(other),
+            };
+            if let Some(deg) = resolved.and_then(|o| match o {
+                pdf_extract::Object::Integer(i) => Some(*i),
+                pdf_extract::Object::Real(f) if f.is_finite() => Some(f.round() as i64),
+                _ => None,
+            }) {
+                return match deg.rem_euclid(360) {
+                    90 => 90,
+                    180 => 180,
+                    270 => 270,
+                    _ => 0,
+                };
+            }
+        }
+        current = dict.get(b"Parent").and_then(|p| p.as_reference()).ok();
+    }
+    0
+}
+
+fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let doc = catch_pdf_panic("loading PDF", || {
+        let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|e| e.to_string())?;
+        if doc.is_encrypted() {
+            doc.decrypt("").map_err(|e| e.to_string())?;
+        }
+        Ok(doc)
+    })?;
+    let page_entries: Vec<(u32, pdf_extract::ObjectId)> = catch_pdf_panic("listing pages", || {
+        Ok(doc.get_pages().into_iter().collect())
+    })?;
+    if page_entries.is_empty() {
         return Err("the PDF contains no pages".into());
     }
-    let mut pages = Vec::with_capacity(page_numbers.len());
+    let mut pages = Vec::with_capacity(page_entries.len());
     let mut first_err: Option<String> = None;
     let mut any_ok = false;
-    for page_num in page_numbers {
-        let mut output = LayoutTextOutput::new();
-        match pdf_extract::output_doc_page(&doc, &mut output, page_num) {
-            Ok(()) => {
+    for (page_num, page_id) in page_entries {
+        let rotation_deg = catch_pdf_panic(&format!("page {page_num} metadata"), || {
+            Ok(page_rotation_degrees(&doc, page_id))
+        })
+        .unwrap_or(0);
+        let page_result = catch_pdf_panic(&format!("page {page_num}"), || {
+            let mut output = LayoutTextOutput::with_rotation(rotation_deg);
+            pdf_extract::output_doc_page(&doc, &mut output, page_num)
+                .map_err(|e| e.to_string())?;
+            Ok(output.finish())
+        });
+        match page_result {
+            Ok(text) => {
                 any_ok = true;
-                pages.push(output.finish());
+                pages.push(text);
             }
             Err(err) => {
                 if first_err.is_none() {
-                    first_err = Some(err.to_string());
+                    first_err = Some(err);
                 }
                 pages.push(String::new());
             }
@@ -550,6 +847,7 @@ pub fn sparse_pages_in_text(text: &str) -> Vec<u32> {
 }
 
 fn tidy(page: &str) -> String {
+    let page = symbol_pua::map_symbol_pua(page);
     let mut out = String::with_capacity(page.len());
     let mut blank_lines = 0;
     for line in page.lines() {
@@ -2101,6 +2399,364 @@ ET";
                 .any(|p| p.contains("Ambient\nTemperature -40 85 C")),
             "wrapped 2-line label at 1.55*fs gap was split across a blank line:\n{text}"
         );
+        Ok(())
+    }
+
+    /// Build a multi-page valid PDF with custom streams and an optional `/Rotate`
+    /// entry either on each `/Page` dict or inherited from `/Pages`.
+    fn raw_stream_pdf_with_rotate(
+        streams: &[&str],
+        page_rotate: Option<i32>,
+        pages_rotate: Option<i32>,
+    ) -> Vec<u8> {
+        let mut objects: Vec<String> = Vec::new();
+        let n = streams.len();
+        let kids: Vec<String> = (0..n).map(|k| format!("{} 0 R", 4 + 2 * k)).collect();
+        objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+        let pages_rot = pages_rotate
+            .map(|r| format!(" /Rotate {r}"))
+            .unwrap_or_default();
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{}] /Count {n}{pages_rot} >>",
+            kids.join(" ")
+        ));
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        let page_rot = page_rotate
+            .map(|r| format!(" /Rotate {r}"))
+            .unwrap_or_default();
+        for (k, stream) in streams.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]{page_rot} /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>",
+                5 + 2 * k
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (k, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", k + 1).as_bytes());
+        }
+        let xref = out.len();
+        let count = objects.len() + 1;
+        out.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn vertical_rotated_pin_label_reassembles_intact() -> Result<()> {
+        use pdf_extract::OutputDev as _;
+
+        let media_box = pdf_extract::MediaBox {
+            llx: 0.0,
+            lly: 0.0,
+            urx: 612.0,
+            ury: 792.0,
+        };
+        let mut out = LayoutTextOutput::new();
+        out.begin_page(1, &media_box, None)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+
+        // Emit a 90-degree CCW rotated vertical pin label "(TXD1 / INT3) PD3"
+        // at x = 200, then adjacent vertical pin label "(INT5 / AIN3) PD4"
+        // at x = 212 (matching ATmega16U2/ATmega32U4 QFN/TQFP diagrams).
+        let emit_vertical = |out: &mut LayoutTextOutput, x: f64, y_start: f64, label: &str| -> Result<()> {
+            let fs = 7.0;
+            let mut y = y_start;
+            out.begin_word()
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            for c in label.chars() {
+                let mut buf = [0u8; 4];
+                let s = c.encode_utf8(&mut buf);
+                // 90-degree CCW rotation in PDF space: baseline goes along +Y.
+                let trm = pdf_extract::Transform::row_major(0.0, fs, -fs, 0.0, x, y);
+                let w = if c == ' ' { 0.28 } else { 0.62 };
+                out.output_character(&trm, w, 0.0, 1.0, s)
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                y += w * fs;
+            }
+            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
+            Ok(())
+        };
+
+        emit_vertical(&mut out, 200.0, 300.0, "(TXD1 / INT3) PD3")?;
+        emit_vertical(&mut out, 212.0, 300.0, "(INT5 / AIN3) PD4")?;
+
+        // Followed by a normal horizontal pin label on the right side of the package.
+        let mut hx = 280.0;
+        for c in "PB3 (PDO / MISO)".chars() {
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            let trm = pdf_extract::Transform::row_major(7.0, 0.0, 0.0, 7.0, hx, 474.0);
+            let w = if c == ' ' { 0.28 } else { 0.62 };
+            out.output_character(&trm, w, 0.0, 1.0, s)
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            hx += w * 7.0;
+        }
+
+        let text = tidy(&out.finish());
+        assert!(
+            text.contains("(TXD1 / INT3) PD3") && !text.contains("P\nD\n3"),
+            "vertical rotated pin label PD3 was fragmented:\n{text}"
+        );
+        assert!(
+            text.contains("(INT5 / AIN3) PD4") && !text.contains("P\nD\n4"),
+            "vertical rotated pin label PD4 was fragmented:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.contains("PD3") && !l.contains("PD4")),
+            "adjacent vertical pin labels fused onto one line:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.contains("PB3 (PDO / MISO)") && !l.contains("PD4")),
+            "horizontal label fused with vertical label:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn page_rotate_270_reads_upright_without_fragmentation() -> Result<()> {
+        // Page has /Rotate 270 (90 deg CCW for viewer). Text meant to appear
+        // horizontally left-to-right in the viewer is written vertically
+        // downward in PDF user space (`0 -1 1 0 x y Tm`).
+        let stream = "\
+BT /F1 8 Tf \
+0 -1 1 0 540 720 Tm (Pin) Tj \
+0 -1 1 0 540 670 Tm (Signal) Tj \
+0 -1 1 0 540 600 Tm (Sequence) Tj \
+0 -1 1 0 524 720 Tm (A1) Tj \
+0 -1 1 0 524 670 Tm (GND) Tj \
+0 -1 1 0 524 600 Tm (First) Tj \
+0 -1 1 0 508 720 Tm (A4) Tj \
+0 -1 1 0 508 670 Tm (VBUS) Tj \
+0 -1 1 0 508 600 Tm (First) Tj \
+ET";
+        for (label, pdf) in [
+            ("page_dict", raw_stream_pdf_with_rotate(&[stream], Some(270), None)),
+            ("inherited", raw_stream_pdf_with_rotate(&[stream], None, Some(270))),
+        ] {
+            let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+            assert_eq!(pages.len(), 1, "{label}");
+            let text = &pages[0];
+            assert!(
+                text.lines().any(|l| l.trim() == "Pin Signal Sequence"),
+                "{label}: rotated header fragmented:\n{text}"
+            );
+            assert!(
+                text.lines().any(|l| l.trim() == "A1 GND First"),
+                "{label}: rotated row A1 fragmented:\n{text}"
+            );
+            assert!(
+                text.lines().any(|l| l.trim() == "A4 VBUS First"),
+                "{label}: rotated row A4 fragmented:\n{text}"
+            );
+            assert!(
+                !text.contains("G\nN\nD") && !text.contains("V\nB\nU\nS"),
+                "{label}: vertical character split remained:\n{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sideways_90_degree_table_rows_stay_intact() -> Result<()> {
+        // Portrait page (/Rotate 0) containing a sideways landscape table
+        // rotated 90 deg CCW (`0 1 -1 0 x y Tm`), matching ESP32 Table 2-1.
+        let stream = "\
+BT /F1 8 Tf \
+0 1 -1 0 120 100 Tm (Name) Tj \
+0 1 -1 0 120 180 Tm (No.) Tj \
+0 1 -1 0 120 220 Tm (Type) Tj \
+0 1 -1 0 120 270 Tm (Function) Tj \
+0 1 -1 0 136 100 Tm (VDDA) Tj \
+0 1 -1 0 136 180 Tm (1) Tj \
+0 1 -1 0 136 220 Tm (P) Tj \
+0 1 -1 0 136 270 Tm (Analog power) Tj \
+0 1 -1 0 152 100 Tm (LNA_IN) Tj \
+0 1 -1 0 152 180 Tm (2) Tj \
+0 1 -1 0 152 220 Tm (I/O) Tj \
+0 1 -1 0 152 270 Tm (RF input) Tj \
+ET";
+        let pdf = raw_stream_pdf(&[stream]);
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        let text = &pages[0];
+        assert!(
+            text.lines().any(|l| l.trim() == "Name No. Type Function"),
+            "sideways header broken:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "VDDA 1 P Analog power"),
+            "sideways row 1 broken:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "LNA_IN 2 I/O RF input"),
+            "sideways row 2 broken:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_table_cell_with_centered_columns_stays_contiguous() -> Result<()> {
+        // Matches TI LM741CN/NOPB p. 3: left column wraps across two baselines
+        // (y = 494 and y = 485) while pin number, I/O, and description sit
+        // vertically centered between them (y = 489.5).
+        let stream = "\
+BT /F1 8 Tf \
+1 0 0 1 57 494 Tm (INVERTING) Tj \
+1 0 0 1 162.6 489.5 Tm (2) Tj \
+1 0 0 1 216.6 489.5 Tm (I) Tj \
+1 0 0 1 238.4 489.5 Tm (Inverting signal input) Tj \
+1 0 0 1 57 485 Tm (INPUT) Tj \
+1 0 0 1 57 471.8 Tm (NC) Tj \
+1 0 0 1 162.6 471.8 Tm (8) Tj \
+1 0 0 1 211 471.8 Tm (N/A) Tj \
+1 0 0 1 238.4 471.8 Tm (No Connect) Tj \
+1 0 0 1 57 458.6 Tm (NONINVERTING) Tj \
+1 0 0 1 162.6 454.1 Tm (3) Tj \
+1 0 0 1 216.6 454.1 Tm (I) Tj \
+1 0 0 1 238.4 454.1 Tm (Noninverting signal input) Tj \
+1 0 0 1 57 449.6 Tm (INPUT) Tj \
+ET";
+        let pdf = raw_stream_pdf(&[stream]);
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        let text = &pages[0];
+        assert!(
+            text.contains("INVERTING\nINPUT") || text.contains("INVERTING INPUT"),
+            "wrapped cell INVERTING / INPUT split across other columns:\n{text}"
+        );
+        assert!(
+            text.contains("NONINVERTING\nINPUT") || text.contains("NONINVERTING INPUT"),
+            "wrapped cell NONINVERTING / INPUT split across other columns:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "NC 8 N/A No Connect"),
+            "adjacent single-line row NC corrupted:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn symbol_font_pua_characters_map_to_real_unicode_and_unknown_pua_preserved() -> Result<()> {
+        use pdf_extract::OutputDev as _;
+
+        let media_box = pdf_extract::MediaBox {
+            llx: 0.0,
+            lly: 0.0,
+            urx: 612.0,
+            ury: 792.0,
+        };
+        let mut out = LayoutTextOutput::new();
+        out.begin_page(1, &media_box, None)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+
+        let lines = [
+            "For VR \u{F0B3} 2.5V",
+            "RGS \u{F0A3} 20k\u{F057}",
+            "CE = VCC \u{F0B1} 0.3V",
+            "ID = 250\u{F06D}A",
+            "-40\u{F0B0}C to 85\u{F0B0}C",
+            "R\u{F071}JA \u{F059}JT \u{F044}V \u{F028}a\u{F02B}b\u{F029} \u{F0B4} 2",
+            "VIN\u{F020}\u{F0B3}\u{F020}2.7V",
+            "Unknown \u{E123} kept",
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            let y = 700.0 - (row as f64) * 16.0;
+            let mut x = 72.0;
+            for ch in line.chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let trm = pdf_extract::Transform::row_major(1.0, 0.0, 0.0, 1.0, x, y);
+                let w = if ch == ' ' || ch == '\u{F020}' { 0.28 } else { 0.6 };
+                out.output_character(&trm, w, 0.0, 10.0, s)
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                x += w * 10.0;
+            }
+        }
+        let text = tidy(&out.finish());
+        assert!(text.contains("For VR ≥ 2.5V"), "U+F0B3 not mapped:\n{text}");
+        assert!(text.contains("RGS ≤ 20kΩ"), "U+F0A3/U+F057 not mapped:\n{text}");
+        assert!(text.contains("CE = VCC ± 0.3V"), "U+F0B1 not mapped:\n{text}");
+        assert!(text.contains("ID = 250μA"), "U+F06D not mapped:\n{text}");
+        assert!(text.contains("-40°C to 85°C"), "U+F0B0 not mapped:\n{text}");
+        assert!(
+            text.contains("RθJA ΨJT ΔV (a+b) × 2"),
+            "Greek/math PUA symbols not mapped:\n{text}"
+        );
+        assert!(text.contains("VIN ≥ 2.7V"), "U+F020 space PUA not mapped:\n{text}");
+        assert!(
+            text.contains("Unknown \u{E123} kept"),
+            "unknown PUA codepoint U+E123 must be preserved, not dropped:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn panic_containment_converts_panicking_extractor_to_clean_error() {
+        let ok: std::result::Result<i32, String> = catch_pdf_panic("page 1", || Ok(42));
+        assert_eq!(ok, Ok(42));
+
+        let err: std::result::Result<i32, String> =
+            catch_pdf_panic("page 2", || Err("corrupt stream".into()));
+        assert_eq!(err, Err("corrupt stream".into()));
+
+        let panicked: std::result::Result<i32, String> = catch_pdf_panic("page 3", || {
+            std::panic::resume_unwind(Box::new("simulated pdf-extract panic"))
+        });
+        assert!(
+            matches!(&panicked, Err(msg) if msg.contains("page 3") && msg.contains("simulated pdf-extract panic")),
+            "expected clean Err from panicking extractor, got {panicked:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual local inspection via SPARKSMITH_INSPECT_PDF"]
+    fn inspect_pdf_from_env() -> Result<()> {
+        let Ok(path) = std::env::var("SPARKSMITH_INSPECT_PDF") else {
+            return Ok(());
+        };
+        let bytes = std::fs::read(&path)?;
+        let pages_filter: Vec<u32> = std::env::var("SPARKSMITH_INSPECT_PAGES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        match extract_page_text(Arc::new(bytes)) {
+            Ok(pages) => {
+                let non_empty = pages.iter().filter(|p| !p.is_empty()).count();
+                println!("TOTAL_PAGES={} NON_EMPTY={non_empty}", pages.len());
+                for (idx, text) in pages.iter().enumerate() {
+                    let page_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                    if !pages_filter.is_empty() && !pages_filter.contains(&page_num) {
+                        continue;
+                    }
+                    let pua_count = text
+                        .chars()
+                        .filter(|c| matches!(*c, '\u{E000}'..='\u{F8FF}'))
+                        .count();
+                    println!(
+                        "=== PAGE {page_num} (chars={}, pua={pua_count}) ===",
+                        text.len()
+                    );
+                    println!("{text}");
+                }
+            }
+            Err(err) => {
+                println!("EXTRACT_ERR={err}");
+            }
+        }
         Ok(())
     }
 }
