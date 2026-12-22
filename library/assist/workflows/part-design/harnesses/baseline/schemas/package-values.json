@@ -8,6 +8,11 @@
     "stated": {
       "type": "object",
       "help": "What the land pattern states, in millimetres as printed: count (a whole number), pitch and row_span each as {\"value\": …}, pad and exposed_pad each as {\"width\": …, \"length\": …}; a field the land pattern does not state is left out"
+    },
+    "keepout": {
+      "type": "object",
+      "help": "Optional RF module antenna/copper keep-out zone cited from the datasheet: {\"left\": \"15 mm\", \"right\": \"15 mm\", \"top\": \"15 mm\", \"page\": 10, \"scope\": \"all_copper\"}",
+      "optional": true
     }
   },
   "example": {
