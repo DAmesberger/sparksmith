@@ -992,9 +992,9 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
 
     // E2EE validation rejects wrong version and empty nonce.
     let mut bad_env = env.clone();
-    bad_env.version = 2;
-    assert!(matches!(bad_env.check(), Err(Error::Invalid(_))));
     bad_env.version = 1;
+    assert!(matches!(bad_env.check(), Err(Error::Invalid(_))));
+    bad_env.version = E2EE_ENVELOPE_VERSION;
     bad_env.nonce_b64 = String::new();
     assert!(matches!(bad_env.check(), Err(Error::Invalid(_))));
     let mut bad_dek = deks.deks[0].clone();
@@ -3939,5 +3939,28 @@ fn v035_w1d_ai_codes_share_board_and_e2ee_strict_base64_checks() -> Fallible {
     let defaulted: SharePage = serde_json::from_str(&without_board)?;
     assert_eq!(defaulted.board, BoardSlug::main());
 
+    Ok(())
+}
+
+#[test]
+fn xr1_e2ee_envelope_version_2_rejects_v1_with_version_error() -> Fallible {
+    use crate::e2ee::{E2EE_ENVELOPE_VERSION, E2eeBlobKind, E2eeCipher, E2eeEnvelope};
+
+    assert_eq!(E2EE_ENVELOPE_VERSION, 2);
+    let legacy_v1 = E2eeEnvelope {
+        version: 1,
+        cipher: E2eeCipher::Aes256Gcm,
+        key_epoch: 1,
+        nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+        blob_kind: E2eeBlobKind::Project,
+    };
+    let err = legacy_v1
+        .check()
+        .err()
+        .ok_or("expected v1 envelope to be rejected")?;
+    assert_eq!(
+        err.to_string(),
+        "E2EE envelope version 1 is not supported (2 is)"
+    );
     Ok(())
 }

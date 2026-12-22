@@ -761,6 +761,8 @@ pub(crate) struct AiPage {
     ai_prefs_asked: bool,
     /// The asking failed (offline, or the Hub refused).
     ai_prefs_failed: bool,
+    /// Error from the last `PUT /v1/account/ai/preferences` attempt.
+    ai_mode_error: Option<String>,
     /// Frames AI mode is still to show, opened and in view (the
     /// palette's AI mode…).
     ai_mode_focus: u8,
@@ -799,6 +801,7 @@ impl Default for AiPage {
             pending_default_mode: None,
             ai_prefs_asked: false,
             ai_prefs_failed: false,
+            ai_mode_error: None,
             ai_mode_focus: 0,
             #[cfg(test)]
             account_override: false,
@@ -825,7 +828,31 @@ impl AiPage {
     /// `allowed_modes`) from `GET /v1/account/ai/preferences`.
     pub fn set_ai_preferences(&mut self, prefs: Option<account::AccountAiPreferences>) {
         self.ai_prefs_failed = false;
+        self.ai_mode_error = None;
         self.ai_prefs = prefs;
+    }
+
+    /// Clear any previous AI mode save error banner in Settings › AI.
+    pub fn clear_ai_mode_error(&mut self) {
+        self.ai_mode_error = None;
+    }
+
+    /// Restore the previously committed AI privacy mode in Settings › AI and
+    /// display an explicit error when `PUT /v1/account/ai/preferences` fails.
+    pub fn restore_ai_mode_after_error(
+        &mut self,
+        committed: sparksmith_assist::model::AiPrivacyMode,
+        error: String,
+    ) {
+        if let Some(prefs) = self.ai_prefs.as_mut() {
+            prefs.ai_mode = committed;
+        }
+        self.ai_mode_error = Some(error);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_ai_mode(&self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
+        self.ai_prefs.as_ref().map(|p| p.ai_mode)
     }
 
     /// Whether the host should ask the Hub for the account's AI mode
@@ -921,6 +948,7 @@ impl AiPage {
             self.ai_prefs = None;
             self.ai_prefs_asked = false;
             self.ai_prefs_failed = false;
+            self.ai_mode_error = None;
         }
         self.account = AccountSnapshot { registry_url, view };
     }
@@ -1197,6 +1225,7 @@ impl AiPage {
                         account_action,
                         &mut self.ai_prefs,
                         self.ai_prefs_failed,
+                        self.ai_mode_error.as_deref(),
                         ai_mode_focus,
                         &mut chosen_mode,
                         &mut quick,
@@ -1229,6 +1258,7 @@ impl AiPage {
                     self.ai_prefs.as_ref(),
                     account_signed_in,
                     self.ai_prefs_failed,
+                    self.ai_mode_error.as_deref(),
                 );
                 ui.add_space(4.0);
                 kit::note(ui, AI_MODE_SCOPE);
@@ -1239,6 +1269,7 @@ impl AiPage {
             if let Some(prefs) = self.ai_prefs.as_mut() {
                 prefs.ai_mode = chosen;
             }
+            self.ai_mode_error = None;
             self.pending_ai_mode = Some(chosen);
         }
 
@@ -1415,6 +1446,7 @@ fn ai_mode_card_row(
     prefs: Option<&account::AccountAiPreferences>,
     signed_in: bool,
     failed: bool,
+    save_error: Option<&str>,
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
     use sparksmith_assist::model::AiPrivacyMode;
     let mut chosen = None;
@@ -1454,6 +1486,10 @@ fn ai_mode_card_row(
             );
             kit::note(ui, AI_MODE_CREDIT_NOTE);
             ui.add_space(4.0);
+            if let Some(err) = save_error {
+                kit::status(ui, err, kit::Tone::Error);
+                ui.add_space(4.0);
+            }
             if any_locked {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(AI_MODE_PLAN_LOCKED).small().weak());
@@ -1490,6 +1526,10 @@ fn ai_mode_card_row(
                     &opts,
                 );
             });
+            if let Some(err) = save_error {
+                ui.add_space(4.0);
+                kit::status(ui, err, kit::Tone::Error);
+            }
         }
     }
     chosen
@@ -1502,7 +1542,7 @@ pub(crate) fn ai_mode_selector_ui(
     ui: &mut egui::Ui,
     prefs: &account::AccountAiPreferences,
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
-    ai_mode_card_row(ui, Some(prefs), true, false)
+    ai_mode_card_row(ui, Some(prefs), true, false, None)
 }
 
 /// AI mode's section id.
@@ -1609,6 +1649,7 @@ fn sparksmith_account_card(
     account_action: &mut Option<AccountAction>,
     ai_prefs: &mut Option<account::AccountAiPreferences>,
     ai_prefs_failed: bool,
+    ai_mode_error: Option<&str>,
     ai_mode_focus: bool,
     chosen_mode: &mut Option<sparksmith_assist::model::AiPrivacyMode>,
     quick: &mut Quick,
@@ -1653,7 +1694,8 @@ fn sparksmith_account_card(
         if ai_mode_focus {
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
-        *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), false, ai_prefs_failed);
+        *chosen_mode =
+            ai_mode_card_row(ui, ai_prefs.as_ref(), false, ai_prefs_failed, ai_mode_error);
         kit::note(ui, AI_MODE_SCOPE);
         ui.add_space(6.0);
         return false;
@@ -1783,7 +1825,7 @@ fn sparksmith_account_card(
     if ai_mode_focus {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
-    *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), true, ai_prefs_failed);
+    *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), true, ai_prefs_failed, ai_mode_error);
 
     if matches!(credit, AccountCredit::Ready(_)) {
         sc::divider(ui);

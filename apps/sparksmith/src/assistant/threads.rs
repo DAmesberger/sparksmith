@@ -543,6 +543,115 @@ impl ProjectThreadWorkspace {
         true
     }
 
+    /// Switch the workspace to `new_project_key` after the assistant itself opened
+    /// another project (`FileChange::Opened` / `FileChange::New` with `own = true`)
+    /// while its turn continues:
+    /// - Saves and archives the outgoing project's threads under the outgoing key.
+    /// - Loads the target project's archived or persisted threads into
+    ///   `parked_threads` without deleting or overwriting them.
+    /// - Keeps the active assistant turn running cleanly as a fresh non-colliding
+    ///   thread alongside the target project's preserved threads.
+    pub fn assistant_opened_project(
+        &mut self,
+        new_project_key: Option<&str>,
+        active_conv: &Conversation,
+        active_history: &[Message],
+        persist_dir: Option<&Path>,
+    ) -> bool {
+        let next_key = match new_project_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => key.to_owned(),
+            None => fresh_untitled_project_key(),
+        };
+        if next_key == self.project_key {
+            return false;
+        }
+
+        // 1. Preserve outgoing project A's threads (persist on disk if non-untitled
+        //    and archive in memory) without clearing the active turn's live slot.
+        let outgoing_has_active = !active_history.is_empty() || !active_conv.items.is_empty();
+        if let Some(dir) = persist_dir
+            && !self.is_untitled()
+            && (outgoing_has_active || !self.parked_threads.is_empty())
+        {
+            let _ = self.save_current_project(dir, active_conv, active_history);
+        }
+        let mut outgoing_threads = Vec::new();
+        if outgoing_has_active {
+            let mut policy_template = Conversation::default();
+            copy_policy_settings(active_conv, &mut policy_template);
+            let snapshot = PersistedThread::from_live(
+                &self.active_thread_id,
+                &self.active_thread_title,
+                self.active_updated_order,
+                active_conv,
+                active_history,
+            )
+            .into_live(&policy_template);
+            outgoing_threads.push(snapshot);
+        }
+        outgoing_threads.extend(std::mem::take(&mut self.parked_threads));
+        if !outgoing_threads.is_empty() {
+            let old_key = self.project_key.clone();
+            self.archived_projects.retain(|p| p.project_key != old_key);
+            self.archived_projects.push_back(ArchivedProject {
+                project_key: old_key,
+                active_thread_id: self.active_thread_id.clone(),
+                threads: outgoing_threads,
+            });
+            while self.archived_projects.len() > MAX_ARCHIVED_PROJECTS {
+                let _ = self.archived_projects.pop_front();
+            }
+        }
+
+        // 2. Load target project B's existing archived or persisted threads into
+        //    `parked_threads` without deleting or overwriting them.
+        let mut target_threads: Vec<DesignThread> = if let Some(pos) = self
+            .archived_projects
+            .iter()
+            .position(|p| p.project_key == next_key)
+            && let Some(restored) = self.archived_projects.remove(pos)
+        {
+            restored.threads
+        } else if let Some(dir) = persist_dir
+            && !is_untitled_project_key(&next_key)
+            && let Ok(Some(loaded)) = load_persisted_project(dir, &next_key)
+            && !loaded.threads.is_empty()
+        {
+            let mut policy_template = Conversation::default();
+            copy_policy_settings(active_conv, &mut policy_template);
+            loaded
+                .threads
+                .into_iter()
+                .map(|p| p.into_live(&policy_template))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // 3. Switch project_key to B, keep target threads parked, and give the
+        //    continuing assistant turn a fresh non-colliding thread id.
+        self.project_key = next_key;
+        if target_threads.len() >= MAX_THREADS_PER_PROJECT {
+            target_threads.sort_by_key(|t| std::cmp::Reverse(t.updated_order));
+            target_threads.truncate(MAX_THREADS_PER_PROJECT.saturating_sub(1));
+        }
+        self.parked_threads = target_threads;
+        self.sync_sequence_counters();
+        let seq = self.next_thread_seq;
+        self.next_thread_seq = self.next_thread_seq.saturating_add(1);
+        self.active_thread_id = format!("t-{seq}");
+        self.active_updated_order = self.bump_order();
+
+        // 4. Persist B with the continuing turn + all preserved target threads.
+        if let Some(dir) = persist_dir
+            && !self.is_untitled()
+            && (outgoing_has_active || !self.parked_threads.is_empty())
+        {
+            let _ = self.save_current_project(dir, active_conv, active_history);
+        }
+        true
+    }
+
     /// Save the current project's threads (active + parked) to `dir` as JSON.
     pub fn save_current_project(
         &self,
@@ -677,6 +786,22 @@ impl ProjectThreadWorkspace {
         let n = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
         n
+    }
+}
+
+impl super::Assistant {
+    /// Switch the assistant's thread workspace when the assistant itself opened
+    /// another project (`FileChange::Opened` / `FileChange::New` with `own = true`):
+    /// preserves outgoing project A's threads and target project B's existing
+    /// archived/persisted threads while keeping the active turn running.
+    pub fn document_assistant_opened(&mut self, project_key: Option<&str>) {
+        let persist_dir = self.threads_persist_dir();
+        let _ = self.threads.assistant_opened_project(
+            project_key,
+            &self.conversation,
+            &self.history,
+            persist_dir.as_deref(),
+        );
     }
 }
 

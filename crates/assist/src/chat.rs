@@ -403,6 +403,8 @@ pub fn turn_controlled(
                 duration: None,
             }
             .output_within(profile.output.per_request),
+            config.ai_mode,
+            config.hub_project.as_deref(),
             |request| {
                 let prompt = crate::usage::estimated_tokens(
                     request

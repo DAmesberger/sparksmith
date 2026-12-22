@@ -2712,58 +2712,7 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         false,
         None,
         |ui| {
-            sc::card(ui, "settings-e2ee-card", |ui| {
-                sc::setting_row(
-                    ui,
-                    "X25519 key",
-                    page.e2ee_fingerprint
-                        .as_deref()
-                        .unwrap_or("Not initialized"),
-                    None,
-                    180.0,
-                    |ui| {
-                        let label = if page.e2ee_fingerprint.is_some() {
-                            "Rotate / New E2EE Key…"
-                        } else {
-                            "Initialize E2EE Key…"
-                        };
-                        if ui_kit::button(ui, label, Button::Normal).clicked() {
-                            page.e2ee_init_requested = true;
-                        }
-                    },
-                );
-                sc::divider(ui);
-                sc::text_row(
-                    ui,
-                    "Recovery Key",
-                    "Paste a 24-word or SSK1-... recovery key to import into the OS keychain",
-                    None,
-                    &mut page.e2ee_import_input,
-                    "SSK1-…",
-                    false,
-                );
-                ui.add_space(4.0);
-                kit::actions(ui, |ui| {
-                    let can_import = !page.e2ee_import_input.trim().is_empty();
-                    if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import))
-                        .clicked()
-                    {
-                        page.e2ee_import_requested = true;
-                    }
-                });
-                if let Some((msg, is_err)) = &page.e2ee_note {
-                    kit::status(
-                        ui,
-                        msg,
-                        if *is_err {
-                            kit::Tone::Error
-                        } else {
-                            kit::Tone::Dim
-                        },
-                    );
-                }
-                ui.add_space(6.0);
-            });
+            e2ee_keys_card(ui, page);
         },
     );
     sc::footer_note(
@@ -2771,6 +2720,65 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         "Online rows come after your project and library folders and say whether a person reviewed them.",
         Some(("Learn about libraries", "guide/libraries")),
     );
+}
+
+fn e2ee_keys_card(ui: &mut egui::Ui, page: &mut LibrariesPage) {
+    sc::card(ui, "settings-e2ee-card", |ui| {
+        sc::setting_row(
+            ui,
+            "X25519 key",
+            page.e2ee_fingerprint
+                .as_deref()
+                .unwrap_or("Not initialized"),
+            None,
+            180.0,
+            |ui| {
+                if page.e2ee_fingerprint.is_none() {
+                    if ui_kit::button(ui, "Initialize E2EE Key…", Button::Normal).clicked() {
+                        page.e2ee_init_requested = true;
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Active in OS keychain").small().weak());
+                }
+            },
+        );
+        if page.e2ee_fingerprint.is_some() {
+            kit::note(
+                ui,
+                "Your E2EE key is active in the OS keychain. Key rotation requires project key re-wrap and is not yet enabled.",
+            );
+            ui.add_space(4.0);
+        }
+        sc::divider(ui);
+        sc::text_row(
+            ui,
+            "Recovery Key",
+            "Paste a 24-word or SSK1-... recovery key to import into the OS keychain",
+            None,
+            &mut page.e2ee_import_input,
+            "SSK1-…",
+            false,
+        );
+        ui.add_space(4.0);
+        kit::actions(ui, |ui| {
+            let can_import = !page.e2ee_import_input.trim().is_empty();
+            if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import)).clicked() {
+                page.e2ee_import_requested = true;
+            }
+        });
+        if let Some((msg, is_err)) = &page.e2ee_note {
+            kit::status(
+                ui,
+                msg,
+                if *is_err {
+                    kit::Tone::Error
+                } else {
+                    kit::Tone::Dim
+                },
+            );
+        }
+        ui.add_space(6.0);
+    });
 }
 
 /// "My parts": the parts the person published, each with its visibility
@@ -4044,6 +4052,93 @@ mod tests {
                 "left-nav 'About' ({nav_rect:?}) clipped by {clip_rect:?} on {section:?} at {size:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sync01_e2ee_settings_hides_rotate_button_when_key_exists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn collect_all_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_all_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+        // 1. When no key exists, "Initialize E2EE Key…" is offered.
+        let mut page = LibrariesPage {
+            e2ee_fingerprint: None,
+            ..Default::default()
+        };
+        let out_empty = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                e2ee_keys_card(ui, &mut page);
+            },
+        );
+        let mut texts_empty = Vec::new();
+        for c in &out_empty.shapes {
+            collect_all_texts(&c.shape, &mut texts_empty);
+        }
+        assert!(
+            texts_empty.iter().any(|t| t.contains("Initialize E2EE Key")),
+            "expected Initialize E2EE Key button when uninitialized: {texts_empty:?}"
+        );
+        assert!(
+            !texts_empty
+                .iter()
+                .any(|t| t.contains("Rotate / New E2EE Key")),
+            "must never render Rotate / New E2EE Key: {texts_empty:?}"
+        );
+
+        // 2. When a key already exists, "Rotate / New E2EE Key…" MUST NOT be shown,
+        //    and a dim note explaining rotation requires project re-wrap must be visible.
+        page.e2ee_fingerprint = Some("ab12-cd34".into());
+        let out_existing = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                e2ee_keys_card(ui, &mut page);
+            },
+        );
+        let mut texts_existing = Vec::new();
+        for c in &out_existing.shapes {
+            collect_all_texts(&c.shape, &mut texts_existing);
+        }
+        assert!(
+            !texts_existing
+                .iter()
+                .any(|t| t.contains("Rotate / New E2EE Key")),
+            "SYNC-01: must NOT render one-click Rotate / New E2EE Key button when key exists: {texts_existing:?}"
+        );
+        assert!(
+            !texts_existing
+                .iter()
+                .any(|t| t.contains("Initialize E2EE Key")),
+            "SYNC-01: must NOT render Initialize E2EE Key button when key exists: {texts_existing:?}"
+        );
+        assert!(
+            texts_existing
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("re-wrap")),
+            "SYNC-01: expected note explaining key rotation requires project re-wrap: {texts_existing:?}"
+        );
         Ok(())
     }
 }

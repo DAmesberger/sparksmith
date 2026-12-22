@@ -1189,6 +1189,14 @@ pub(super) struct ProjectSyncWindow {
     program_state: ProgramHubState,
     /// Active background Phase C org/program/AI worker receiver.
     program_job: Option<Receiver<ProgramJobDone>>,
+    /// Last Hub-committed account AI privacy mode, used to roll back optimistic
+    /// stricter enforcement and Settings UI if `PUT /v1/account/ai/preferences` fails.
+    committed_account_ai_mode: Option<AiPrivacyMode>,
+    /// Queued `SetAccountAiMode` waiting for an active `program_job` to finish so
+    /// mode changes from Settings / Program Hub are never silently dropped.
+    queued_account_ai_mode: Option<AiPrivacyMode>,
+    /// When `Some(mode)`, the active `program_job` is saving `SetAccountAiMode(mode)`.
+    in_flight_ai_mode_save: Option<AiPrivacyMode>,
     /// Selected workspace scope for first sync (`None` = Personal workspace,
     /// `Some(org_slug)` = Organization workspace `<org-slug>/<project>`).
     selected_workspace_org: Option<String>,
@@ -2962,7 +2970,30 @@ impl App {
             self.start_deep_link_open_project(ctx, project, revision);
             return;
         }
-        if self.project_sync.program_job.is_some() {
+        let mut saving_ai_mode = None;
+        if let ProgramHubAction::SetAccountAiMode(target_mode) = action {
+            self.settings_window.ai.clear_ai_mode_error();
+            let _ = self
+                .project_sync
+                .committed_account_ai_mode
+                .get_or_insert(self.project_sync.program_state.account_ai_mode);
+            if is_stricter_ai_mode(target_mode, self.project_sync.program_state.account_ai_mode) {
+                self.project_sync.program_state.account_ai_mode = target_mode;
+                self.assistant.conversation.ai_privacy_mode =
+                    if self.project_sync.program_state.plan_locked_sovereign {
+                        sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                    } else {
+                        model_ai_mode(target_mode)
+                    };
+                self.assistant.conversation.served_ai_mode = None;
+                self.sync_assistant_hub_policy();
+            }
+            if self.project_sync.program_job.is_some() {
+                self.project_sync.queued_account_ai_mode = Some(target_mode);
+                return;
+            }
+            saving_ai_mode = Some(target_mode);
+        } else if self.project_sync.program_job.is_some() {
             return;
         }
         let registry_url = self.sources.registry_setting().url;
@@ -2971,6 +3002,7 @@ impl App {
         let wake = ctx.clone();
         self.project_sync.program_state.error_message = None;
         self.project_sync.program_state.status_message = None;
+        self.project_sync.in_flight_ai_mode_save = saving_ai_mode;
         self.project_sync.program_job = Some(rx);
         std::thread::spawn(move || {
             let done = run_program_action_job(&registry_url, active_project, action);
@@ -2982,22 +3014,44 @@ impl App {
     /// Generate a fresh X25519 E2EE keypair, save it strictly in the OS
     /// keychain, publish its public key to Hub if signed in, and display the
     /// copy-once Recovery Key modal. Returns the keypair's short fingerprint on
-    /// success, or an actionable error message when generation or OS keychain
-    /// persistence fails.
+    /// success, or an actionable error message when an existing key is already
+    /// present or when generation / OS keychain persistence fails.
     pub(super) fn initialize_local_e2ee_key(
         &mut self,
         registry_url: &str,
     ) -> Result<String, String> {
-        self.initialize_local_e2ee_key_with(registry_url, |url, kp| {
-            keychain_store_keypair(url, kp).map_err(|e| e.to_string())
-        })
+        self.initialize_local_e2ee_key_with(
+            registry_url,
+            |url| {
+                keychain_load_keypair(url)
+                    .map(|opt| opt.is_some())
+                    .map_err(|e| e.to_string())
+            },
+            |url, kp| keychain_store_keypair(url, kp).map_err(|e| e.to_string()),
+        )
     }
 
     pub(super) fn initialize_local_e2ee_key_with(
         &mut self,
         registry_url: &str,
+        has_existing: impl FnOnce(&str) -> Result<bool, String>,
         store: impl FnOnce(&str, &AccountKeypair) -> Result<(), String>,
     ) -> Result<String, String> {
+        match has_existing(registry_url) {
+            Ok(true) => {
+                let msg = "An E2EE key is already active in the OS keychain for this Hub. Key rotation requires project key re-wrap (not yet enabled); existing key was left untouched.".to_owned();
+                self.project_sync.error = Some(msg.clone());
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Could not check OS keychain for an existing E2EE key (refusing to overwrite): {err}"
+                );
+                self.project_sync.error = Some(msg.clone());
+                return Err(msg);
+            }
+            Ok(false) => {}
+        }
         let kp = AccountKeypair::generate().map_err(|err| {
             let msg = format!("Could not generate E2EE keypair: {err}");
             self.project_sync.error = Some(msg.clone());
@@ -4593,6 +4647,7 @@ impl App {
             && let Ok(done) = rx.try_recv()
         {
             self.project_sync.program_job = None;
+            let finished_ai_mode_save = self.project_sync.in_flight_ai_mode_save.take();
             match done {
                 ProgramJobDone::LoadedOrgs {
                     orgs,
@@ -4601,7 +4656,12 @@ impl App {
                 } => {
                     self.project_sync.program_state.orgs = orgs;
                     if let Some(prefs) = account_ai_prefs {
-                        self.project_sync.program_state.account_ai_mode = prefs.ai_mode;
+                        self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
+                        let effective_mode = match self.project_sync.queued_account_ai_mode {
+                            Some(queued) if is_stricter_ai_mode(queued, prefs.ai_mode) => queued,
+                            _ => prefs.ai_mode,
+                        };
+                        self.project_sync.program_state.account_ai_mode = effective_mode;
                         self.project_sync.program_state.plan_locked_sovereign =
                             prefs.plan_locked_sovereign;
                         self.project_sync.program_state.allowed_ai_modes =
@@ -4615,21 +4675,11 @@ impl App {
                         {
                             sparksmith_assist::model::AiPrivacyMode::EuSovereign
                         } else {
-                            model_ai_mode(prefs.ai_mode)
+                            model_ai_mode(effective_mode)
                         };
                         self.settings_window.ai.set_ai_preferences(Some(
                             sparksmith_assist::model::account::AccountAiPreferences {
-                                ai_mode: match prefs.ai_mode {
-                                    AiPrivacyMode::EuSovereign => {
-                                        sparksmith_assist::model::AiPrivacyMode::EuSovereign
-                                    }
-                                    AiPrivacyMode::EuHybrid => {
-                                        sparksmith_assist::model::AiPrivacyMode::EuHybrid
-                                    }
-                                    AiPrivacyMode::Frontier => {
-                                        sparksmith_assist::model::AiPrivacyMode::Frontier
-                                    }
-                                },
+                                ai_mode: model_ai_mode(effective_mode),
                                 plan_locked_sovereign: prefs.plan_locked_sovereign,
                                 allowed_modes: prefs.allowed_modes,
                             },
@@ -4655,6 +4705,7 @@ impl App {
                         Some(format!("Exported rolled-up BOM CSV to {}.", path.display()));
                 }
                 ProgramJobDone::UpdatedAccountAiPrefs(prefs) => {
+                    self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
                     self.project_sync.program_state.account_ai_mode = prefs.ai_mode;
                     self.project_sync.program_state.plan_locked_sovereign =
                         prefs.plan_locked_sovereign;
@@ -4669,21 +4720,12 @@ impl App {
                     self.assistant.conversation.served_ai_mode = None;
                     self.settings_window.ai.set_ai_preferences(Some(
                         sparksmith_assist::model::account::AccountAiPreferences {
-                            ai_mode: match prefs.ai_mode {
-                                AiPrivacyMode::EuSovereign => {
-                                    sparksmith_assist::model::AiPrivacyMode::EuSovereign
-                                }
-                                AiPrivacyMode::EuHybrid => {
-                                    sparksmith_assist::model::AiPrivacyMode::EuHybrid
-                                }
-                                AiPrivacyMode::Frontier => {
-                                    sparksmith_assist::model::AiPrivacyMode::Frontier
-                                }
-                            },
+                            ai_mode: model_ai_mode(prefs.ai_mode),
                             plan_locked_sovereign: prefs.plan_locked_sovereign,
                             allowed_modes: prefs.allowed_modes,
                         },
                     ));
+                    self.sync_assistant_hub_policy();
                     self.project_sync.program_state.status_message = Some(format!(
                         "AI privacy mode set to {}.",
                         prefs.ai_mode.display_label()
@@ -4696,9 +4738,34 @@ impl App {
                         Some("Project AI privacy preference updated.".into());
                 }
                 ProgramJobDone::Failed(why) => {
-                    self.settings_window.ai.ai_preferences_unavailable();
+                    if finished_ai_mode_save.is_some() {
+                        let committed = self
+                            .project_sync
+                            .committed_account_ai_mode
+                            .unwrap_or(AiPrivacyMode::EuHybrid);
+                        let restored = if self.project_sync.program_state.plan_locked_sovereign {
+                            AiPrivacyMode::EuSovereign
+                        } else {
+                            committed
+                        };
+                        self.project_sync.program_state.account_ai_mode = restored;
+                        self.assistant.conversation.ai_privacy_mode = model_ai_mode(restored);
+                        self.assistant.conversation.served_ai_mode = None;
+                        self.settings_window.ai.restore_ai_mode_after_error(
+                            model_ai_mode(restored),
+                            format!("Could not save AI mode: {why}"),
+                        );
+                        self.sync_assistant_hub_policy();
+                    } else {
+                        self.settings_window.ai.ai_preferences_unavailable();
+                    }
                     self.project_sync.program_state.error_message = Some(why);
                 }
+            }
+            if self.project_sync.program_job.is_none()
+                && let Some(queued_mode) = self.project_sync.queued_account_ai_mode.take()
+            {
+                self.dispatch_program_action(ctx, ProgramHubAction::SetAccountAiMode(queued_mode));
             }
         }
     }
@@ -6610,6 +6677,18 @@ fn model_ai_mode(mode: AiPrivacyMode) -> sparksmith_assist::model::AiPrivacyMode
     }
 }
 
+fn ai_mode_strictness(mode: AiPrivacyMode) -> u8 {
+    match mode {
+        AiPrivacyMode::Frontier => 0,
+        AiPrivacyMode::EuHybrid => 1,
+        AiPrivacyMode::EuSovereign => 2,
+    }
+}
+
+fn is_stricter_ai_mode(new_mode: AiPrivacyMode, current_mode: AiPrivacyMode) -> bool {
+    ai_mode_strictness(new_mode) > ai_mode_strictness(current_mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7384,9 +7463,11 @@ mod tests {
         let url = "https://hub.sparksmith.test";
 
         // 1. Simulated OS keychain failure: returns Err, no recovery modal, error recorded.
-        let failed = ax
-            .app
-            .initialize_local_e2ee_key_with(url, |_, _| Err("libsecret daemon unavailable".into()));
+        let failed = ax.app.initialize_local_e2ee_key_with(
+            url,
+            |_| Ok(false),
+            |_, _| Err("libsecret daemon unavailable".into()),
+        );
         let err = failed
             .err()
             .ok_or("expected Err when keychain store fails")?;
@@ -7410,7 +7491,7 @@ mod tests {
         // 2. Simulated OS keychain success: returns Ok(fingerprint), clears error, opens modal.
         let fp = ax
             .app
-            .initialize_local_e2ee_key_with(url, |_, _| Ok(()))
+            .initialize_local_e2ee_key_with(url, |_| Ok(false), |_, _| Ok(()))
             .map_err(|e| format!("expected Ok on keychain success: {e}"))?;
         assert!(!fp.is_empty());
         assert!(ax.app.project_sync.error.is_none());
@@ -7421,6 +7502,52 @@ mod tests {
             .as_ref()
             .ok_or("recovery key modal must open on success")?;
         assert_eq!(modal.fingerprint, fp);
+        Ok(())
+    }
+
+    #[test]
+    fn sync01_initialize_local_e2ee_key_refuses_overwrite_when_key_exists() -> Fallible {
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let url = "https://hub.sparksmith.test";
+
+        // 1. Existing key in OS keychain: refuse overwrite, leave key untouched, no modal.
+        let mut store_called = false;
+        let refused = ax.app.initialize_local_e2ee_key_with(
+            url,
+            |_| Ok(true),
+            |_, _| {
+                store_called = true;
+                Ok(())
+            },
+        );
+        let err = refused
+            .err()
+            .ok_or("SYNC-01: expected Err when an E2EE key already exists")?;
+        assert!(
+            !store_called,
+            "SYNC-01: store closure must NEVER run when a key already exists"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("re-wrap")
+                && err.to_ascii_lowercase().contains("untouched"),
+            "SYNC-01: error must explain rotation requires re-wrap and key is untouched: {err}"
+        );
+        assert!(ax.app.project_sync.recovery_modal.is_none());
+
+        // 2. Unreadable keychain: fail closed, refuse overwrite.
+        let mut store_called_on_err = false;
+        let refused_err = ax.app.initialize_local_e2ee_key_with(
+            url,
+            |_| Err("keychain locked".into()),
+            |_, _| {
+                store_called_on_err = true;
+                Ok(())
+            },
+        );
+        assert!(refused_err.is_err());
+        assert!(!store_called_on_err);
+        assert!(ax.app.project_sync.recovery_modal.is_none());
         Ok(())
     }
 
@@ -9679,6 +9806,215 @@ mod tests {
             return Err("expected broadcast Op frame for Co-op redo".into());
         };
         let _ = original_name;
+        Ok(())
+    }
+
+    #[test]
+    fn app01a_assistant_open_preserves_target_project_saved_threads() -> Fallible {
+        use sparksmith_assist::model::{Message, Part, Role as ModelRole};
+        use sparksmith_automation::FileChange;
+        use sparksmith_io::DiskIdentity;
+
+        let _guard = ax_test_lock();
+        let dir = tempfile::tempdir()?;
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.assistant.data_dir = Some(dir.path().to_path_buf());
+
+        let path_a = dir.path().join("project-a.sparksmith");
+        let path_b = dir.path().join("project-b.sparksmith");
+        let key_a = path_a.display().to_string();
+        let key_b = path_b.display().to_string();
+
+        // Populate and persist two threads for Project B.
+        ax.app.assistant.document_opened_for(Some(&key_b));
+        ax.app.assistant.history.push(Message {
+            role: ModelRole::User,
+            content: vec![Part::text("Project B main chat message")],
+        });
+        let b_main_id = ax.app.assistant.threads.active_thread_id().to_owned();
+        let b_second_id = ax.app.assistant.new_thread(Some("B Power Rail"));
+        ax.app.assistant.history.push(Message {
+            role: ModelRole::User,
+            content: vec![Part::text("Project B power rail note")],
+        });
+        ax.app.assistant.persist_threads_if_configured();
+
+        // Switch to Project A and start an active assistant turn there.
+        ax.app.assistant.document_opened_for(Some(&key_a));
+        ax.app.assistant.history.push(Message {
+            role: ModelRole::User,
+            content: vec![Part::text("Open project B and inspect it")],
+        });
+        let active_turn_history = ax.app.assistant.history.clone();
+
+        // Assistant opens Project B while its own turn continues (`own = true`).
+        ax.app.file_changes(
+            vec![FileChange::Opened {
+                path: path_b.clone(),
+                identity: DiskIdentity(sparksmith_core::ids::ContentHash([9; 32])),
+                revision: ax.app.engine.revision(),
+            }],
+            true,
+        );
+
+        // Active turn continues under B's project key.
+        assert_eq!(ax.app.assistant.threads.project_key(), key_b);
+        assert_eq!(ax.app.assistant.history, active_turn_history);
+
+        // Project B's previously saved threads MUST survive in memory (parked_threads).
+        let summaries = ax
+            .app
+            .assistant
+            .threads
+            .summaries(&ax.app.assistant.history);
+        assert!(
+            summaries.len() >= 3,
+            "expected continuing turn + both saved B threads, got: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|s| s.id == b_main_id),
+            "B's main thread must survive in memory: {summaries:?}"
+        );
+        assert!(
+            summaries.iter().any(|s| s.id == b_second_id),
+            "B's second thread must survive in memory: {summaries:?}"
+        );
+        assert!(ax.app.assistant.switch_thread(&b_main_id));
+        assert!(
+            ax.app.assistant.history.iter().any(|m| m.content.iter().any(
+                |p| matches!(p, Part::Text { text, .. } if text == "Project B main chat message")
+            )),
+            "B's main thread history must be intact"
+        );
+
+        // Project B's previously saved threads MUST also survive on disk.
+        let mut cold_app = Ax::new(Workspace::Pcb)?;
+        cold_app.app.assistant.data_dir = Some(dir.path().to_path_buf());
+        cold_app.app.assistant.document_opened_for(Some(&key_b));
+        let disk_summaries = cold_app
+            .app
+            .assistant
+            .threads
+            .summaries(&cold_app.app.assistant.history);
+        assert!(
+            disk_summaries.iter().any(|s| s.id == b_main_id)
+                && disk_summaries.iter().any(|s| s.id == b_second_id),
+            "B's saved threads must survive on disk: {disk_summaries:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aut01a_stricter_ai_mode_enforced_immediately_queued_when_busy_and_rolled_back_on_failure()
+    -> Fallible {
+        use sparksmith_assist::model::AiPrivacyMode as ModelMode;
+        use sparksmith_assist::model::account::AccountAiPreferences as ModelPrefs;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+
+        // Seed committed Frontier mode across program_state, assistant, and Settings.
+        let initial_prefs = ModelPrefs {
+            ai_mode: ModelMode::Frontier,
+            plan_locked_sovereign: false,
+            allowed_modes: vec![
+                "eu-sovereign".into(),
+                "eu-hybrid".into(),
+                "frontier".into(),
+            ],
+        };
+        ax.app.settings_window.ai.set_test_account(
+            "https://hub.sparksmith.test".into(),
+            Some(AccountView::SignedIn(Some("ada@sparksmith.io".into()))),
+            true,
+        );
+        ax.app.project_sync.program_state.account_ai_mode = AiPrivacyMode::Frontier;
+        ax.app.assistant.conversation.ai_privacy_mode = ModelMode::Frontier;
+        ax.app
+            .settings_window
+            .ai
+            .set_ai_preferences(Some(initial_prefs));
+
+        // 1. Busy program_job: choosing stricter EuSovereign MUST enforce locally at once
+        //    AND queue the SetAccountAiMode save rather than silently dropping it.
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        ax.app.project_sync.program_job = Some(busy_rx);
+        ax.app.dispatch_program_action(
+            &ax.ctx,
+            ProgramHubAction::SetAccountAiMode(AiPrivacyMode::EuSovereign),
+        );
+        assert_eq!(
+            ax.app.effective_ai_request_policy().0,
+            ModelMode::EuSovereign,
+            "AUT-01-a: stricter EU Sovereign choice must apply immediately before Hub replies"
+        );
+        assert_eq!(
+            ax.app.assistant.conversation.requested_mode(),
+            ModelMode::EuSovereign
+        );
+
+        // Finish the busy job -> queued SetAccountAiMode must automatically dispatch!
+        busy_tx.send(ProgramJobDone::LoadedOrgs {
+            orgs: Vec::new(),
+            account_ai_prefs: Some(sparksmith_assist::hub_review::AccountAiPreferences {
+                ai_mode: AiPrivacyMode::Frontier,
+                plan_locked_sovereign: false,
+                allowed_modes: vec![
+                    "eu-sovereign".into(),
+                    "eu-hybrid".into(),
+                    "frontier".into(),
+                ],
+            }),
+            project_ai_prefs: None,
+        })?;
+        ax.app.poll_project_sync(&ax.ctx);
+        assert!(
+            ax.app.project_sync.program_job.is_some(),
+            "AUT-01-a: queued SetAccountAiMode must automatically dispatch once busy job finishes"
+        );
+        assert_eq!(
+            ax.app.effective_ai_request_policy().0,
+            ModelMode::EuSovereign,
+            "AUT-01-a: stale LoadedOrgs must not downgrade while queued EuSovereign save is in flight"
+        );
+
+        // 2. Simulate PUT failure -> must roll back committed mode (Frontier) in program_state,
+        //    assistant, AND Settings, and surface an explicit error in Settings.
+        let (fail_tx, fail_rx) = std::sync::mpsc::channel();
+        ax.app.project_sync.program_job = Some(fail_rx);
+        fail_tx.send(ProgramJobDone::Failed("Hub unreachable".into()))?;
+        ax.app.poll_project_sync(&ax.ctx);
+
+        assert_eq!(
+            ax.app.project_sync.program_state.account_ai_mode,
+            AiPrivacyMode::Frontier,
+            "AUT-01-a: failed PUT must restore prior committed mode in program_state"
+        );
+        assert_eq!(
+            ax.app.assistant.conversation.requested_mode(),
+            ModelMode::Frontier,
+            "AUT-01-a: failed PUT must restore prior committed mode in assistant"
+        );
+        assert_eq!(
+            ax.app.settings_window.ai.shown_ai_mode(),
+            Some(ModelMode::Frontier),
+            "AUT-01-a: failed PUT must restore prior committed mode in Settings"
+        );
+        assert_eq!(
+            ax.app.effective_ai_request_policy().0,
+            ModelMode::Frontier
+        );
+
+        // Render Settings › AI to verify the error is visible and mode rolled back.
+        ax.app
+            .settings_window
+            .open_section(crate::app::settings_window::SettingsSection::Ai);
+        ax.settle();
+        assert!(
+            ax.texts.iter().any(|t| t.contains("Hub unreachable")),
+            "AUT-01-a: failed AI mode save must show an explicit error in Settings: {:?}",
+            ax.texts
+        );
         Ok(())
     }
 }

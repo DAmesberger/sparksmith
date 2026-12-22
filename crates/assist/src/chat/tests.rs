@@ -137,6 +137,78 @@ fn summary_requests_share_the_turn_budget_and_usage() -> Fallible {
 }
 
 #[test]
+fn ae1_summary_request_preserves_ai_mode_and_hub_project() -> Fallible {
+    struct PrivacyCapture {
+        replies: VecDeque<ModelReply>,
+        requests: Vec<(bool, Option<String>, Option<String>)>,
+    }
+    impl ModelBackend for PrivacyCapture {
+        fn label(&self) -> String {
+            "privacy-capture".into()
+        }
+        fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.requests.push((
+                request.tools.is_empty(),
+                request.ai_mode.map(str::to_owned),
+                request.hub_project.map(str::to_owned),
+            ));
+            self.replies
+                .pop_front()
+                .ok_or_else(|| Error::Protocol("no more replies".into()))
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    let mut config = config()?;
+    config.policy.trigger = 0.10;
+    config.policy.target = 0.05;
+    config.ai_mode = Some(AiPrivacyMode::EuSovereign);
+    config.hub_project = Some("org/nda-board".into());
+    let mut model = PrivacyCapture {
+        replies: VecDeque::from([text("Summary."), text("Answer.")]),
+        requests: Vec::new(),
+    };
+    let mut history = summary_history();
+    let mut tools = Recorder {
+        calls: vec![],
+        answer: |_, _| Value::Null,
+    };
+    let outcome = turn(
+        &config,
+        &mut model,
+        &mut history,
+        vec![Part::text("Next")],
+        &mut tools,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.end, End::Answered);
+    assert_eq!(
+        model.requests.len(),
+        2,
+        "expected summary request + turn request, got {:?}",
+        model.requests
+    );
+    assert!(
+        model.requests[0].0,
+        "first request should be the tool-less summary request"
+    );
+    assert_eq!(
+        model.requests[0].1.as_deref(),
+        Some("eu-sovereign"),
+        "summary request must carry ai_mode"
+    );
+    assert_eq!(
+        model.requests[0].2.as_deref(),
+        Some("org/nda-board"),
+        "summary request must carry hub_project"
+    );
+    Ok(())
+}
+
+#[test]
 fn cancelled_turn_never_starts_a_summary() -> Fallible {
     let mut config = config()?;
     config.policy.trigger = 0.10;

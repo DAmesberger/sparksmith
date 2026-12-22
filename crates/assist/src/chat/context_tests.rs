@@ -292,7 +292,7 @@ fn a_summary_replaces_the_earlier_turns_with_the_record_and_keeps_the_latest() -
         user("Now route it."),
     ];
     let mut model = Summariser(None);
-    let done = summarise(&mut history, "Condense.", 1_000, |request| {
+    let done = summarise(&mut history, "Condense.", 1_000, None, None, |request| {
         model.send(request).ok()
     });
     let (turns, kept) = done.ok_or("no summary")?;
@@ -310,12 +310,39 @@ fn a_summary_replaces_the_earlier_turns_with_the_record_and_keeps_the_latest() -
     // A later summary carries the earlier record's lines.
     history.push(answer("Routed."));
     history.push(user("Check it."));
-    let again = summarise(&mut history, "Condense.", 1_000, |request| {
+    let again = summarise(&mut history, "Condense.", 1_000, None, None, |request| {
         Summariser(None).send(request).ok()
     });
     assert!(again.is_some_and(
         |(_, kept)| kept.contains("instance 12") && kept.contains("Build a 3.3 V supply.")
     ));
+    Ok(())
+}
+
+#[test]
+fn summarise_carries_ai_mode_and_hub_project() -> Fallible {
+    let mut history = vec![
+        user("Build an NDA power board."),
+        answer("Drafted schematic."),
+        user("Now route it."),
+    ];
+    let mut seen_mode: Option<String> = None;
+    let mut seen_project: Option<String> = None;
+    let done = summarise(
+        &mut history,
+        "Condense.",
+        1_000,
+        Some(crate::model::AiPrivacyMode::EuSovereign),
+        Some("org/nda-board"),
+        |request| {
+            seen_mode = request.ai_mode.map(str::to_owned);
+            seen_project = request.hub_project.map(str::to_owned);
+            Summariser(None).send(request).ok()
+        },
+    );
+    assert!(done.is_some());
+    assert_eq!(seen_mode.as_deref(), Some("eu-sovereign"));
+    assert_eq!(seen_project.as_deref(), Some("org/nda-board"));
     Ok(())
 }
 

@@ -1493,6 +1493,8 @@ pub fn summarise(
     history: &mut Vec<Message>,
     prompt: &str,
     max_output_tokens: u32,
+    ai_mode: Option<crate::model::AiPrivacyMode>,
+    hub_project: Option<&str>,
     send: impl FnOnce(&ModelRequest<'_>) -> Option<ModelReply>,
 ) -> Option<(usize, String)> {
     let cut = latest_turn(history).filter(|cut| *cut > 0)?;
@@ -1538,8 +1540,8 @@ pub fn summarise(
         timeout: None,
         reasoning: None,
         phase: None,
-        ai_mode: None,
-        hub_project: None,
+        ai_mode: ai_mode.map(crate::model::AiPrivacyMode::as_header),
+        hub_project,
     };
     let reply = send(&request)?;
     if reply.stop != StopReason::EndTurn {

@@ -373,7 +373,6 @@ pub struct ProjectAiPreferences {
 
 /// `PUT /v1/account/ai/preferences` request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UpdateAccountAiPreferences {
     pub ai_mode: AiPrivacyMode,
 }
@@ -433,7 +432,7 @@ mod privacy_label_tests {
     }
 
     #[test]
-    fn update_account_ai_preferences_serializes_only_ai_mode_and_rejects_unknown_fields()
+    fn update_account_ai_preferences_serializes_only_ai_mode_and_ignores_unknown_fields()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         for (mode, expected_json) in [
             (AiPrivacyMode::EuSovereign, r#"{"ai_mode":"eu-sovereign"}"#),
@@ -446,11 +445,22 @@ mod privacy_label_tests {
             let decoded: UpdateAccountAiPreferences = serde_json::from_str(&encoded)?;
             assert_eq!(decoded, body);
         }
-        // Hub rejects unknown fields like `allowed_modes` or `plan_locked_sovereign`.
+        // Shipped v0.3.4 desktops may include extra fields like `allowed_modes` or
+        // `plan_locked_sovereign`; Hub ignores unknown fields and saves `ai_mode`.
         let with_allowed = r#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign"]}"#;
-        assert!(serde_json::from_str::<UpdateAccountAiPreferences>(with_allowed).is_err());
+        assert_eq!(
+            serde_json::from_str::<UpdateAccountAiPreferences>(with_allowed)?,
+            UpdateAccountAiPreferences {
+                ai_mode: AiPrivacyMode::EuSovereign
+            }
+        );
         let with_lock = r#"{"ai_mode":"eu-hybrid","plan_locked_sovereign":false}"#;
-        assert!(serde_json::from_str::<UpdateAccountAiPreferences>(with_lock).is_err());
+        assert_eq!(
+            serde_json::from_str::<UpdateAccountAiPreferences>(with_lock)?,
+            UpdateAccountAiPreferences {
+                ai_mode: AiPrivacyMode::EuHybrid
+            }
+        );
         Ok(())
     }
 }

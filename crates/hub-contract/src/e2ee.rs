@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 /// Current [`E2eeEnvelope`] format version.
-pub const E2EE_ENVELOPE_VERSION: u8 = 1;
+pub const E2EE_ENVELOPE_VERSION: u8 = 2;
 
 /// Current [`AccountRecoveryDescriptor`] format version (contract 1.16).
 pub const ACCOUNT_RECOVERY_VERSION: u8 = 1;
@@ -259,7 +259,7 @@ pub fn revision_aad_for_asset(
 /// Metadata header describing an encrypted blob stored or relayed by Hub (1.9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct E2eeEnvelope {
-    /// Must be [`E2EE_ENVELOPE_VERSION`] (`1`).
+    /// Must be [`E2EE_ENVELOPE_VERSION`] (`2`).
     pub version: u8,
     pub cipher: E2eeCipher,
     pub key_epoch: u32,

@@ -3018,7 +3018,12 @@ impl App {
             self.say(Level::Error, error);
             return;
         }
-        if saved || (opened.is_some() && own) {
+        if let Some(opened_path) = &opened {
+            if own {
+                let key = opened_path.as_ref().map(|p| p.display().to_string());
+                self.assistant.document_assistant_opened(key.as_deref());
+            }
+        } else if saved {
             self.sync_assistant_project_path();
         }
         self.files
