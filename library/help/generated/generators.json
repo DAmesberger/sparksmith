@@ -13641,6 +13641,90 @@
           "tier": "advanced"
         },
         {
+          "key": "ep_length",
+          "label": "Exposed pad length (x)",
+          "help": "Exposed thermal pad PCB land length along x (e.g. HTSSOP PowerPAD); 0 for no exposed pad.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
+          "key": "ep_width",
+          "label": "Exposed pad width (y)",
+          "help": "Exposed thermal pad PCB land width along y (must clear the gull-wing inner lands); 0 for no exposed pad.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
+          "key": "ep_body_length",
+          "label": "3D exposed plate length (x)",
+          "help": "Optional 3D metal thermal plate length along x on the package underside; 0 defaults to ep_length clamped inside the body.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
+          "key": "ep_body_width",
+          "label": "3D exposed plate width (y)",
+          "help": "Optional 3D metal thermal plate width along y on the package underside; 0 defaults to ep_width clamped inside the body.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
+          "key": "ep_paste_percent",
+          "label": "Exposed pad paste coverage (%)",
+          "help": "Target solder-paste coverage on the exposed pad as a segmented window grid (1–99%), 100 for a single full opening, or 0 for no paste.",
+          "type": {
+            "count": {
+              "min": 0,
+              "max": 100,
+              "step": 5
+            }
+          },
+          "default": 60,
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
+          "key": "ep_terminal",
+          "label": "Exposed pad terminal number",
+          "help": "Terminal designation for the exposed thermal pad (e.g. \"17\" or \"EP\"); empty defaults to pins + 1.",
+          "type": {
+            "text": {
+              "max_chars": 16
+            }
+          },
+          "default": "",
+          "group": "exposed pad",
+          "tier": "advanced"
+        },
+        {
           "key": "pin1_bevel",
           "label": "Bevelled pin-1 edge",
           "help": "Two sides only: the top edge along the pin-1 row bevelled at 45°, as many SOIC outlines mark pin 1 (with the dimple).",
@@ -15327,6 +15411,12 @@
       "generator/gull-wing#land_row_span",
       "generator/gull-wing#land_inner_span",
       "generator/gull-wing#land_outer_span",
+      "generator/gull-wing#ep_length",
+      "generator/gull-wing#ep_width",
+      "generator/gull-wing#ep_body_length",
+      "generator/gull-wing#ep_body_width",
+      "generator/gull-wing#ep_paste_percent",
+      "generator/gull-wing#ep_terminal",
       "generator/gull-wing#pin1_bevel",
       "generator/gull-wing#marking",
       "generator/gull-wing#marking_height",
@@ -15541,6 +15631,180 @@
           },
           "default": 0,
           "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_body_length",
+    "title": "3D exposed plate length (x)",
+    "summary": "Optional 3D metal thermal plate length along x on the package underside; 0 defaults to ep_length clamped inside the body.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_body_length",
+          "label": "3D exposed plate length (x)",
+          "help": "Optional 3D metal thermal plate length along x on the package underside; 0 defaults to ep_length clamped inside the body.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_body_width",
+    "title": "3D exposed plate width (y)",
+    "summary": "Optional 3D metal thermal plate width along y on the package underside; 0 defaults to ep_width clamped inside the body.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_body_width",
+          "label": "3D exposed plate width (y)",
+          "help": "Optional 3D metal thermal plate width along y on the package underside; 0 defaults to ep_width clamped inside the body.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_length",
+    "title": "Exposed pad length (x)",
+    "summary": "Exposed thermal pad PCB land length along x (e.g. HTSSOP PowerPAD); 0 for no exposed pad.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_length",
+          "label": "Exposed pad length (x)",
+          "help": "Exposed thermal pad PCB land length along x (e.g. HTSSOP PowerPAD); 0 for no exposed pad.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_paste_percent",
+    "title": "Exposed pad paste coverage (%)",
+    "summary": "Target solder-paste coverage on the exposed pad as a segmented window grid (1–99%), 100 for a single full opening, or 0 for no paste.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_paste_percent",
+          "label": "Exposed pad paste coverage (%)",
+          "help": "Target solder-paste coverage on the exposed pad as a segmented window grid (1–99%), 100 for a single full opening, or 0 for no paste.",
+          "type": {
+            "count": {
+              "min": 0,
+              "max": 100,
+              "step": 5
+            }
+          },
+          "default": 60,
+          "group": "exposed pad",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_terminal",
+    "title": "Exposed pad terminal number",
+    "summary": "Terminal designation for the exposed thermal pad (e.g. \"17\" or \"EP\"); empty defaults to pins + 1.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_terminal",
+          "label": "Exposed pad terminal number",
+          "help": "Terminal designation for the exposed thermal pad (e.g. \"17\" or \"EP\"); empty defaults to pins + 1.",
+          "type": {
+            "text": {
+              "max_chars": 16
+            }
+          },
+          "default": "",
+          "group": "exposed pad",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#ep_width",
+    "title": "Exposed pad width (y)",
+    "summary": "Exposed thermal pad PCB land width along y (must clear the gull-wing inner lands); 0 for no exposed pad.",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "ep_width",
+          "label": "Exposed pad width (y)",
+          "help": "Exposed thermal pad PCB land width along y (must clear the gull-wing inner lands); 0 for no exposed pad.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
           "tier": "advanced"
         }
       ],

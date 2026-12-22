@@ -1069,7 +1069,7 @@ fn enum_from_query_parses_validates_needs_reach_and_extracts_fab_profiles() -> F
     value["needs"]
         .as_array_mut()
         .ok_or("needs array")?
-        .push(json!({"module": "rules", "major": 2, "minor": 0}));
+        .push(json!({"module": "rules", "major": 4, "minor": 0}));
     value["reach"]["rules"] = json!("read");
     value["inputs"]["fab_profile"] = json!({
         "type": "enum_from",

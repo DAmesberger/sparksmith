@@ -2460,6 +2460,21 @@
     }
   },
   {
+    "id": "finding/footprint.mask_opening_empty",
+    "title": "Empty solder mask opening",
+    "summary": "Empty solder mask opening",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": "publish",
+      "group": "Empty solder mask opening",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/footprint.mask_web",
     "title": "Thin solder-mask webs",
     "summary": "Thin solder-mask webs",
@@ -2469,6 +2484,21 @@
       "severity": "warning",
       "blocks": null,
       "group": "Thin solder-mask webs",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/footprint.mask_window_shape",
+    "title": "Mask window shape",
+    "summary": "Mask window shape",
+    "since": "0.3.5",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": "publish",
+      "group": "Mask window shape",
       "fix": "",
       "fixed_by": [],
       "checks": null

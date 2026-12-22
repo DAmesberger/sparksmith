@@ -2,7 +2,7 @@
 {
   "covers": {
     "entry/library.generate_part": "d32cc5d806b69903",
-    "entry/library.match_generators": "236dbc2a6306138d"
+    "entry/library.match_generators": "a069870c5304a258"
   },
   "id": "guide/generators-connectors",
   "keywords": [

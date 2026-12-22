@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "gull-wing.wasm",
-    "sha256": "4723b838b212b62d7f87f9a9513b27dbee74f8e57abc674ae2f9622bf891dae5"
+    "sha256": "09909fb5722b5a737e2e4ade868e7a2881366d04b63796dc94a892a70be24b80"
   },
   "name": "gull-wing",
   "parts": [
@@ -12,6 +12,13 @@
       "provenance": "Original work, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`, at a LQFP-48 7 × 7 mm (JEDEC MS-026 proportions); the gull-wing generator gives every dimension. The moulding follows Microchip's 8-lead SOIC drawing C04-057 (mould draft 5–15° top and bottom, optional pin-1 chamfer h 0.25–0.50 mm) and Fairchild/onsemi's SOIC drawings (pin-1 bevel edge as option A); bends, rounds and dimple size are estimated. Looked at, never copied: the manufacturers' photographs and package drawings cited; no vendor drawing, CAD model or EDA library data copied.",
       "sha256": "a8c37e49767cf6ba718250f6f141fe6ac6aadeb67a1f73fd4225b83db5f908e6",
       "title": "Gull-wing package, four sides"
+    },
+    {
+      "file": "parts/gull-wing-four-sided-ep.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work derived from gull-wing-four-sided.solidcraft through SolidCraft commands by adding a parametric bottom exposed thermal plate and pocket cut.",
+      "sha256": "fe496f0ccef0e4c1cac4425c6efc8003b123f0001a13cbdc15fc596af91d5dcc",
+      "title": "Gull-wing package, four sides, exposed thermal pad"
     },
     {
       "file": "parts/gull-wing-two-sided.solidcraft",
@@ -26,6 +33,20 @@
       "provenance": "Original work, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`, at a SOIC-8 3.9 mm (JEDEC MS-012 proportions); the gull-wing generator gives every dimension. The moulding follows Microchip's 8-lead SOIC drawing C04-057 (mould draft 5–15° top and bottom, optional pin-1 chamfer h 0.25–0.50 mm) and Fairchild/onsemi's SOIC drawings (pin-1 bevel edge as option A); bends, rounds and dimple size are estimated. Looked at, never copied: the manufacturers' photographs and package drawings cited; no vendor drawing, CAD model or EDA library data copied.",
       "sha256": "fc94e518c66d51d2612006e58cdd95c37e8f24fc97074858ef3003e050cbf3ac",
       "title": "Gull-wing package, two sides, bevelled pin-1 edge"
+    },
+    {
+      "file": "parts/gull-wing-two-sided-bevel-ep.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work derived from gull-wing-two-sided-bevel.solidcraft through SolidCraft commands by adding a parametric bottom exposed thermal plate and pocket cut.",
+      "sha256": "65a5a85be20d508043dac40390420e6dea47b5d76df79465dc5c0f4314fef5e2",
+      "title": "Gull-wing package, two sides, bevelled pin-1 edge, exposed thermal pad"
+    },
+    {
+      "file": "parts/gull-wing-two-sided-ep.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work derived from gull-wing-two-sided.solidcraft through SolidCraft commands by adding a parametric bottom exposed thermal plate and pocket cut.",
+      "sha256": "afede683545c548e35f09c2ceda776f25e611fa092a40c9df56c269dce646aba",
+      "title": "Gull-wing package, two sides, exposed thermal pad"
     }
   ]
 }
