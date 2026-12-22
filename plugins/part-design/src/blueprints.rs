@@ -31,6 +31,8 @@ pub struct Work {
     reviewed: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
     visual_only: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    actor: String,
 }
 
 impl Work {
@@ -570,7 +572,19 @@ fn targets(state: &State, view: &str) -> Option<Decision> {
     })
 }
 
+#[cfg(test)]
 pub fn answered(state: &mut State, what: &str, action: &str, values: &str) -> Vec<Request> {
+    answered_by(state, what, action, values, "person")
+}
+
+pub fn answered_by(
+    state: &mut State,
+    what: &str,
+    action: &str,
+    values: &str,
+    actor: &str,
+) -> Vec<Request> {
+    state.blueprint.actor = crate::respondent(actor).into();
     if what == "blueprint-review" {
         match action {
             "leave" => return finish(state, "Skipped during review."),
@@ -644,7 +658,11 @@ fn record(state: &mut State, applied: Option<u64>, why: &str) -> Vec<Request> {
     let visual_only = state.blueprint.visual_only;
     d.answer = Some(answer(
         &value,
-        if checked { "person" } else { "model" },
+        if checked {
+            crate::respondent(&state.blueprint.actor)
+        } else {
+            "model"
+        },
         summary,
         if checked && visual_only {
             vec![

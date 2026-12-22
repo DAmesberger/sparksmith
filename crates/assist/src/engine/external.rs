@@ -181,6 +181,11 @@ pub struct SubmitAnswer {
     /// Accept the recommended decision value or primary item action.
     #[serde(default)]
     pub accept_recommended: bool,
+    /// Who submitted this answer (`"agent"` or `"person"`). Defaults to
+    /// `"agent"` for external/CLI/MCP workflow runs so headless runs never
+    /// claim human sign-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 impl From<WorkflowSubmitParams> for SubmitAnswer {
@@ -197,6 +202,7 @@ impl From<WorkflowSubmitParams> for SubmitAnswer {
             values: params.values,
             value: params.value,
             accept_recommended: params.accept_recommended,
+            actor: params.actor,
         }
     }
 }
@@ -702,12 +708,17 @@ impl ExternalDriver {
                     samples: Vec::new(),
                 }
             }
-            ValidatedSubmit::Decision { request_id, value } => {
+            ValidatedSubmit::Decision {
+                request_id,
+                value,
+                actor,
+            } => {
                 self.state.shown_decisions.remove(&request_id);
                 Event::Answer {
                     id: request_id,
                     action: "choose".into(),
                     values: view::text(&json!({"value": value}))?,
+                    actor,
                 }
             }
             ValidatedSubmit::Item {
@@ -715,6 +726,7 @@ impl ExternalDriver {
                 waits,
                 action,
                 values,
+                actor,
             } => {
                 let encoded = view::text(&values)?;
                 match waits {
@@ -722,6 +734,7 @@ impl ExternalDriver {
                         id: request_id,
                         action,
                         values: encoded,
+                        actor,
                     },
                     Waits::Once | Waits::No => {
                         self.state.shown_items.remove(&request_id);
@@ -729,6 +742,7 @@ impl ExternalDriver {
                             id: request_id,
                             action,
                             values: encoded,
+                            actor,
                         }
                     }
                 }
@@ -875,6 +889,7 @@ impl ExternalDriver {
         request_id: u32,
         submit: SubmitAnswer,
     ) -> Result<ValidatedSubmit, String> {
+        let actor = normalize_external_actor(submit.actor.as_deref())?;
         let Some(shown) = self.state.shown_decisions.get(&request_id) else {
             return Err(format!("decision request {request_id} is no longer open"));
         };
@@ -915,6 +930,10 @@ impl ExternalDriver {
         };
 
         if !shown.decision.candidates.is_empty()
+            && !matches!(
+                shown.decision.id.as_str(),
+                "part/number" | "pages/revise" | "marking/page"
+            )
             && !shown
                 .decision
                 .candidates
@@ -938,6 +957,7 @@ impl ExternalDriver {
         Ok(ValidatedSubmit::Decision {
             request_id,
             value: chosen,
+            actor,
         })
     }
 
@@ -946,6 +966,7 @@ impl ExternalDriver {
         request_id: u32,
         submit: SubmitAnswer,
     ) -> Result<ValidatedSubmit, String> {
+        let actor = normalize_external_actor(submit.actor.as_deref())?;
         let Some(shown) = self.state.shown_items.get(&request_id) else {
             return Err(format!("item request {request_id} is no longer open"));
         };
@@ -997,6 +1018,7 @@ impl ExternalDriver {
             waits: shown.waits,
             action,
             values,
+            actor,
         })
     }
 
@@ -1429,6 +1451,7 @@ impl ExternalDriver {
                                         id,
                                         action: "choose".into(),
                                         values,
+                                        actor: "agent".into(),
                                     });
                                     break;
                                 }
@@ -1480,6 +1503,7 @@ impl ExternalDriver {
                                     id,
                                     action,
                                     values: "{}".into(),
+                                    actor: "agent".into(),
                                 },
                                 Waits::Once | Waits::No => {
                                     self.state.shown_items.remove(&id);
@@ -1487,6 +1511,7 @@ impl ExternalDriver {
                                         id,
                                         action,
                                         values: "{}".into(),
+                                        actor: "agent".into(),
                                     }
                                 }
                             };
@@ -1799,13 +1824,25 @@ enum ValidatedSubmit {
     Decision {
         request_id: u32,
         value: String,
+        actor: String,
     },
     Item {
         request_id: u32,
         waits: Waits,
         action: String,
         values: Value,
+        actor: String,
     },
+}
+
+fn normalize_external_actor(raw: Option<&str>) -> Result<String, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("agent") => Ok("agent".into()),
+        Some("person") => Ok("person".into()),
+        Some(other) => Err(format!(
+            "invalid `actor` {other:?}; expected \"agent\" or \"person\""
+        )),
+    }
 }
 
 fn safe_recommended_decision(decision: &Decision, recommended: &str) -> Option<String> {
@@ -2248,4 +2285,24 @@ fn sha256_path(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let digest = Sha256::digest(&bytes);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod actor_tests {
+    use super::normalize_external_actor;
+
+    #[test]
+    fn d3_external_driver_actor_defaults_to_agent_and_rejects_unknown() {
+        assert_eq!(normalize_external_actor(None).as_deref(), Ok("agent"));
+        assert_eq!(normalize_external_actor(Some("")).as_deref(), Ok("agent"));
+        assert_eq!(
+            normalize_external_actor(Some("agent")).as_deref(),
+            Ok("agent")
+        );
+        assert_eq!(
+            normalize_external_actor(Some("person")).as_deref(),
+            Ok("person")
+        );
+        assert!(normalize_external_actor(Some("admin")).is_err());
+    }
 }

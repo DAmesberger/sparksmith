@@ -164,8 +164,17 @@ fn seen_as(event: &Event) -> Option<String> {
             refusals,
             ..
         } => serde_json::json!({"model": id, "answers": answers, "refusals": refusals}),
-        Event::Answer { id, action, values } => {
-            serde_json::json!({"answer": id, "action": action, "values": values})
+        Event::Answer {
+            id,
+            action,
+            values,
+            actor,
+        } => {
+            if actor.is_empty() {
+                serde_json::json!({"answer": id, "action": action, "values": values})
+            } else {
+                serde_json::json!({"answer": id, "action": action, "values": values, "actor": actor})
+            }
         }
         Event::Child {
             id,
@@ -274,10 +283,9 @@ impl Run {
                 self.limits.content_mib
             ));
         }
-        if let Some(seen) = seen_as(&event)
-            && !self
-                .met
-                .insert(sha256(&[self.state.as_bytes(), seen.as_bytes()]))
+        let seen_key = seen_as(&event).map(|seen| sha256(&[self.state.as_bytes(), seen.as_bytes()]));
+        if let Some(ref key) = seen_key
+            && self.met.contains(key)
         {
             return Err(
                 "The plugin got the same answer in the same state a second time, so it would go round for ever. The run was stopped."
@@ -285,7 +293,10 @@ impl Run {
             );
         }
         let started = Instant::now();
-        let Stepped { output, fuel } = stepper.step(&self.state, &event)?;
+        let Stepped { output, fuel } = step_compat(stepper, &self.state, &event)?;
+        if let Some(key) = seen_key {
+            self.met.insert(key);
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         output.check().map_err(|problem| problem.message)?;
         // The step is taken: what it answered is closed, and a restart or a
@@ -406,14 +417,47 @@ impl Run {
     }
 }
 
+/// Step `stepper` with a single compatibility retry for legacy prebuilt WASM
+/// bundles compiled before `actor` was added to `Event::Answer`/`Event::Input`.
+fn step_compat(stepper: &dyn Stepper, state: &str, event: &Event) -> Result<Stepped, String> {
+    match stepper.step(state, event) {
+        Ok(stepped) => Ok(stepped),
+        Err(why) if why.contains("unknown field `actor`") => {
+            let legacy = match event {
+                Event::Answer {
+                    id, action, values, ..
+                } => Some(Event::Answer {
+                    id: *id,
+                    action: action.clone(),
+                    values: values.clone(),
+                    actor: String::new(),
+                }),
+                Event::Input {
+                    id, action, values, ..
+                } => Some(Event::Input {
+                    id: *id,
+                    action: action.clone(),
+                    values: values.clone(),
+                    actor: String::new(),
+                }),
+                _ => None,
+            };
+            match legacy {
+                Some(legacy_event) => stepper.step(state, &legacy_event),
+                None => Err(why),
+            }
+        }
+        Err(why) => Err(why),
+    }
+}
+
 /// Replay recorded rows on `stepper`: each row's event, on the state the
 /// row before it left, must give the recorded state and requests again. No
 /// model and no entry is called. The first difference, in words.
 pub fn replay(stepper: &dyn Stepper, rows: &[StepRow]) -> Result<(), String> {
     let mut state = String::new();
     for row in rows {
-        let Stepped { output, .. } = stepper
-            .step(&state, &row.event)
+        let Stepped { output, .. } = step_compat(stepper, &state, &row.event)
             .map_err(|why| format!("step {}: {why}", row.n))?;
         if sha256(&[output.state.as_bytes()]) != row.state_sha256 {
             return Err(format!(

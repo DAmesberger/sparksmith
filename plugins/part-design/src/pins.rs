@@ -1224,22 +1224,336 @@ pub fn is_diagram_only(state: &State, text: &str) -> bool {
     })
 }
 
+/// Whether a terminal row is an exposed / thermal / metal pad (`EP`, `PAD`,
+/// `DAP`, `TAB`, `THERMAL PAD`, `EXPOSED PAD`, etc.) whose name/description
+/// may appear on the package drawing or land-pattern page rather than the
+/// pin-table page.
+pub(crate) fn is_exposed_pad_tokens(number: &str, name: &str) -> bool {
+    fn is_ep_token(s: &str) -> bool {
+        let norm = s.trim().to_ascii_lowercase();
+        matches!(
+            norm.as_str(),
+            "ep" | "epad"
+                | "e-pad"
+                | "pad"
+                | "dap"
+                | "tab"
+                | "thermal pad"
+                | "exposed pad"
+                | "exposed thermal pad"
+                | "exposed die pad"
+                | "metal pad"
+                | "center pad"
+                | "centre pad"
+                | "heatsink"
+                | "heat sink"
+                | "slug"
+        ) || norm.starts_with("ep ")
+            || norm.starts_with("ep(")
+            || norm.starts_with("ep/")
+            || norm.contains("exposed pad")
+            || norm.contains("thermal pad")
+            || norm.contains("metal pad")
+    }
+    is_ep_token(number) || is_ep_token(name)
+}
+
+pub(crate) fn is_exposed_pad_row(row: &Seen) -> bool {
+    is_exposed_pad_tokens(&row.number, &row.name)
+}
+
+/// Whether `text` explicitly describes an exposed / metal / thermal pad on a
+/// package drawing or land-pattern page (e.g. Winbond WSON-8 "metal pad area
+/// on the bottom center of the package").
+fn page_describes_exposed_pad(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "exposed pad",
+        "thermal pad",
+        "metal pad",
+        "die attach pad",
+        "exposed die pad",
+        "exposed thermal pad",
+        "center pad",
+        "centre pad",
+        "epad",
+        "e-pad",
+        "powerpad",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// Explicit cathode polarity phrasing printed on a 2-terminal diode/TVS page.
+pub(crate) fn diode_polarity_evidence(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    for phrase in [
+        "cathode band",
+        "cathode bar",
+        "color band denotes cathode",
+        "colour band denotes cathode",
+        "polarity band",
+        "cathode mark",
+        "cathode indicator",
+        "band indicates cathode",
+        "stripe indicates cathode",
+        "cathode end",
+        "cathode line",
+        "cathode polarity",
+    ] {
+        if lower.contains(phrase) {
+            return Some(phrase);
+        }
+    }
+    if lower.contains("cathode")
+        && ["band", "bar", "stripe", "mark", "polarity", "unidirectional"]
+            .iter()
+            .any(|kw| lower.contains(kw))
+    {
+        return Some("cathode polarity");
+    }
+    None
+}
+
+/// Explicit bidirectional / non-polarized phrasing printed on a 2-terminal
+/// TVS / passive device page.
+pub(crate) fn bidirectional_evidence(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    [
+        "bidirectional",
+        "bi-directional",
+        "non-polarized",
+        "nonpolarized",
+        "no polarity",
+    ]
+    .into_iter()
+    .find(|&phrase| lower.contains(phrase))
+}
+
+fn is_diode_terminal_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "cathode" | "anode" | "k" | "a")
+}
+
+fn is_unnamed_passive_terminal_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "1" | "2" | "a1" | "a2" | "p1" | "p2" | "t1" | "t2" | "io1" | "io2" | "term1" | "term2"
+    )
+}
+
+/// Whether `row` is substantiated by explicit 2-terminal diode polarity or
+/// bidirectional evidence on `page_text` (strictly limited to 2-terminal parts).
+pub(crate) fn two_terminal_evidence(
+    state: &State,
+    row: &Seen,
+    page_text: &str,
+) -> Option<&'static str> {
+    if state.terminals != 2 || state.chunk_rows.len() > 2 {
+        return None;
+    }
+    if is_diode_terminal_name(&row.name) {
+        return diode_polarity_evidence(page_text);
+    }
+    let all_passive = row.directions.is_empty()
+        || row
+            .directions
+            .iter()
+            .all(|d| d.trim().eq_ignore_ascii_case("passive"));
+    if all_passive && is_unnamed_passive_terminal_name(&row.name) {
+        return bidirectional_evidence(page_text);
+    }
+    None
+}
+
+/// Check if an exposed pad row is printed on any allowed page (`pin_pages` or
+/// cited package/drawing/land-pattern pages), returning the matching page if found.
+pub(crate) fn find_exposed_pad_page(
+    state: &State,
+    row: &Seen,
+    pages: &BTreeMap<u32, String>,
+    raw_text: &str,
+) -> Option<u32> {
+    if !is_exposed_pad_row(row) {
+        return None;
+    }
+    let pin_pages = state.pages.pin_page_list();
+    let pkg_pages = state.pages.package_page_list();
+    if pages.is_empty() {
+        return (printed(raw_text, &row.name) || page_describes_exposed_pad(raw_text))
+            .then_some(row.page.unwrap_or(state.pages.pin_table));
+    }
+    if let Some(p) = row.page
+        && (pin_pages.contains(&p) || pkg_pages.contains(&p))
+        && let Some(t) = pages.get(&p)
+        && (printed(t, &row.name) || (pkg_pages.contains(&p) && page_describes_exposed_pad(t)))
+    {
+        return Some(p);
+    }
+    for p in pin_pages.iter().copied() {
+        if let Some(t) = pages.get(&p)
+            && printed(t, &row.name)
+        {
+            return Some(p);
+        }
+    }
+    for p in pkg_pages.iter().copied() {
+        if let Some(t) = pages.get(&p)
+            && (printed(t, &row.name) || page_describes_exposed_pad(t))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Whether `state.chunk_rows` contains an exposed pad row that failed on the
+/// pin-table page alone and can be checked against already-cited package pages.
+pub(crate) fn missing_only_exposed_pad(state: &State, text: &str) -> bool {
+    if state.pages.package_page_list().is_empty() {
+        return false;
+    }
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut saw_missing_ep = false;
+    for row in &state.chunk_rows {
+        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        let name_ok = printed(page_text, &row.name)
+            || two_terminal_evidence(state, row, page_text).is_some();
+        let type_ok = no_type(&row.code) || printed(page_text, &row.code);
+        if !name_ok || !type_ok {
+            if is_exposed_pad_row(row) && type_ok {
+                saw_missing_ep = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_missing_ep
+}
+
+/// Page text strictly scoped to `pin_pages` for a non-EP pin row.
+fn pin_page_text_for_row<'a>(
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
+    row: &Seen,
+) -> &'a str {
+    if pages.is_empty() {
+        return raw_text;
+    }
+    match row.page {
+        Some(p) if pin_pages.is_empty() || pin_pages.contains(&p) => {
+            pages.get(&p).map(String::as_str).unwrap_or_default()
+        }
+        Some(_) => "",
+        None => {
+            if let Some(first) = pin_pages.first() {
+                pages.get(first).map(String::as_str).unwrap_or_default()
+            } else {
+                raw_text
+            }
+        }
+    }
+}
+
+/// Verify every exposed-pad row in `state.chunk_rows` against package/drawing/
+/// land-pattern page text (`pkg_text`), updating each verified EP row's page
+/// citation. Returns `None` when every EP row is substantiated, or `Some(why)`
+/// naming the unsubstantiated EP row(s).
+pub(crate) fn verify_exposed_pad_on_package_pages(
+    state: &mut State,
+    pkg_text: &str,
+) -> Option<String> {
+    let pages = crate::rules::sections(pkg_text);
+    let mut missing = Vec::new();
+    let mut ep_pages: Vec<(usize, u32)> = Vec::new();
+    for (idx, row) in state.chunk_rows.iter().enumerate() {
+        if !is_exposed_pad_row(row) {
+            continue;
+        }
+        if let Some(ep_page) = find_exposed_pad_page(state, row, &pages, pkg_text) {
+            ep_pages.push((idx, ep_page));
+        } else {
+            missing.push(format!("pin {}'s name {}", row.number, row.name));
+        }
+    }
+    if !missing.is_empty() {
+        return Some(format!(
+            "Not printed on {} or package drawing pages as given: {}.",
+            state.pages.pin_pages_words(),
+            missing.join(", ")
+        ));
+    }
+    for (idx, ep_page) in ep_pages {
+        if let Some(row) = state.chunk_rows.get_mut(idx) {
+            row.page = Some(ep_page);
+        }
+    }
+    None
+}
+
+/// Record exact EP page citations and 2-terminal polarity/bidirectional evidence
+/// onto `state` after `not_on_page` succeeds against `text`.
+pub(crate) fn record_cite_evidence(state: &mut State, text: &str) {
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut polarity_note = String::new();
+    let mut ep_pages: Vec<(usize, u32)> = Vec::new();
+    for (idx, row) in state.chunk_rows.iter().enumerate() {
+        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        if !printed(page_text, &row.name) {
+            if let Some(ev) = two_terminal_evidence(state, row, page_text) {
+                if polarity_note.is_empty() {
+                    polarity_note = ev.to_string();
+                }
+            } else if let Some(ep_page) = find_exposed_pad_page(state, row, &pages, text) {
+                ep_pages.push((idx, ep_page));
+            }
+        }
+    }
+    for (idx, ep_page) in ep_pages {
+        if let Some(row) = state.chunk_rows.get_mut(idx) {
+            row.page = Some(ep_page);
+        }
+    }
+    if !polarity_note.is_empty() {
+        state.pin_polarity_evidence = polarity_note;
+    }
+}
+
 /// Why the rows of a chunk are not as the page prints them: each name and
-/// type that is not on the pin table's page. None when every one is.
+/// type that is not on the pin table's page (or package page for an exposed
+/// pad, or explicit polarity/bidirectional evidence for a 2-terminal device).
+/// None when every one is substantiated.
 pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     let mut missing = Vec::new();
     let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
     for row in &state.chunk_rows {
-        let text = match row.page {
-            Some(page) if !pages.is_empty() => {
-                pages.get(&page).map(String::as_str).unwrap_or_default()
-            }
-            _ => text,
-        };
-        if !printed(text, &row.name) {
+        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        let name_ok = printed(page_text, &row.name)
+            || two_terminal_evidence(state, row, page_text).is_some()
+            || (is_exposed_pad_row(row) && find_exposed_pad_page(state, row, &pages, text).is_some())
+            || (row.page.is_none()
+                && !pages.is_empty()
+                && pin_pages.len() > 1
+                && pin_pages
+                    .iter()
+                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.name))));
+        if !name_ok {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
         }
-        if !no_type(&row.code) && !printed(text, &row.code) {
+        let type_ok = no_type(&row.code)
+            || printed(page_text, &row.code)
+            || (row.page.is_none()
+                && !pages.is_empty()
+                && pin_pages.len() > 1
+                && pin_pages
+                    .iter()
+                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
+        if !type_ok {
             missing.push(format!("pin {}'s type {}", row.number, row.code));
         }
     }
@@ -1309,6 +1623,15 @@ fn printed_evidence(state: &State, row: &Seen) -> Evidence {
     let mut evidence = row_page(state, row);
     if state.pin_page_diagram {
         evidence.location = "pin diagram (visual)".into();
+    } else if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
+        evidence.location = "polarity specification".into();
+        evidence.quote = state.pin_polarity_evidence.clone();
+    } else if is_exposed_pad_row(row)
+        && row
+            .page
+            .is_some_and(|p| state.pages.package_page_list().contains(&p))
+    {
+        evidence.location = "package drawing".into();
     } else if !no_type(&row.code) {
         evidence.location = "pin table, type".into();
         evidence.quote = row.code.clone();
@@ -1359,12 +1682,30 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
         Answer {
             value: row.name.clone(),
             by: "model".into(),
-            why: cut(format!(
-                "Read off {} of {}; type {} as printed.",
-                state.pages.pin_pages_words(),
-                state.pages.document,
-                row.code
-            )),
+            why: cut(if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
+                format!(
+                    "Read off {} of {}; substantiated by printed \"{}\".",
+                    state.pages.pin_pages_words(),
+                    state.pages.document,
+                    state.pin_polarity_evidence
+                )
+            } else if is_exposed_pad_row(row)
+                && let Some(ep_page) = row
+                    .page
+                    .filter(|p| state.pages.package_page_list().contains(p))
+            {
+                format!(
+                    "Exposed pad read off page {} of {}.",
+                    ep_page, state.pages.document
+                )
+            } else {
+                format!(
+                    "Read off {} of {}; type {} as printed.",
+                    state.pages.pin_pages_words(),
+                    state.pages.document,
+                    row.code
+                )
+            }),
             verified: verified_list,
             confidence,
             usage: Usage::default(),
@@ -1879,13 +2220,17 @@ fn chunk_edit(
                 number
             ));
         }
-        if let Some(page) = row.page
-            && !(state.pages.pin_table..=state.pages.pin_table_last.max(state.pages.pin_table))
-                .contains(&page)
-        {
-            return Err(format!(
-                "Pin {number}: page {page} is outside the pin table."
-            ));
+        if let Some(page) = row.page {
+            let in_pin_table = (state.pages.pin_table
+                ..=state.pages.pin_table_last.max(state.pages.pin_table))
+                .contains(&page);
+            let allowed_ep_page = is_exposed_pad_tokens(&number, &row.name)
+                && state.pages.package_page_list().contains(&page);
+            if !in_pin_table && !allowed_ep_page {
+                return Err(format!(
+                    "Pin {number}: page {page} is outside the pin table."
+                ));
+            }
         }
         if row.functions.len() > MAX_FUNCTIONS {
             return Err(format!(
@@ -2496,6 +2841,81 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.pin_text.clone(),
             want: vec!["/text".into()],
         },
+        "pin-cite-chunk" => {
+            // Bounded chunk read for multi-page pin tables whose combined text
+            // exceeded EVENT_BYTES: read only the distinct pages cited by this chunk.
+            let mut cited: Vec<u32> = state
+                .chunk_rows
+                .iter()
+                .filter_map(|r| r.page)
+                .filter(|p| state.pages.pin_page_list().contains(p))
+                .collect();
+            cited.sort_unstable();
+            cited.dedup();
+            cited.truncate(4);
+            let pages = if cited.is_empty() {
+                state.pages.pin_table.to_string()
+            } else {
+                cited
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            call(
+                "assist.document_text",
+                crate::text_map(&[
+                    ("document", state.pages.document.clone()),
+                    ("pages", pages),
+                ]),
+                &["/text"],
+            )
+        }
+        "pin-ep-cite" => {
+            let pages = state
+                .pages
+                .package_page_list()
+                .into_iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            call(
+                "assist.document_text",
+                crate::text_map(&[
+                    ("document", state.pages.document.clone()),
+                    ("pages", pages),
+                ]),
+                &["/text"],
+            )
+        }
+        "pages-revise" => Request::Decide {
+            id,
+            decision: crate::Decision {
+                id: "pages/revise".into(),
+                kind: crate::KIND_PAGES.into(),
+                question: cut(format!(
+                    "The pin table on {} of {} could not be verified ({}). Revise the pin-table page range (e.g. \"18-20\" or fields pin_table/pin_table_last) or give up?",
+                    state.pages.pin_pages_words(),
+                    state.pages.document,
+                    state.note
+                )),
+                candidates: vec![
+                    Candidate {
+                        value: "revise_pages".into(),
+                        title: "Revise the pin-table page range".into(),
+                        evidence: Vec::new(),
+                    },
+                    Candidate {
+                        value: "give_up".into(),
+                        title: "Leave the pins unread".into(),
+                        evidence: Vec::new(),
+                    },
+                ],
+                answer: None,
+                status: Status::Person,
+            },
+            recommended: String::new(),
+        },
         "pin-edit" => call(
             "assist.pinout_edit",
             state.pin_edit.clone(),
@@ -2684,10 +3104,28 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
         state.chunk_attempt += 1;
         return ask(state, "pins", Phase::Pins);
     }
+    // Before exhausting into `unread`/`partial`, allow revising/widening the
+    // cited pin-table page range up to twice without losing settled stages.
+    if state.page_revisions < 2
+        && state.pages.pin_table > 0
+        && !state.sheets.is_empty()
+    {
+        return ask(state, "pages-revise", Phase::Pins);
+    }
     // The chunk's attempts, or the table's, are spent: what is written
     // stays, and the count names what is still missing for the person.
     let (from, _) = rows_span(state);
     state.gave_up = cut(format!("rows from {from} could not be read: {why}"));
+    if state.pin_doc.is_empty() {
+        return recount(state, String::new());
+    }
+    ask(state, "pin-count", Phase::PinCount)
+}
+
+/// Complete giving up on the pin step after a `pages-revise` decline.
+pub fn give_up_after_revise(state: &mut State) -> Vec<Request> {
+    let (from, _) = rows_span(state);
+    state.gave_up = cut(format!("rows from {from} could not be read: {}", state.note));
     if state.pin_doc.is_empty() {
         return recount(state, String::new());
     }
@@ -3878,13 +4316,26 @@ struct Answered {
 /// again with the directions as the person left them, records them as the
 /// person's, and previews again before the pins are applied; any other
 /// action leaves the pins read and not applied.
+#[cfg(test)]
 pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    answered_by(state, action, values, "person")
+}
+
+pub fn answered_by(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
     if action != "apply" {
         state.split.clear();
         state.said.clear();
         state.split_batches.clear();
         state.check_loading = None;
-        return finish(state, "read", "the person left them unapplied.");
+        return finish(
+            state,
+            "read",
+            &format!("{} left them unapplied.", crate::actor_phrase(actor)),
+        );
+    }
+    if crate::is_agent(actor) {
+        state.note = "An agent cannot override a refused pin-direction check; fix the evidence, choose 'leave', or have a person confirm it.".into();
+        return crate::ask(state, "pin-check", Phase::PinCheck);
     }
     let answer: Answered = decode!(state, values, "the person's answer");
     let mut split = core::mem::take(&mut state.split);
@@ -5122,6 +5573,7 @@ mod nc_tests {
                                 id,
                                 action: "apply".into(),
                                 values: r#"{"cells":[]}"#.into(),
+                                actor: "person".into(),
                             });
                         }
                         other => return Err(format!("unexpected request {other:?}")),
@@ -5544,6 +5996,222 @@ mod nc_tests {
                 .contains(r#""note":"IO supply domain; decouple each pin.""#),
             "fix_params must preserve pin note: {}",
             blob_state.pin_edit
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d3_agent_cannot_override_refused_pin_directions() -> Result<(), String> {
+        let mut pin_state = crate::tests::started("Bosch BMI270")?;
+        pin_state.pages.document = "bmi270.pdf".into();
+        pin_state.pages.pin_table = 135;
+        pin_state.split = vec![Seen {
+            number: "2".into(),
+            name: "SDX".into(),
+            code: String::new(),
+            directions: vec!["bidirectional".into()],
+            labels: vec!["Aux SDA".into()],
+            codes: Vec::new(),
+            functions: vec![Function {
+                label: "Aux SDA".into(),
+                direction: "bidirectional".into(),
+                code: String::new(),
+                page: 135,
+                signal: String::new(),
+                drive: String::new(),
+                peripheral: String::new(),
+                role: String::new(),
+                mux: String::new(),
+                mux_table: String::new(),
+                output_enable: None,
+                voltage_min_mv: None,
+                voltage_max_mv: None,
+                current_max_ua: None,
+                current_kind: None,
+                max_rate_khz: None,
+                min_edge_ps: None,
+                electrical_source: None,
+                electrical_conditions: Vec::new(),
+                electrical_facts: Vec::new(),
+            }],
+            page: Some(135),
+            ..Default::default()
+        }];
+        pin_state.open.clear();
+        pin_state.open.push(crate::Open {
+            id: 33,
+            what: "pin-check".into(),
+            sheet: 0,
+        });
+        let (after_agent_pins, pin_reqs) = crate::step(
+            Some(pin_state),
+            sparksmith_generator_sdk::step::wire::Event::Answer {
+                id: 33,
+                action: "apply".into(),
+                values: r#"{"cells":[]}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert!(
+            !pin_reqs.iter().any(|r| matches!(r, Request::Record { .. })),
+            "agent override of refused pin directions must never record a decision: {pin_reqs:?}"
+        );
+        assert!(
+            pin_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Item { layout, .. } if layout == "pins")),
+            "agent override must re-open pins check item: {pin_reqs:?}"
+        );
+        assert!(
+            after_agent_pins.note.to_ascii_lowercase().contains("agent"),
+            "refusal note should explain agent cannot override pin directions: {}",
+            after_agent_pins.note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b5_exposed_pad_verified_against_package_page_while_regular_pins_stay_strict() -> Result<(), String> {
+        let mut state = crate::tests::started("Winbond W25Q128JVPIQ")?;
+        state.pages.document = "w25q128.pdf".into();
+        state.pages.pin_table = 6;
+        state.pages.pin_table_last = 6;
+        state.pages.drawing = 70;
+        state.terminals = 9;
+        state.chunk_rows = vec![
+            Seen {
+                number: "1".into(),
+                name: "/CS".into(),
+                code: "I".into(),
+                page: Some(6),
+                ..Default::default()
+            },
+            Seen {
+                number: "EP".into(),
+                name: "EP".into(),
+                code: String::new(),
+                page: Some(70),
+                ..Default::default()
+            },
+        ];
+        // Page 6 has only pins 1..8, while page 70 (drawing/package page) describes the metal pad / EP.
+        let combined = "=== page 6 ===\n1 /CS I Chip Select\n=== page 70 ===\nSection 10.3 WSON-8 Package Outline\nThe metal pad area (EP) on the bottom center of the package is not connected to any internal electrical signals.\n";
+        assert_eq!(
+            not_on_page(&state, combined),
+            None,
+            "EP on package drawing page 70 should pass"
+        );
+
+        // Negative control: a fake non-EP pin printed ONLY on package page 70 must still be refused!
+        state.chunk_rows[1] = Seen {
+            number: "2".into(),
+            name: "SECTION".into(),
+            code: String::new(),
+            page: Some(70),
+            ..Default::default()
+        };
+        assert!(
+            not_on_page(&state, combined).is_some(),
+            "regular non-EP pin printed only on package page must still be refused"
+        );
+
+        // Also test edit_params page-range check: EP citing package drawing page 70 passes,
+        // while a non-EP pin citing package drawing page 70 is rejected!
+        let ep_json = r#"{"pins":[{"number":"EP","name":"EP","type":"","page":70,"functions":[{"label":"EP","direction":"passive"}]}]}"#;
+        assert!(
+            edit_params(&state, ep_json).is_ok(),
+            "EP row citing package drawing page 70 must pass edit_params"
+        );
+        let non_ep_json = r#"{"pins":[{"number":"2","name":"DO","type":"I/O","page":70,"functions":[{"label":"DO","direction":"bidirectional"}]}]}"#;
+        assert!(
+            edit_params(&state, non_ep_json).is_err(),
+            "non-EP row citing package drawing page 70 must be rejected by edit_params"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b8_two_terminal_diode_polarity_and_bidirectional_passive_with_negative_controls() -> Result<(), String> {
+        let bourns_p3 = "=== page 3 ===\nSMAJ Transient Voltage Suppressor Diode Series\nPhysical Specifications\nCase Molded plastic per UL Class 94V-0\nPolarity Cathode band indicates unidirectional device\nNo cathode band indicates bidirectional device\n";
+
+        // 1. Unidirectional diode (SMAJ6.0A): Cathode / Anode accepted from explicit cathode band text.
+        let mut uni = crate::tests::started("Bourns SMAJ6.0A")?;
+        uni.pages.document = "smaj.pdf".into();
+        uni.pages.pin_table = 3;
+        uni.terminals = 2;
+        uni.chunk_rows = vec![
+            Seen {
+                number: "1".into(),
+                name: "Cathode".into(),
+                code: String::new(),
+                directions: vec!["passive".into()],
+                labels: vec!["Cathode".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "Anode".into(),
+                code: String::new(),
+                directions: vec!["passive".into()],
+                labels: vec!["Anode".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            not_on_page(&uni, bourns_p3),
+            None,
+            "2-terminal diode with explicit 'Cathode band' should accept Cathode/Anode"
+        );
+
+        // 2. Bidirectional TVS (SMAJ24CA): unnamed passive terminals 1 & 2 accepted from explicit bidirectional text.
+        let mut bi = crate::tests::started("Bourns SMAJ24CA")?;
+        bi.pages.document = "smaj.pdf".into();
+        bi.pages.pin_table = 3;
+        bi.terminals = 2;
+        bi.chunk_rows = vec![
+            Seen {
+                number: "1".into(),
+                name: "1".into(),
+                code: String::new(),
+                directions: vec!["passive".into()],
+                labels: vec!["1".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "2".into(),
+                code: String::new(),
+                directions: vec!["passive".into()],
+                labels: vec!["2".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            not_on_page(&bi, bourns_p3),
+            None,
+            "2-terminal bidirectional TVS with explicit 'bidirectional' text should accept passive 1/2"
+        );
+
+        // 3. Negative control: 2-terminal page with NO polarity or bidirectional evidence MUST refuse.
+        let blank_p3 = "=== page 3 ===\nPackage Outline Dimensions\nA 3.99 - 4.50 mm\nB 2.54 - 2.79 mm\n";
+        assert!(
+            not_on_page(&uni, blank_p3).is_some(),
+            "2-terminal diode without polarity evidence must fail closed"
+        );
+        assert!(
+            not_on_page(&bi, blank_p3).is_some(),
+            "2-terminal passive without bidirectional evidence must fail closed"
+        );
+
+        // 4. Negative control: 3-terminal part MUST still refuse even when page mentions cathode band.
+        uni.terminals = 3;
+        assert!(
+            not_on_page(&uni, bourns_p3).is_some(),
+            "3-terminal part must never use 2-terminal diode fallback"
         );
         Ok(())
     }

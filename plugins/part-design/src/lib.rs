@@ -439,7 +439,25 @@ fn is_zero(n: &u32) -> bool {
 }
 
 /// The most pages a pin table may run over.
-pub const MAX_PIN_TABLE_PAGES: u32 = 8;
+pub const MAX_PIN_TABLE_PAGES: u32 = 32;
+
+/// Normalize an event's `actor` (`"agent"` stays `"agent"`, empty/legacy or
+/// `"person"` resolves to `"person"`).
+pub(crate) fn respondent(actor: &str) -> &'static str {
+    if is_agent(actor) { "agent" } else { "person" }
+}
+
+pub(crate) fn is_agent(actor: &str) -> bool {
+    actor.trim().eq_ignore_ascii_case("agent")
+}
+
+pub(crate) fn actor_phrase(actor: &str) -> &'static str {
+    if is_agent(actor) {
+        "the agent"
+    } else {
+        "the person"
+    }
+}
 
 impl Pages {
     /// The pin table's pages as `document_text` takes them: `14`, or
@@ -458,6 +476,17 @@ impl Pages {
             return Vec::new();
         }
         (self.pin_table..=self.pin_table_last.max(self.pin_table)).collect()
+    }
+
+    /// Cited package-drawing / land-pattern pages (deduplicated, non-zero).
+    pub fn package_page_list(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for p in [self.drawing, self.land_pattern] {
+            if p > 0 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// [`Self::pin_pages_words`] at the start of a sentence, with the verb
@@ -1001,6 +1030,24 @@ pub struct State {
     /// datasheet for the drafted manufacturer Part's metadata.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Who submitted values edits / preset fallback (`"person"` or `"agent"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub values_actor: String,
+    /// Who chose the publish destination folder (`"person"` or `"agent"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_actor: String,
+    /// Direct custom order code submitted on `pub-number` awaiting strict
+    /// verification against the ordering page.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_mpn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_mpn_actor: String,
+    /// Printed 2-terminal polarity or bidirectional evidence backing pin names.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pin_polarity_evidence: String,
+    /// How many times the pin-table page range was revised mid-run (max 2).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page_revisions: u32,
 }
 
 /// A reply, an answer or a child's result the plugin reads, decoded; or
@@ -1610,7 +1657,10 @@ fn request_for(state: &State, entry: &Open) -> Request {
             rules::request(state, what, entry.id, entry.sheet)
                 .unwrap_or(Request::Close { id: entry.id })
         }
-        what if what.starts_with("pin") || what.starts_with("drafts-") => {
+        what if what.starts_with("pin")
+            || what.starts_with("drafts-")
+            || what == "pages-revise" =>
+        {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
         "form-check" => Request::Data {
@@ -2540,8 +2590,9 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
     })
 }
 
-/// The person's choice between the drawing's values and the made lands.
-fn lands_decision(state: &State, choice: &str) -> Decision {
+/// The person's or agent's choice between the drawing's values and the made lands.
+fn lands_decision(state: &State, choice: &str, actor: &str) -> Decision {
+    let by = respondent(actor);
     let differs = |title: &str, value: &str| Candidate {
         value: value.into(),
         title: title.into(),
@@ -2566,8 +2617,8 @@ fn lands_decision(state: &State, choice: &str) -> Decision {
         ],
         answer: Some(answer(
             choice,
-            "person",
-            "Chosen by the person.".into(),
+            by,
+            format!("Chosen by {}.", actor_phrase(by)),
             Vec::new(),
             Confidence::High,
         )),
@@ -2605,19 +2656,29 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
         answer(
             &state.values,
             if state.preset_only || !state.person_params.is_empty() {
-                "person"
+                respondent(&state.values_actor)
             } else {
                 "model"
             },
             if !state.person_params.is_empty() {
+                let who = if is_agent(&state.values_actor) {
+                    "The agent"
+                } else {
+                    "The person"
+                };
                 pins::cut(format!(
-                    "The person gave the values. {} {}",
+                    "{who} gave the values. {} {}",
                     values_trouble(state),
                     state.note
                 ))
             } else if state.preset_only {
+                let who = if is_agent(&state.values_actor) {
+                    "The agent"
+                } else {
+                    "The person"
+                };
                 pins::cut(format!(
-                    "The person chose the preset {}'s own values. {} {}",
+                    "{who} chose the preset {}'s own values. {} {}",
                     state.preset,
                     values_trouble(state),
                     state.note
@@ -2863,15 +2924,25 @@ fn values_trouble(state: &State) -> String {
     }
 }
 
-/// The package left unmade, as the person chose: their decision recorded,
+/// The package left unmade, as the person or agent chose: their decision recorded,
 /// the values item closed, the run cancelled with why.
+#[allow(dead_code)]
 fn unmade(state: &mut State) -> Vec<Request> {
+    unmade_by(state, "person")
+}
+
+pub(crate) fn unmade_by(state: &mut State, actor: &str) -> Vec<Request> {
+    let by = respondent(actor);
     let decision = values_decision(
         state,
         Some(answer(
             UNMADE,
-            "person",
-            pins::cut(format!("Left unmade by the person: {}", state.note)),
+            by,
+            pins::cut(format!(
+                "Left unmade by {}: {}",
+                actor_phrase(by),
+                state.note
+            )),
             Vec::new(),
             Confidence::High,
         )),
@@ -3159,6 +3230,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 number_best: [0, 0],
                 maker: publish::MakerRead::new(attempts(publish::KIND_MAKER)),
                 description: String::new(),
+                values_actor: String::new(),
+                folder_actor: String::new(),
+                custom_mpn: String::new(),
+                custom_mpn_actor: String::new(),
+                pin_polarity_evidence: String::new(),
+                page_revisions: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -3590,6 +3667,25 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     }
                 }
                 ("pin-cite", refusal) => {
+                    // For multi-page pin tables (up to 32 pages) whose combined text
+                    // exceeds EVENT_BYTES, fall back to a bounded per-chunk page read.
+                    if (refusal.is_some() || cut) && state.pages.pin_page_list().len() > 1 {
+                        ask(&mut state, "pin-cite-chunk", Phase::PinCite)
+                    } else {
+                        #[derive(Default, Deserialize)]
+                        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                        struct Page {
+                            #[serde(rename = "/text", default)]
+                            text: String,
+                        }
+                        let page: Page = match refusal {
+                            None => crate::decoded(&view, "the engine's reply")?,
+                            Some(_) => Page::default(),
+                        };
+                        handle_pin_cite(&mut state, &page.text, true)
+                    }
+                }
+                ("pin-cite-chunk", refusal) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Page {
@@ -3600,49 +3696,22 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Page::default(),
                     };
-                    state.pin_page_blind = !searchable(&page.text);
-                    state.pin_page_diagram =
-                        !state.pin_page_blind && pins::is_diagram_only(&state, &page.text);
-                    if state.pin_page_blind {
-                        state.flag(
-                            "pin.visual_only",
-                            None,
-                            format!(
-                                "{} has no searchable text; pin names rely on visual review.",
-                                state.pages.pin_pages_words()
-                            ),
-                        );
-                    } else if state.pin_page_diagram {
-                        state.flag(
-                            "pin.diagram_only",
-                            None,
-                            format!(
-                                "{} has only diagram headings without searchable pin labels; pin names rely on visual review.",
-                                state.pages.pin_pages_words()
-                            ),
-                        );
+                    handle_pin_cite(&mut state, &page.text, true)
+                }
+                ("pin-ep-cite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
                     }
-                    let check = if state.pin_page_blind || state.pin_page_diagram {
-                        None
-                    } else {
-                        pins::not_on_page(&state, &page.text)
+                    let page: Page = match refusal {
+                        None => crate::decoded(&view, "the engine's reply")?,
+                        Some(_) => Page::default(),
                     };
-                    match check {
+                    match pins::verify_exposed_pad_on_package_pages(&mut state, &page.text) {
                         Some(why) => pins::refused(&mut state, why),
-                        // The functions' own types are held to their table's page.
-                        None if state.fn_texts.iter().any(|t| !t.is_empty()) => {
-                            state.fn_cited = u32::try_from(
-                                state
-                                    .fn_texts
-                                    .iter()
-                                    .position(|t| !t.is_empty())
-                                    .unwrap_or(0),
-                            )
-                            .unwrap_or(0);
-                            state.fn_found.clear();
-                            ask(&mut state, "pin-fcite", Phase::PinCite)
-                        }
-                        None => pins::cited(&mut state),
+                        None => advance_after_pin_cite(&mut state),
                     }
                 }
                 ("pin-fcite", refusal) => {
@@ -5127,13 +5196,23 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             };
             (state, requests)
         }
-        (Some(mut state), Event::Answer { id, action, values }) => {
+        (
+            Some(mut state),
+            Event::Answer {
+                id,
+                action,
+                values,
+                actor,
+            },
+        ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
                 return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            let by = respondent(&actor);
             if entry.what == "mark-check" {
-                let requests = marking::answered(&mut state, &action);
+                let requests = marking::answered_by(&mut state, &action, &actor);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "mark-confirm" {
@@ -5143,13 +5222,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     #[serde(default)]
                     value: String,
                 }
-                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
-                let requests = marking::confirmed(&mut state, &chosen.value);
+                let chosen: Chosen = crate::decoded(&values, "the respondent's answer")?;
+                let requests = marking::confirmed_by(&mut state, &chosen.value, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "pub-maker-name" {
-                let requests = publish::named(&mut state, &action, &values);
+                let requests = publish::named_by(&mut state, &action, &values, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
@@ -5160,12 +5239,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     #[serde(default)]
                     value: String,
                 }
-                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
+                let chosen: Chosen = crate::decoded(&values, "the respondent's answer")?;
                 let mut decided = pins::drafts_decision(&state);
                 decided.answer = Some(answer(
                     &chosen.value,
-                    "person",
-                    "Chosen by the person.".into(),
+                    by,
+                    format!("Chosen by {}.", actor_phrase(by)),
                     Vec::new(),
                     Confidence::High,
                 ));
@@ -5206,12 +5285,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 return Ok((state, requests));
             }
             if entry.what.starts_with("blueprint-") {
-                let requests = blueprints::answered(&mut state, &entry.what, &action, &values);
+                let requests =
+                    blueprints::answered_by(&mut state, &entry.what, &action, &values, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what.starts_with("pub-") {
-                let requests = publish::answered(&mut state, &entry.what, &values);
+                let requests = publish::answered_by(&mut state, &entry.what, &values, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
@@ -5222,17 +5302,23 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     #[serde(default)]
                     value: String,
                 }
-                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
+                let chosen: Chosen = crate::decoded(&values, "the respondent's answer")?;
                 let requests = match chosen.value.as_str() {
                     PRESET_VALUES if !state.preset.is_empty() => {
                         state.preset_only = true;
+                        state.values_actor = by.into();
                         ask(&mut state, "make", Phase::Making)
                     }
-                    UNMADE => unmade(&mut state),
+                    UNMADE => unmade_by(&mut state, &actor),
                     EDIT_VALUES => values::read(&mut state),
                     // Not one of the choices: the card is shown again.
                     _ => ask(&mut state, "values-ask", Phase::Asking),
                 };
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "pages-revise" {
+                let requests = handle_pages_revise(&mut state, &action, &values, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
@@ -5241,12 +5327,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 return Ok((state, requests));
             }
             if entry.what == "rule-check" {
-                let requests = rules::answered(&mut state, &action, &values);
+                let requests = rules::answered_by(&mut state, &action, &values, &actor);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "pin-check" {
-                let requests = pins::answered(&mut state, &action, &values);
+                let requests = pins::answered_by(&mut state, &action, &values, &actor);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "differ" {
@@ -5256,29 +5343,39 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         // generator's parameters for them, and the part is
                         // made again in place.
                         let mut requests = vec![Request::Record {
-                            decisions: vec![lands_decision(&state, APPLY)],
+                            decisions: vec![lands_decision(&state, APPLY, &actor)],
                         }];
                         // What the item showed: the next round must change it.
                         state.applied += 1;
                         state.differ_applied = core::mem::take(&mut state.differ);
-                        // The person's go is a new round of tries.
+                        // The respondent's go is a new round of tries.
                         state.attempt = 1;
                         state.preset_only = false;
+                        let who = if is_agent(&actor) {
+                            "The agent"
+                        } else {
+                            "The person"
+                        };
                         state.note = format!(
-                            "The person chose the drawing's values over the lands the generator made: {}. Give the generator's parameters that make the lands as the land pattern states.",
+                            "{who} chose the drawing's values over the lands the generator made: {}. Give the generator's parameters that make the lands as the land pattern states.",
                             state.note
                         );
                         requests.extend(ask(&mut state, "values", Phase::Values));
                         requests
                     }
                     KEEP => {
-                        let mut requests = vec![Request::Record {
-                            decisions: vec![lands_decision(&state, KEEP)],
-                        }];
-                        state.differ.clear();
-                        let told = state.note.clone();
-                        requests.extend(made(&mut state, "kept", false, &told));
-                        requests
+                        if is_agent(&actor) {
+                            state.note = "An agent cannot override mismatched package lands with 'keep'; fix the drawing/generator values or have a person confirm it.".into();
+                            ask(&mut state, "differ", Phase::Asking)
+                        } else {
+                            let mut requests = vec![Request::Record {
+                                decisions: vec![lands_decision(&state, KEEP, &actor)],
+                            }];
+                            state.differ.clear();
+                            let told = state.note.clone();
+                            requests.extend(made(&mut state, "kept", false, &told));
+                            requests
+                        }
                     }
                     // Not one of the item's actions: it is shown again.
                     _ => ask(&mut state, "differ", Phase::Asking),
@@ -5309,8 +5406,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 decided(
                     &mut state,
                     &choice,
-                    "person",
-                    "Chosen by the person.".into(),
+                    by,
+                    format!("Chosen by {}.", actor_phrase(by)),
                     Confidence::High,
                 )
             } else {
@@ -5319,16 +5416,32 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             };
             (state, requests)
         }
-        (Some(mut state), Event::Input { id, action, values })
+        (
+            Some(mut state),
+            Event::Input {
+                id,
+                action,
+                values,
+                actor,
+            },
+        )
             if id != 0 && id == state.values_item =>
         {
-            let requests = values::input(&mut state, &action, &values);
+            let requests = values::input_by(&mut state, &action, &values, &actor);
             (state, requests)
         }
-        (Some(mut state), Event::Input { id, action, values })
+        (
+            Some(mut state),
+            Event::Input {
+                id,
+                action,
+                values,
+                actor,
+            },
+        )
             if id != 0 && id == state.modes.item =>
         {
-            let requests = modes::input(&mut state, &action, &values);
+            let requests = modes::input_by(&mut state, &action, &values, &actor);
             (state, requests)
         }
         (
@@ -5341,6 +5454,195 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
     };
     state.open.sort_by_key(|o| o.id);
     Ok((state, requests))
+}
+
+/// Verify chunk rows against pin-table page text, falling back to package
+/// drawing/land-pattern pages ONLY when an exposed-pad row is the sole item
+/// missing from `pin_pages`.
+fn handle_pin_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Vec<Request> {
+    state.pin_page_blind = !searchable(text);
+    state.pin_page_diagram = !state.pin_page_blind && pins::is_diagram_only(state, text);
+    if state.pin_page_blind {
+        state.flag(
+            "pin.visual_only",
+            None,
+            format!(
+                "{} has no searchable text; pin names rely on visual review.",
+                state.pages.pin_pages_words()
+            ),
+        );
+    } else if state.pin_page_diagram {
+        state.flag(
+            "pin.diagram_only",
+            None,
+            format!(
+                "{} has only diagram headings without searchable pin labels; pin names rely on visual review.",
+                state.pages.pin_pages_words()
+            ),
+        );
+    }
+    let check = if state.pin_page_blind || state.pin_page_diagram {
+        None
+    } else {
+        pins::not_on_page(state, text)
+    };
+    match check {
+        Some(why) => {
+            if allow_ep_fallback && pins::missing_only_exposed_pad(state, text) {
+                ask(state, "pin-ep-cite", Phase::PinCite)
+            } else {
+                pins::refused(state, why)
+            }
+        }
+        None => {
+            if !state.pin_page_blind && !state.pin_page_diagram {
+                pins::record_cite_evidence(state, text);
+            }
+            advance_after_pin_cite(state)
+        }
+    }
+}
+
+fn advance_after_pin_cite(state: &mut State) -> Vec<Request> {
+    if state.fn_texts.iter().any(|t| !t.is_empty()) {
+        state.fn_cited = u32::try_from(
+            state
+                .fn_texts
+                .iter()
+                .position(|t| !t.is_empty())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        state.fn_found.clear();
+        ask(state, "pin-fcite", Phase::PinCite)
+    } else {
+        pins::cited(state)
+    }
+}
+
+/// Handle a mid-run pin-table page-range revision (`pages/revise`): supports
+/// either `{"fields":{"pin_table":"18","pin_table_last":"20"}}` or a decision
+/// value `"18-20"` / `"18"` / `"give_up"`, validates against the document's
+/// page count and [`MAX_PIN_TABLE_PAGES`], and re-reads the widened range
+/// without losing settled earlier stages.
+fn handle_pages_revise(
+    state: &mut State,
+    action: &str,
+    values: &str,
+    actor: &str,
+) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fields {
+        #[serde(default)]
+        pin_table: String,
+        #[serde(default)]
+        pin_table_last: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Answered {
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        fields: Fields,
+    }
+    let parsed: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    if action == "give_up" || parsed.value.trim().eq_ignore_ascii_case("give_up") {
+        return pins::give_up_after_revise(state);
+    }
+    let range = if !parsed.fields.pin_table.trim().is_empty() {
+        let first = parsed.fields.pin_table.trim().parse::<u32>().ok();
+        let last = if parsed.fields.pin_table_last.trim().is_empty() {
+            first
+        } else {
+            parsed.fields.pin_table_last.trim().parse::<u32>().ok()
+        };
+        first.zip(last)
+    } else {
+        parse_page_range(parsed.value.trim())
+    };
+    let Some((first, last)) = range else {
+        state.note =
+            "Give a valid page range such as \"18-20\" (or fields pin_table/pin_table_last), or choose \"give_up\".".into();
+        return ask(state, "pages-revise", Phase::Pins);
+    };
+    let max_page = state
+        .sheets
+        .iter()
+        .find(|s| s.title == state.pages.document)
+        .or_else(|| state.sheets.first())
+        .map_or(0, |s| s.pages);
+    if first == 0 || last < first || (max_page > 0 && last > max_page) {
+        state.note = format!(
+            "Page range {first}-{last} is outside {} (pages 1 to {max_page}).",
+            state.pages.document
+        );
+        return ask(state, "pages-revise", Phase::Pins);
+    }
+    if last - first + 1 > MAX_PIN_TABLE_PAGES {
+        state.note = format!(
+            "The revised pin table runs from page {first} to {last}, more than {MAX_PIN_TABLE_PAGES} pages."
+        );
+        return ask(state, "pages-revise", Phase::Pins);
+    }
+    state.pages.pin_table = first;
+    state.pages.pin_table_last = if last > first { last } else { 0 };
+    state.page_revisions = state.page_revisions.saturating_add(1);
+    state.attempt = 1;
+    state.chunk_attempt = 1;
+    state.table_asks = 0;
+    state.note.clear();
+    state.pin_text.clear();
+    state.pin_page_blind = false;
+    state.pin_page_diagram = false;
+    state.pin_polarity_evidence.clear();
+    let by = respondent(actor);
+    let settled = decision(
+        "pages/revise",
+        KIND_PAGES,
+        format!(
+            "Which pages of {} hold the pin table of {}?",
+            state.pages.document, state.part
+        ),
+        answer(
+            &state.pages.pin_pages(),
+            by,
+            format!(
+                "Revised by {} to {} of {}.",
+                actor_phrase(by),
+                state.pages.pin_pages_words(),
+                state.pages.document
+            ),
+            vec![verified("page-in-document", true, "")],
+            Confidence::Medium,
+        ),
+        Status::Settled,
+    );
+    let mut requests = vec![Request::Record {
+        decisions: vec![settled],
+    }];
+    requests.extend(ask(state, "pin-read", Phase::PinText));
+    requests
+}
+
+fn parse_page_range(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = trimmed
+        .split_once('-')
+        .or_else(|| trimmed.split_once("..="))
+        .or_else(|| trimmed.split_once(".."))
+    {
+        let first = a.trim().parse::<u32>().ok()?;
+        let last = b.trim().parse::<u32>().ok()?;
+        Some((first, last))
+    } else {
+        let single = trimmed.parse::<u32>().ok()?;
+        Some((single, single))
+    }
 }
 
 /// The plugin, as the SDK exports it.
@@ -6405,5 +6707,346 @@ mod tests {
         let long = "a".repeat(300);
         let cleaned = clean_description(&long);
         assert!(cleaned.as_deref().is_some_and(|s| s.len() <= 240));
+    }
+
+    #[test]
+    fn d3_agent_choose_records_agent_and_never_person() -> Result<(), String> {
+        let mut state = started("JSCJ MMBT3904")?;
+        state.mpn = "MMBT3904".into();
+        state.open.clear();
+        state.asking = Some(Decision {
+            id: "part/manufacturer".into(),
+            kind: publish::KIND_MAKER.into(),
+            question: "Who makes MMBT3904?".into(),
+            candidates: vec![Candidate {
+                value: "JSCJ".into(),
+                title: "JSCJ".into(),
+                evidence: Vec::new(),
+            }],
+            answer: None,
+            status: Status::Person,
+        });
+        state.open.push(Open {
+            id: 10,
+            what: "pub-maker".into(),
+            sheet: 0,
+        });
+
+        let (_, reqs) = step(
+            Some(state.clone()),
+            Event::Answer {
+                id: 10,
+                action: "choose".into(),
+                values: r#"{"value":"JSCJ"}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        let recorded = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded pub-maker decision")?;
+        let ans = recorded.answer.as_ref().ok_or("missing answer")?;
+        assert_eq!(ans.by, "agent", "headless agent choice must record by=agent");
+        assert!(
+            !ans.why.to_ascii_lowercase().contains("person"),
+            "agent choice prose must never mention person: {}",
+            ans.why
+        );
+
+        // Positive control: interactive person still records by="person".
+        let (_, person_reqs) = step(
+            Some(state),
+            Event::Answer {
+                id: 10,
+                action: "choose".into(),
+                values: r#"{"value":"JSCJ"}"#.into(),
+                actor: "person".into(),
+            },
+        )?;
+        let person_rec = person_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded person pub-maker decision")?;
+        let person_ans = person_rec.answer.as_ref().ok_or("missing person answer")?;
+        assert_eq!(person_ans.by, "person");
+        Ok(())
+    }
+
+    #[test]
+    fn d3_agent_cannot_override_refused_marking_lands_or_pin_direction_checks() -> Result<(), String> {
+        // 1. Refused marking check (`mark-check` + `apply`) by agent must be refused.
+        let mut mark_state = started("JSCJ MMBT3904")?;
+        mark_state.open.clear();
+        mark_state.root_id = 1;
+        mark_state.component_draft = 2;
+        mark_state.marking.page = 1;
+        mark_state.marking.document = "mmbt3904.pdf".into();
+        mark_state.marking.missing = vec!["\"1AM\"".into()];
+        mark_state.marking.lines = vec![marking::Line {
+            parts: vec![marking::Part {
+                text: "1AM".into(),
+                kind: "text".into(),
+                name: String::new(),
+            }],
+        }];
+        mark_state.open.push(Open {
+            id: 46,
+            what: "mark-check".into(),
+            sheet: 0,
+        });
+
+        let (after_agent_mark, mark_reqs) = step(
+            Some(mark_state.clone()),
+            Event::Answer {
+                id: 46,
+                action: "apply".into(),
+                values: "{}".into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert!(
+            !mark_reqs.iter().any(|r| matches!(r, Request::Record { .. })),
+            "agent override of refused marking must never record a decision: {mark_reqs:?}"
+        );
+        assert!(
+            !mark_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")),
+            "agent override of refused marking must never apply marking: {mark_reqs:?}"
+        );
+        assert!(
+            mark_reqs.iter().any(|r| matches!(r, Request::Item { layout, .. } if layout == "marking")),
+            "agent override must re-open marking check with refusal note: {mark_reqs:?}"
+        );
+        assert!(
+            after_agent_mark.marking.note.to_ascii_lowercase().contains("agent"),
+            "refusal note should explain agent cannot override: {}",
+            after_agent_mark.marking.note
+        );
+
+        // Positive control: interactive person CAN confirm marking apply with by="person".
+        let (_, person_mark_reqs) = step(
+            Some(mark_state),
+            Event::Answer {
+                id: 46,
+                action: "apply".into(),
+                values: "{}".into(),
+                actor: "person".into(),
+            },
+        )?;
+        let person_mark_dec = person_mark_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected person mark-check decision")?;
+        assert_eq!(
+            person_mark_dec.answer.as_ref().map(|a| a.by.as_str()),
+            Some("person")
+        );
+
+        // 2. Refused package lands (`differ` + `keep`) by agent must be refused.
+        let mut lands_state = started("TI LM317DCYR")?;
+        lands_state.open.clear();
+        lands_state.note = "pad length differs by 0.4 mm".into();
+        lands_state.differ = r#"{"rows":[]}"#.into();
+        lands_state.open.push(Open {
+            id: 21,
+            what: "differ".into(),
+            sheet: 0,
+        });
+        let (after_agent_lands, lands_reqs) = step(
+            Some(lands_state.clone()),
+            Event::Answer {
+                id: 21,
+                action: "keep".into(),
+                values: "{}".into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert!(
+            !lands_reqs.iter().any(|r| matches!(r, Request::Record { .. })),
+            "agent keep override on mismatched lands must never record a decision: {lands_reqs:?}"
+        );
+        assert!(
+            lands_reqs.iter().any(|r| matches!(r, Request::Item { layout, .. } if layout == "lands")),
+            "agent keep override must re-open lands item: {lands_reqs:?}"
+        );
+        assert!(
+            after_agent_lands.note.to_ascii_lowercase().contains("agent"),
+            "refusal note should explain agent cannot override lands: {}",
+            after_agent_lands.note
+        );
+
+        // Positive control: person CAN keep generated lands with by="person".
+        let (_, person_lands_reqs) = step(
+            Some(lands_state),
+            Event::Answer {
+                id: 21,
+                action: "keep".into(),
+                values: "{}".into(),
+                actor: "person".into(),
+            },
+        )?;
+        let person_lands_dec = person_lands_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected person lands decision")?;
+        assert_eq!(
+            person_lands_dec.answer.as_ref().map(|a| a.by.as_str()),
+            Some("person")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b4_pin_table_up_to_32_pages_accepted_and_over_32_refused() -> Result<(), String> {
+        // 13-page STM32F405RGT6 pin table (pp. 49-61) must be accepted.
+        let mut state = started("STMicroelectronics STM32F405RGT6")?;
+        state.sheets = vec![Sheet {
+            title: "stm32f405.pdf".into(),
+            pages: 203,
+        }];
+        state.open.clear();
+        state.open.push(Open {
+            id: 2,
+            what: "pages".into(),
+            sheet: 0,
+        });
+        let (after_ok, reqs_ok) = step(
+            Some(state.clone()),
+            Event::Model {
+                id: 2,
+                answers: vec![
+                    r#"{"document":"stm32f405.pdf","pin_table":49,"pin_table_last":61,"drawing":185,"ordering":199}"#
+                        .into(),
+                ],
+                handles: vec!["blob:pages".into()],
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert_eq!(after_ok.pages.pin_table, 49);
+        assert_eq!(after_ok.pages.pin_table_last, 61);
+        assert!(
+            reqs_ok
+                .iter()
+                .any(|r| matches!(r, Request::Record { decisions } if decisions.iter().any(|d| d.id == "pages"))),
+            "13-page pin table should settle pages decision: {reqs_ok:?}"
+        );
+
+        // Negative control: absurdly huge 33-page range (pp. 1-33) is still refused.
+        let (after_bad, reqs_bad) = step(
+            Some(state),
+            Event::Model {
+                id: 2,
+                answers: vec![
+                    r#"{"document":"stm32f405.pdf","pin_table":1,"pin_table_last":33,"drawing":185,"ordering":199}"#
+                        .into(),
+                ],
+                handles: vec!["blob:pages2".into()],
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert_eq!(after_bad.pages.pin_table, 0);
+        assert!(
+            after_bad.note.contains("more than 32 pages"),
+            "33-page range must be refused with 32-page cap: {} ({reqs_bad:?})",
+            after_bad.note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b7_revise_pin_pages_mid_run_widens_range_and_resets_attempts() -> Result<(), String> {
+        let mut state = started("ST LSM6DS3TR-C")?;
+        state.sheets = vec![Sheet {
+            title: "lsm6ds3.pdf".into(),
+            pages: 100,
+        }];
+        state.pages = Pages {
+            document: "lsm6ds3.pdf".into(),
+            pin_table: 20,
+            pin_table_last: 20,
+            drawing: 90,
+            ordering: 95,
+            ..Default::default()
+        };
+        state.terminals = 14;
+        state.attempts_pins = 3;
+        state.attempt = 3;
+        state.chunk_attempt = 3;
+        state.table_asks = 3;
+        state.note = "Not printed on page 20 as given: pin 8's name VDD".into();
+        state.open.clear();
+
+        // Exhausting pin attempts when pages could be widened should offer a page-revision
+        // decision rather than immediately ending with unread/partial!
+        let note = state.note.clone();
+        let reqs = pins::refused(&mut state, note);
+        let revise_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Item { id, layout, .. } if layout == "pages-revise" => Some(*id),
+                Request::Decide { id, decision, .. } if decision.id == "pages/revise" => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected page-revision prompt instead of giving up: {reqs:?}"))?;
+
+        let (revised, next_reqs) = step(
+            Some(state),
+            Event::Answer {
+                id: revise_id,
+                action: "revise_pages".into(),
+                values: r#"{"fields":{"pin_table":"18","pin_table_last":"20"}}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert_eq!(revised.pages.pin_table, 18);
+        assert_eq!(revised.pages.pin_table_last, 20);
+        assert_eq!(revised.attempt, 1, "revising pages must reset attempt counter");
+        assert!(
+            next_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, params, .. } if entry == "assist.document_text" && params.contains("18-20"))),
+            "revising pages must re-read widened range 18-20: {next_reqs:?}"
+        );
+
+        // Negative control: invalid/oversized range (> 32 pages or out of document bounds) must be refused!
+        let mut bad_state = revised.clone();
+        bad_state.open.clear();
+        bad_state.open.push(Open {
+            id: 99,
+            what: "pages-revise".into(),
+            sheet: 0,
+        });
+        let (after_bad, bad_reqs) = step(
+            Some(bad_state),
+            Event::Answer {
+                id: 99,
+                action: "choose".into(),
+                values: r#"{"value":"1-40"}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert_eq!(after_bad.pages.pin_table, 18, "oversized range must not overwrite pages");
+        assert!(
+            bad_reqs.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.id == "pages/revise")),
+            "oversized range must re-open pages/revise: {bad_reqs:?}"
+        );
+        Ok(())
     }
 }

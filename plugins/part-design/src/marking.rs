@@ -82,6 +82,8 @@ pub struct Line {
 pub struct Heading {
     pub sheet: u32,
     pub page: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// What the marking step keeps.
@@ -119,6 +121,13 @@ pub struct Marking {
     /// Derived only from the cited device row and package diagram.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub compact: bool,
+    /// Exact printed separator between adjacent parts of each marking line
+    /// (`seps[line][part]` between `parts[part]` and `parts[part + 1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seps: Vec<Vec<String>>,
+    /// Reason carried across `"mark-clear"` before finishing unmarked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clear_why: String,
     pub missing: Vec<String>,
     /// `marked`, `unmarked`, or empty before the step ends.
     pub status: String,
@@ -139,6 +148,22 @@ pub struct Marking {
 impl Marking {
     fn separator(&self) -> &'static str {
         if self.compact { "" } else { " " }
+    }
+
+    fn render_template(&self) -> String {
+        if self.seps.len() == self.lines.len() {
+            template_with_seps(&self.lines, &self.seps, self.separator())
+        } else {
+            template(&self.lines, self.separator())
+        }
+    }
+
+    fn render_as_read(&self) -> String {
+        if self.seps.len() == self.lines.len() {
+            as_read_with_seps(&self.lines, &self.seps, self.separator())
+        } else {
+            as_read(&self.lines, self.separator())
+        }
     }
 
     pub fn new(attempts: u32, ask: bool) -> Self {
@@ -320,13 +345,17 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
             tools: Vec::new(),
             samples: 1,
         },
-        "mark-read" => call(
+        "mark-read" | "mark-override-read" => call(
             "assist.document_text",
             text_map(&[
                 ("document", marking.document.clone()),
                 ("pages", marking.page.to_string()),
             ]),
-            &[],
+            if what == "mark-override-read" {
+                &["/text"]
+            } else {
+                &[]
+            },
         ),
         "mark-lines" => Request::Model {
             id,
@@ -394,6 +423,24 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                 &["/surfaces/*/on"],
             )
         }
+        "mark-clear" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Clear {
+                expected_revision: u64,
+                draft: u64,
+                marking: Option<()>,
+            }
+            call(
+                "library.set_marking",
+                json(&Clear {
+                    expected_revision: state.revision,
+                    draft: state.component_draft,
+                    marking: None,
+                }),
+                &[],
+            )
+        }
         // "mark-set"
         _ => {
             /// The held SVG's text, which the host puts in place.
@@ -435,7 +482,7 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                     licence: &artwork.licence,
                 },
                 None => Item::Text {
-                    template: template(&marking.lines, marking.separator()),
+                    template: marking.render_template(),
                 },
             };
             #[derive(Serialize)]
@@ -479,6 +526,33 @@ pub fn template(lines: &[Line], separator: &str) -> String {
         .join("\n")
 }
 
+fn template_with_seps(lines: &[Line], seps: &[Vec<String>], fallback: &str) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(li, line)| {
+            let line_seps = seps.get(li);
+            let mut out = String::new();
+            for (pi, part) in line.parts.iter().enumerate() {
+                if pi > 0 {
+                    let sep = line_seps
+                        .and_then(|s| s.get(pi - 1))
+                        .map(String::as_str)
+                        .unwrap_or(fallback);
+                    out.push_str(sep);
+                }
+                match part.kind.as_str() {
+                    "part_number" => out.push_str("{mpn}"),
+                    "placeholder" => out.push_str(&format!("{{var:{}}}", part.name)),
+                    _ => out.push_str(&part.text.replace('{', "{{").replace('}', "}}")),
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The lines as the page prints them: parts separated by the verified separator, lines
 /// by ` / `.
 fn as_read(lines: &[Line], separator: &str) -> String {
@@ -493,6 +567,107 @@ fn as_read(lines: &[Line], separator: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+fn as_read_with_seps(lines: &[Line], seps: &[Vec<String>], fallback: &str) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(li, line)| {
+            let line_seps = seps.get(li);
+            let mut out = String::new();
+            for (pi, part) in line.parts.iter().enumerate() {
+                if pi > 0 {
+                    let sep = line_seps
+                        .and_then(|s| s.get(pi - 1))
+                        .map(String::as_str)
+                        .unwrap_or(fallback);
+                    out.push_str(sep);
+                }
+                out.push_str(part.text.trim());
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Detect the exact printed separator between adjacent parts of each marking line
+/// on `page`, preserving `""` when printed contiguously (e.g. `27EM`, `XXYWX`),
+/// `" "` when space-separated (e.g. `HC595 YM`), or literal punctuation (`-`/`/`).
+fn detect_line_separators(page: &str, lines: &[Line]) -> Vec<Vec<String>> {
+    lines
+        .iter()
+        .map(|line| {
+            if line.parts.len() <= 1 {
+                return Vec::new();
+            }
+            let concat: String = line.parts.iter().map(|p| p.text.trim()).collect();
+            if !concat.is_empty() && on_page(page, &concat) {
+                return vec![String::new(); line.parts.len() - 1];
+            }
+            line.parts
+                .windows(2)
+                .map(|pair| detect_pair_separator(page, pair[0].text.trim(), pair[1].text.trim()))
+                .collect()
+        })
+        .collect()
+}
+
+fn detect_pair_separator(page: &str, left: &str, right: &str) -> String {
+    if left.is_empty() || right.is_empty() {
+        return " ".into();
+    }
+    let joined = format!("{left}{right}");
+    if on_page(page, &joined) {
+        return String::new();
+    }
+    let low_left = left.to_ascii_lowercase();
+    let low_right = right.to_ascii_lowercase();
+    let mut found_punct: Option<String> = None;
+    let mut found_space = false;
+    for raw_line in page.lines() {
+        let low = raw_line.to_ascii_lowercase();
+        let mut search = 0usize;
+        while let Some(rel) = low[search..].find(&low_left) {
+            let start = search + rel;
+            let after_left = start + low_left.len();
+            let left_ok = low[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if left_ok {
+                let tail = &low[after_left..];
+                if let Some(rel_r) = tail.find(&low_right) {
+                    let between = &tail[..rel_r];
+                    let after_right = rel_r + low_right.len();
+                    let right_ok = tail[after_right..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric());
+                    if right_ok && between.len() <= 3 {
+                        if between.is_empty() {
+                            return String::new();
+                        }
+                        if between.chars().all(char::is_whitespace) {
+                            found_space = true;
+                        } else if matches!(between, "-" | "/" | "." | "_") && found_punct.is_none()
+                        {
+                            found_punct = Some(between.to_string());
+                        }
+                    }
+                }
+            }
+            search = after_left;
+        }
+    }
+    if found_space {
+        " ".into()
+    } else if let Some(punct) = found_punct {
+        punct
+    } else {
+        " ".into()
+    }
 }
 
 /// A variable's name as a marking template takes it: 1 to 32 of `a-z`,
@@ -685,9 +860,8 @@ pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
     found
 }
 
-/// The pages whose outline heading names the marking, in `outline`'s
-/// `N: heading | …` lines.
-pub fn headings(outline: &str) -> Vec<u32> {
+/// The pages whose outline heading names the marking, with each heading's text.
+fn headings_with_text(outline: &str) -> Vec<(u32, String)> {
     outline
         .lines()
         .filter_map(|line| {
@@ -695,23 +869,140 @@ pub fn headings(outline: &str) -> Vec<u32> {
             let page = number.trim().parse::<u32>().ok()?;
             head.to_ascii_lowercase()
                 .contains("marking")
-                .then_some(page)
+                .then(|| (page, head.trim().to_string()))
         })
         .collect()
+}
+
+/// The pages whose outline heading names the marking, in `outline`'s
+/// `N: heading | …` lines.
+#[cfg(test)]
+pub fn headings(outline: &str) -> Vec<u32> {
+    headings_with_text(outline)
+        .into_iter()
+        .map(|(page, _)| page)
+        .collect()
+}
+
+/// Package-aware selection among outline headings mentioning marking:
+/// excludes headings that name a conflicting package family or pin count,
+/// prefers a unique heading matching the drafted package, and falls back to
+/// `None` (asking `marking-page`) whenever headings are ambiguous or mismatched.
+fn choose_heading(state: &State) -> Option<&Heading> {
+    let drafted_family = crate::publish::package_family(&state.code);
+    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
+    let code_low = state.code.trim().to_ascii_lowercase();
+
+    let mut non_conflicting: Vec<&Heading> = Vec::new();
+    let mut matched: Vec<&Heading> = Vec::new();
+    for h in &state.marking.headings {
+        let h_family = crate::publish::package_family(&h.text);
+        let h_pins = h
+            .text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .find_map(crate::publish::package_token_pins);
+        let family_conflict =
+            drafted_family.is_some() && h_family.is_some() && drafted_family != h_family;
+        let pins_conflict = drafted_pins.is_some() && h_pins.is_some() && drafted_pins != h_pins;
+        if family_conflict || pins_conflict {
+            continue;
+        }
+        non_conflicting.push(h);
+        let code_hit = !code_low.is_empty() && h.text.to_ascii_lowercase().contains(&code_low);
+        let family_hit = drafted_family.is_some() && h_family == drafted_family;
+        let pins_hit = drafted_pins.is_some() && h_pins == drafted_pins;
+        if code_hit || family_hit || pins_hit {
+            matched.push(h);
+        }
+    }
+    if let [only] = matched.as_slice() {
+        return Some(*only);
+    }
+    if matched.is_empty()
+        && let [only] = non_conflicting.as_slice()
+    {
+        return Some(*only);
+    }
+    None
+}
+
+/// Parse an author/agent marking-page override value (`"1"`, `"page 1"`, or
+/// `"page 1 of doc.pdf"`) and validate that the page exists in `state.sheets`.
+fn parse_page_override(state: &State, raw: &str) -> Option<(String, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(NO_PAGE) {
+        return None;
+    }
+    let rest = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("page ") {
+        trimmed[5..].trim()
+    } else {
+        trimmed
+    };
+    let (page_str, doc_opt) = if let Some(idx) = rest.to_ascii_lowercase().find(" of ") {
+        (rest[..idx].trim(), Some(rest[idx + 4..].trim()))
+    } else {
+        (rest, None)
+    };
+    let page = page_str.parse::<u32>().ok()?;
+    if page == 0 {
+        return None;
+    }
+    let sheet = match doc_opt {
+        Some(doc) if !doc.is_empty() => state.sheets.iter().find(|s| s.title == doc),
+        _ => {
+            if !state.marking.document.is_empty() {
+                state
+                    .sheets
+                    .iter()
+                    .find(|s| s.title == state.marking.document)
+            } else {
+                state.sheets.first()
+            }
+        }
+    }?;
+    (page <= sheet.pages).then(|| (sheet.title.clone(), page))
+}
+
+/// Strict evidence check for an author-overridden marking page: requires
+/// searchable text containing explicit marking/branding terminology.
+fn has_marking_evidence(text: &str) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "marking diagram",
+        "marking information",
+        "top side marking",
+        "package marking",
+        "device marking",
+        "part marking",
+        "marking code",
+        "laser mark",
+        "top mark",
+        "traceability code",
+        "device code",
+        "date code",
+        "lot code",
+        "marking",
+    ]
+    .into_iter()
+    .find(|&phrase| lower.contains(phrase))
 }
 
 /// The decision as answered: the template, or `none` for a part left
 /// unmarked.
 fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision {
     let marking = &state.marking;
-    let none = marking.lines.is_empty() || (by == "person" && !ok);
+    let is_respondent = by == "person" || by == "agent";
+    let none = marking.lines.is_empty() || (is_respondent && !ok);
     let value = if none {
         "none".to_string()
     } else {
-        template(&marking.lines, marking.separator())
+        marking.render_template()
     };
     let mut checks = Vec::new();
-    if !marking.lines.is_empty() && by != "person" {
+    if !marking.lines.is_empty() && !is_respondent {
         checks.push(verified(
             "on-cited-page",
             ok,
@@ -826,6 +1117,13 @@ fn page_decision(state: &State, status: Status) -> Decision {
             format!("Confirmed by the person: {}", marking.note),
             vec![verified("person", true, "")],
         ),
+        "agent" => (
+            format!(
+                "Page {} selected by the agent; prints \"{}\", which names the marking.",
+                marking.page, marking.quote
+            ),
+            vec![verified("on-page", status == Status::Settled, "")],
+        ),
         _ => (
             format!(
                 "Page {} prints \"{}\", which names the marking.",
@@ -885,31 +1183,66 @@ fn to_confirm(state: &mut State, why: String) -> Vec<Request> {
     requests
 }
 
-/// The person's answer on the marking page: the cited page, or none.
-pub fn confirmed(state: &mut State, value: &str) -> Vec<Request> {
-    let page = format!("page {} of {}", state.marking.page, state.marking.document);
-    if value != NO_PAGE && value != page {
-        // Not one of the choices: the card is shown again.
-        return ask(state, "mark-confirm", Phase::Marking);
+/// Clear any generator-default `{mpn}` marking on the drafted component before
+/// finishing the marking stage as `unmarked`, so unverified `{mpn}` never
+/// contradicts the datasheet.
+fn clear_or_finish(state: &mut State, why: &str) -> Vec<Request> {
+    if state.component_draft != 0 {
+        state.marking.clear_why = why.to_string();
+        ask(state, "mark-clear", Phase::Marking)
+    } else {
+        finish(state, "unmarked", why)
     }
+}
+
+/// The person's or agent's answer on the marking page: the cited page, an
+/// explicit page override (verified for marking evidence), or `none`.
+pub fn confirmed_by(state: &mut State, value: &str, actor: &str) -> Vec<Request> {
+    let by = crate::respondent(actor);
+    let who = if crate::is_agent(actor) {
+        "The agent"
+    } else {
+        "The person"
+    };
+    let page = format!("page {} of {}", state.marking.page, state.marking.document);
     if value == NO_PAGE {
+        let why_finish = format!("{} said no page shows the marking.", crate::actor_phrase(actor));
         let mut requests = vec![Request::Record {
             decisions: vec![marking_decision(
                 state,
-                "person",
+                by,
                 false,
-                "The person said no page shows the marking.".into(),
+                format!("{who} said no page shows the marking."),
             )],
         }];
-        requests.extend(finish(
-            state,
-            "unmarked",
-            "the person said no page shows the marking.",
-        ));
+        requests.extend(clear_or_finish(state, &why_finish));
         return requests;
     }
-    state.marking.found_by = "person".into();
-    page_settled(state)
+    if value == page {
+        if crate::is_agent(actor) {
+            state.marking.note = "An agent cannot confirm an unverified marking page without printed evidence; give a page with marking evidence, choose 'none', or have a person confirm it.".into();
+            return ask(state, "mark-confirm", Phase::Marking);
+        }
+        state.marking.found_by = "person".into();
+        return page_settled(state);
+    }
+    if let Some((doc, override_page)) = parse_page_override(state, value) {
+        if override_page == state.marking.page && doc == state.marking.document {
+            if crate::is_agent(actor) {
+                state.marking.note = "An agent cannot confirm an unverified marking page without printed evidence; give a page with marking evidence, choose 'none', or have a person confirm it.".into();
+                return ask(state, "mark-confirm", Phase::Marking);
+            }
+            state.marking.found_by = "person".into();
+            return page_settled(state);
+        }
+        state.marking.document = doc;
+        state.marking.page = override_page;
+        state.marking.found_by = by.into();
+        state.marking.quote.clear();
+        return ask(state, "mark-override-read", Phase::Marking);
+    }
+    // Not one of the choices or a valid page override: the card is shown again.
+    ask(state, "mark-confirm", Phase::Marking)
 }
 
 /// A call's reply for an entry of this step.
@@ -947,16 +1280,14 @@ pub fn replied(
             }
             if refusal.is_none() {
                 let read: Outline = decode!(state, view, "the engine's reply");
-                for page in headings(&read.outline) {
-                    state.marking.headings.push(Heading { sheet, page });
+                for (page, text) in headings_with_text(&read.outline) {
+                    state.marking.headings.push(Heading { sheet, page, text });
                 }
             }
             if state.open.iter().any(|o| o.what == "mark-outline") {
                 return Vec::new();
             }
-            // Multiple headings can be legends or other package variants.
-            // Ask for a cited page rather than choosing by document order.
-            let [heading] = state.marking.headings.as_slice() else {
+            let Some(heading) = choose_heading(state) else {
                 return ask(state, "mark-page", Phase::Marking);
             };
             match state
@@ -967,6 +1298,34 @@ pub fn replied(
                 Some((document, page)) => page_found(state, document, page, "rule:heading"),
                 None => ask(state, "mark-page", Phase::Marking),
             }
+        }
+        ("mark-override-read", None) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Page {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let page: Page = decode!(state, view, "the engine's reply");
+            if let Some(evidence) = has_marking_evidence(&page.text) {
+                state.marking.text = handle;
+                state.marking.quote = evidence.to_string();
+                state.marking.note.clear();
+                page_settled(state)
+            } else {
+                state.marking.note = format!(
+                    "Page {} of {} does not print marking evidence.",
+                    state.marking.page, state.marking.document
+                );
+                ask(state, "mark-confirm", Phase::Marking)
+            }
+        }
+        ("mark-override-read", Some(refusal)) => {
+            state.marking.note = format!(
+                "Page {} of {} could not be read: {}",
+                state.marking.page, state.marking.document, refusal.message
+            );
+            ask(state, "mark-confirm", Phase::Marking)
         }
         ("mark-read", None) => {
             state.marking.text = handle;
@@ -1029,6 +1388,7 @@ pub fn replied(
             };
             let number = part_number(&state.part);
             state.marking.compact = false;
+            state.marking.seps.clear();
             let missing = if state.marking.found_by == "rule:order-table" {
                 // One printed cell cannot substantiate repeated tokens, a
                 // different case, or a placeholder invented from that cell.
@@ -1047,7 +1407,11 @@ pub fn replied(
                 state.marking.compact = true;
                 Vec::new()
             } else {
-                not_printed(&page.text, &state.marking.lines)
+                let miss = not_printed(&page.text, &state.marking.lines);
+                if miss.is_empty() {
+                    state.marking.seps = detect_line_separators(&page.text, &state.marking.lines);
+                }
+                miss
             };
             state.marking.missing = missing.clone();
             if missing.is_empty() {
@@ -1118,6 +1482,18 @@ pub fn replied(
                 refusal.message
             ),
         ),
+        ("mark-clear", None) => {
+            let why = core::mem::take(&mut state.marking.clear_why);
+            finish(state, "unmarked", &why)
+        }
+        ("mark-clear", Some(refusal)) => {
+            let why = core::mem::take(&mut state.marking.clear_why);
+            finish(
+                state,
+                "unmarked",
+                &format!("{why} (clearing default marking failed: {})", refusal.message),
+            )
+        }
         ("mark-set", None) => finish(state, "marked", ""),
         // What the engine refuses (a line too long for a template, a
         // marking that does not fit) goes back to the model in its words,
@@ -1305,10 +1681,20 @@ fn page_refused(state: &mut State, why: String) -> Vec<Request> {
     finish(state, "unmarked", &format!("its page was not found: {why}"))
 }
 
-/// The person's answer in the marking item.
-pub fn answered(state: &mut State, action: &str) -> Vec<Request> {
+/// The person's or agent's answer in the marking item.
+pub fn answered_by(state: &mut State, action: &str, actor: &str) -> Vec<Request> {
+    let by = crate::respondent(actor);
+    let who = if crate::is_agent(actor) {
+        "The agent"
+    } else {
+        "The person"
+    };
     match action {
         APPLY => {
+            if crate::is_agent(actor) {
+                state.marking.note = "An agent cannot override a refused marking check; fix the evidence, choose 'leave', or have a person confirm it.".into();
+                return ask(state, "mark-check", Phase::Marking);
+            }
             state.marking.by_person = true;
             let why = if state.marking.missing.is_empty() {
                 format!(
@@ -1330,15 +1716,16 @@ pub fn answered(state: &mut State, action: &str) -> Vec<Request> {
         }
         LEAVE => {
             let why = state.marking.note.clone();
+            let leave_why = format!("{} left it unmarked.", crate::actor_phrase(actor));
             let mut requests = vec![Request::Record {
                 decisions: vec![marking_decision(
                     state,
-                    "person",
+                    by,
                     false,
-                    format!("The person left the part unmarked: {why}"),
+                    format!("{who} left the part unmarked: {why}"),
                 )],
             }];
-            requests.extend(finish(state, "unmarked", "the person left it unmarked."));
+            requests.extend(clear_or_finish(state, &leave_why));
             requests
         }
         // Not one of the item's actions: it is shown again.
@@ -1371,7 +1758,15 @@ fn check_data(state: &State) -> String {
         .iter()
         .enumerate()
         .map(|(at, line)| {
-            let read = as_read(core::slice::from_ref(line), marking.separator());
+            let read = if let Some(line_seps) = marking.seps.get(at) {
+                as_read_with_seps(
+                    core::slice::from_ref(line),
+                    core::slice::from_ref(line_seps),
+                    marking.separator(),
+                )
+            } else {
+                as_read(core::slice::from_ref(line), marking.separator())
+            };
             let missing = line.parts.iter().any(|part| {
                 marking
                     .missing
@@ -1392,7 +1787,7 @@ fn check_data(state: &State) -> String {
             reference: marking.document.clone(),
             page: marking.page,
             location: "Marking".into(),
-            quote: as_read(&marking.lines, marking.separator()),
+            quote: marking.render_as_read(),
         },
         summary: marking.note.clone(),
         title: "The marking against its page",
@@ -1408,7 +1803,7 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     } else if status == "marked" {
         format!(
             "Its marking reads {} (page {} of {}).",
-            as_read(&state.marking.lines, state.marking.separator()),
+            state.marking.render_as_read(),
             state.marking.page,
             state.marking.document
         )
@@ -1662,5 +2057,206 @@ mod tests {
         let outline = "1: EXR-6 | Features\n7: Package Marking | Top view\n9: Ordering\n";
         assert_eq!(headings(outline), vec![7]);
         assert!(headings("1: Features\n2: Pin table\n").is_empty());
+    }
+
+    #[test]
+    fn d1_marking_preserves_printed_separator_including_empty() -> Result<(), String> {
+        // 0124 NUP2105L: page prints "27EM" (adjacent fixed + date placeholder, no space).
+        let mut st = crate::tests::started("onsemi NUP2105LT1G")?;
+        st.marking.page = 1;
+        st.marking.document = "nup2105.pdf".into();
+        st.marking.lines = vec![Line {
+            parts: vec![
+                part("27E", "text", ""),
+                part("M", "placeholder", "date"),
+            ],
+        }];
+        let reqs = replied(
+            &mut st,
+            "mark-cite",
+            0,
+            String::new(),
+            r#"{"/text":"=== page 1 ===\nMARKING DIAGRAM\n27EM\n27E = Specific Device Code\nM = Date Code\n"}"#,
+            None,
+        );
+        let recorded = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded marking decision")?;
+        assert_eq!(
+            recorded.answer.as_ref().map(|a| a.value.as_str()),
+            Some("27E{var:date}"),
+            "adjacent printed marking parts must NOT have a space inserted"
+        );
+
+        // Space-separated printed text MUST still keep the space separator!
+        let mut st_sp = crate::tests::started("TI SN74HC595DR")?;
+        st_sp.marking.page = 2;
+        st_sp.marking.document = "hc595.pdf".into();
+        st_sp.marking.lines = vec![Line {
+            parts: vec![
+                part("HC595", "text", ""),
+                part("YM", "placeholder", "date"),
+            ],
+        }];
+        let reqs_sp = replied(
+            &mut st_sp,
+            "mark-cite",
+            0,
+            String::new(),
+            r#"{"/text":"=== page 2 ===\nMARKING\nHC595 YM\nYM = Year Month\n"}"#,
+            None,
+        );
+        let rec_sp = reqs_sp
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded space-separated marking decision")?;
+        assert_eq!(
+            rec_sp.answer.as_ref().map(|a| a.value.as_str()),
+            Some("HC595 {var:date}"),
+            "space-separated printed marking parts must keep space"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d2_marking_heading_prefers_drafted_package_and_supports_page_override() -> Result<(), String> {
+        // 0561 MC34063ADG (SOIC-8): p. 1 has SOIC-8 marking, p. 14 has PDIP-8 marking.
+        let mut st = crate::tests::started("onsemi MC34063ADG")?;
+        st.code = "SOIC-8".into();
+        st.terminals = 8;
+        st.open.clear();
+        let _reqs = replied(
+            &mut st,
+            "mark-outline",
+            0,
+            String::new(),
+            r#"{"/outline":"1: MC34063A | SOIC-8 Marking Diagrams\n14: PDIP-8 Generic Marking Diagram"}"#,
+            None,
+        );
+        assert_eq!(
+            st.marking.page, 1,
+            "SOIC-8 drafted package must select page 1 over PDIP-8 page 14"
+        );
+
+        // Also when ONLY PDIP-8 marking heading exists for a SOIC-8 part, it must NOT lock onto PDIP-8!
+        let mut st_mismatch = crate::tests::started("onsemi MC34063ADG")?;
+        st_mismatch.code = "SOIC-8".into();
+        st_mismatch.terminals = 8;
+        st_mismatch.open.clear();
+        let reqs_mm = replied(
+            &mut st_mismatch,
+            "mark-outline",
+            0,
+            String::new(),
+            r#"{"/outline":"14: PDIP-8 Generic Marking Diagram"}"#,
+            None,
+        );
+        assert!(
+            matches!(reqs_mm.as_slice(), [Request::Model { prompt, .. }] if prompt == "marking-page"),
+            "mismatched PDIP-8 marking heading must not lock page 14 for SOIC-8: {reqs_mm:?}"
+        );
+
+        // Author marking-page override with strict evidence check:
+        // Positive: overriding to page 1 (which prints "MARKING DIAGRAM") settles cleanly.
+        let mut st_ov = crate::tests::started("onsemi MC34063ADG")?;
+        st_ov.sheets = vec![crate::Sheet {
+            title: "mc34063.pdf".into(),
+            pages: 16,
+        }];
+        st_ov.marking.document = "mc34063.pdf".into();
+        st_ov.marking.page = 14;
+        st_ov.marking.ask = true;
+        st_ov.open.clear();
+        let reqs_ov = confirmed_by(&mut st_ov, "1", "agent");
+        assert_eq!(st_ov.marking.page, 1);
+        assert!(
+            reqs_ov.iter().any(|r| matches!(r, Request::Call { entry, params, .. } if entry == "assist.document_text" && params.contains("\"pages\":\"1\""))),
+            "override page 1 must trigger strict text verification: {reqs_ov:?}"
+        );
+        let settled_ov = replied(
+            &mut st_ov,
+            "mark-override-read",
+            0,
+            "blob:p1".into(),
+            r#"{"/text":"=== page 1 ===\nSOIC-8 MARKING DIAGRAM\n34063A ALYW\n"}"#,
+            None,
+        );
+        assert!(
+            settled_ov.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
+            "verified override page with marking evidence must proceed to mark-lines: {settled_ov:?}"
+        );
+
+        // Strict negative control: overriding to page 9 (electrical specs, no marking evidence) MUST refuse!
+        let mut st_ov_bad = crate::tests::started("onsemi MC34063ADG")?;
+        st_ov_bad.sheets = vec![crate::Sheet {
+            title: "mc34063.pdf".into(),
+            pages: 16,
+        }];
+        st_ov_bad.marking.document = "mc34063.pdf".into();
+        st_ov_bad.marking.page = 14;
+        st_ov_bad.marking.ask = true;
+        st_ov_bad.open.clear();
+        let _ = confirmed_by(&mut st_ov_bad, "9", "agent");
+        let refused_ov = replied(
+            &mut st_ov_bad,
+            "mark-override-read",
+            0,
+            "blob:p9".into(),
+            r#"{"/text":"=== page 9 ===\nElectrical Characteristics\nVcc = 5.0V Icc = 2.5mA\n"}"#,
+            None,
+        );
+        assert!(
+            refused_ov.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.id == "marking/page")),
+            "override page without marking evidence must fail closed and re-open marking/page: {refused_ov:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d5_marking_leave_explicitly_clears_default_mpn() -> Result<(), String> {
+        let mut st = crate::tests::started("TI TL081CDR")?;
+        st.root_id = 1;
+        st.component_draft = 42;
+        st.revision = 7;
+        st.marking.page = 3;
+        st.marking.document = "tl081.pdf".into();
+        st.marking.note = "not printed".into();
+        st.open.clear();
+        let reqs = answered_by(&mut st, LEAVE, "agent");
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Call { entry, params, .. }
+                    if entry == "library.set_marking" && params.contains(r#""marking":null"#)
+            )),
+            "leaving marking unmarked must explicitly clear generator's default {{mpn}} via library.set_marking(null): {reqs:?}"
+        );
+        let rec = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded leave decision")?;
+        assert_eq!(rec.answer.as_ref().map(|a| a.by.as_str()), Some("agent"));
+        assert!(
+            !rec.answer
+                .as_ref()
+                .map(|a| a.why.to_ascii_lowercase())
+                .unwrap_or_default()
+                .contains("person"),
+            "agent leave prose must not mention person"
+        );
+        // Completing mark-clear finishes the stage as unmarked.
+        let _ = replied(&mut st, "mark-clear", 0, String::new(), "{}", None);
+        assert_eq!(st.marking.status, "unmarked");
+        Ok(())
     }
 }

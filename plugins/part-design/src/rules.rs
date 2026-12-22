@@ -168,8 +168,11 @@ pub struct Rules {
     pub written: Vec<String>,
     /// The handle of the cited pages' text.
     pub pages: String,
-    /// The person decided which rules are written.
+    /// The person or agent decided which rules are written.
     pub by_person: bool,
+    /// Who answered the rules item (`"person"` or `"agent"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
     /// `applied`, `none` (the text states none), `left` (the person wrote
     /// none), `refused` or `not reached`; empty before the stage ends.
     pub status: String,
@@ -1674,7 +1677,7 @@ fn to_person(state: &mut State) -> Vec<Request> {
 
 /// The person's answer in the rules item: per rule `accept` or `remove`
 /// and an edited message; `apply` writes the accepted rules.
-pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+pub fn answered_by(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Cell {
@@ -1691,14 +1694,16 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         #[serde(default)]
         cells: Vec<Cell>,
     }
+    state.rules.actor = crate::respondent(actor).into();
     if action != APPLY {
         let mut requests = crate::pins::records(decisions(state));
-        requests.extend(chunk_done(state, "left", "the person wrote no rule."));
+        let why = format!("{} wrote no rule.", crate::actor_phrase(actor));
+        requests.extend(chunk_done(state, "left", &why));
         return requests;
     }
-    let answer: Answered = decode!(state, values, "the person's answer");
+    let answer: Answered = decode!(state, values, "the respondent's answer");
     // A sourced rule stands unless removed; one without a source only
-    // when accepted; one refused never.
+    // when accepted by a person; one refused never.
     for rule in &mut state.rules.rules {
         rule.accepted = rule.sourced() && rule.refused.is_empty();
     }
@@ -1720,6 +1725,10 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         let rule = &mut state.rules.rules[at];
         match (cell.column.as_str(), cell.value.trim()) {
             ("choice", ACCEPT) => {
+                // Agents cannot accept an unsourced rule that failed page verification.
+                if !rule.sourced() && crate::is_agent(actor) {
+                    continue;
+                }
                 // Accepting a rule that stands anyway changes nothing.
                 rule.touched |= !rule.sourced();
                 rule.accepted = true;
@@ -1743,7 +1752,8 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     state.rules.by_person = true;
     if !state.rules.rules.iter().any(|r| r.accepted) {
         let mut requests = crate::pins::records(decisions(state));
-        requests.extend(chunk_done(state, "left", "the person accepted no rule."));
+        let why = format!("{} accepted no rule.", crate::actor_phrase(actor));
+        requests.extend(chunk_done(state, "left", &why));
         return requests;
     }
     crate::ask(state, "rule-edit", Phase::Rules)
@@ -1845,11 +1855,12 @@ fn decisions(state: &State) -> Vec<Decision> {
         .map(|rule| {
             let written = written_rules(&state.rules).any(|r| r.label == rule.label);
             let ok = written && cases_wrong(state, rule).is_none();
-            // The person's only where they changed it.
-            let by = if rule.touched { "person" } else { "model" };
+            // The respondent's only where they changed it.
+            let actor = crate::respondent(&state.rules.actor);
+            let by = if rule.touched { actor } else { "model" };
             let mut checks = Vec::new();
             if rule.touched {
-                checks.push(verified("person", true, ""));
+                checks.push(verified(actor, true, ""));
             }
             if rule.sourced() {
                 checks.push(verified("on-page", true, ""));

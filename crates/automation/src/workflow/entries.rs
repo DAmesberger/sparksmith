@@ -205,6 +205,10 @@ pub struct WorkflowSubmitParams {
     /// Accept the recommended candidate or primary card action for this yield.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_recommended: bool,
+    /// Who submitted the answer (`"agent"` or `"person"`). Defaults to `"agent"`
+    /// for external/CLI/MCP workflow drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// `assist.workflow_status`: inspect the current yielded step or completion

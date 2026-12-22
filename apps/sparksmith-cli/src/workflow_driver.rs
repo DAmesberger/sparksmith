@@ -300,7 +300,10 @@ fn run_submit(args: &[String]) -> Result<()> {
         )
     };
     let mut run_dir: Option<PathBuf> = None;
-    let mut submit = SubmitAnswer::default();
+    let mut submit = SubmitAnswer {
+        actor: Some("agent".into()),
+        ..SubmitAnswer::default()
+    };
 
     let mut it = args.iter();
     while let Some(flag) = it.next() {

@@ -172,8 +172,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         samples: Vec<Usage>,
     },
-    /// The person's answer to [`Request::Item`] or [`Request::Decide`]
-    /// `id`.
+    /// The person's or agent's answer to [`Request::Item`] or
+    /// [`Request::Decide`] `id`.
     Answer {
         id: u32,
         /// The action taken: an item's action id, or `choose` for a
@@ -183,8 +183,13 @@ pub enum Event {
         /// `{"value":…}`, an item's values, changed cells and chosen rows
         /// (`docs/decision-engine.md`, "Items").
         values: String,
+        /// Who answered: `"person"` (interactive UI) or `"agent"`
+        /// (external CLI/MCP driver). Empty/omitted for legacy hosts or
+        /// recordings (treated as `"person"` for backward compatibility).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        actor: String,
     },
-    /// Something the person did in the item `id`, which stays open
+    /// Something the person or agent did in the item `id`, which stays open
     /// ([`Waits::Open`]): a changed field, a picked row, a button, a
     /// pointer on a canvas. Any number of these follow one item.
     Input {
@@ -194,6 +199,10 @@ pub enum Event {
         /// What changed, as canonical JSON text, in the shape of an item's
         /// answer (`docs/decision-engine.md`, "Items").
         values: String,
+        /// Who sent the input: `"person"` or `"agent"`. Empty/omitted for
+        /// legacy hosts or recordings.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        actor: String,
     },
     /// A signal the run listens for ([`Request::Listen`] `id`): the
     /// selection moved, a file was opened or saved, the workspace changed.
@@ -879,11 +888,13 @@ mod tests {
                 id: 4,
                 action: "choose".into(),
                 values: r#"{"value":"tabbed"}"#.into(),
+                actor: "person".into(),
             },
             Event::Input {
                 id: 4,
                 action: "pins".into(),
                 values: r#"{"chosen":{"pins":["15"]}}"#.into(),
+                actor: String::new(),
             },
             Event::Signal {
                 id: 7,

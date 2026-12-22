@@ -210,10 +210,11 @@ struct Changed {
 /// Something the person did in the values item: a changed value is
 /// checked against the generator's rules; Make makes the package with the
 /// values; Leave leaves it unmade.
-pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+pub fn input_by(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
+    state.values_actor = crate::respondent(actor).into();
     match action {
         MAKE => ask(state, "make", Phase::Making),
-        LEAVE => crate::unmade(state),
+        LEAVE => crate::unmade_by(state, actor),
         _ => {
             let changed: Changed = decode!(state, values, "the person's answer");
             for cell in changed.cells.iter().filter(|c| c.column == "value") {

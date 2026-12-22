@@ -329,7 +329,9 @@ impl RunBlock {
                     *answered = Some(text);
                 }
             }
-            Event::Answer { id, action, values } => {
+            Event::Answer {
+                id, action, values, ..
+            } => {
                 let values = serde_json::from_str(values).unwrap_or(Value::Null);
                 let mut note_answer = None;
                 if let Some(item) = self.items.get_mut(id) {

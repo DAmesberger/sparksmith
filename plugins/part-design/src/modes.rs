@@ -135,6 +135,9 @@ pub struct Work {
     /// The engine's words on the person's last choices, shown beside them.
     #[serde(default)]
     pub refused: String,
+    /// Who answered the modes item (`"person"` or `"agent"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
 }
 
 /// One pin's default as read and judged.
@@ -708,7 +711,8 @@ fn advance(state: &mut State) -> Vec<Request> {
         (
             crate::STATUS_OPEN,
             format!(
-                "{set} set; {none} with none, a state at reset; {left} left open by the person."
+                "{set} set; {none} with none, a state at reset; {left} left open by {}.",
+                crate::actor_phrase(&state.modes.actor)
             ),
         )
     } else {
@@ -949,9 +953,10 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             } else {
                 row.default.clone()
             };
-            let why = if row.by == "person" {
+            let why = if row.by == "person" || row.by == "agent" {
                 format!(
-                    "Chosen by the person; read {} ({} prints {}).",
+                    "Chosen by {}; read {} ({} prints {}).",
+                    crate::actor_phrase(&row.by),
                     row.read,
                     state.pages.pin_pages_words(),
                     row.printed
@@ -974,7 +979,7 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
                 verified("is-a-function", true, ""),
                 verified("rules-hold", true, ""),
             ];
-            if row.by != "person" {
+            if row.by != "person" && row.by != "agent" {
                 checks.insert(0, verified("on-page", true, ""));
             }
             let mut made = decision(
@@ -1016,7 +1021,7 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             }
             // What was read stands as the candidate; the person's choice,
             // where it differs, is the answer.
-            let read = if row.by == "person" {
+            let read = if row.by == "person" || row.by == "agent" {
                 row.read.clone()
             } else {
                 value
@@ -1035,11 +1040,12 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
 fn settled(state: &mut State) -> Vec<Request> {
     let closed = close_item(state);
     let mut made = decisions(state, &state.modes.rows, true, "");
+    let left_why = format!("{} left it without a choice.", crate::actor_phrase(&state.modes.actor));
     made.extend(decisions(
         state,
         &state.modes.left,
         false,
-        "the person left it without a choice.",
+        &left_why,
     ));
     let mut requests = closed;
     requests.extend(crate::pins::records(made));
@@ -1119,11 +1125,12 @@ fn unsettled(state: &mut State) -> Vec<Request> {
     } else {
         decisions(state, &state.modes.rows, false, &why)
     };
+    let left_why = format!("{} left it without a choice.", crate::actor_phrase(&state.modes.actor));
     open.extend(decisions(
         state,
         &state.modes.left,
         false,
-        "the person left it without a choice.",
+        &left_why,
     ));
     let mut requests = close_item(state);
     requests.extend(crate::pins::records(open));
@@ -1307,8 +1314,14 @@ const LEAVE: &str = "leave";
 /// `apply` writes each pin they chose a default for, as theirs, through
 /// the same engine checks (refused, the item shows again with why); a pin
 /// without a choice stays open. `leave` leaves them all open.
+#[cfg(test)]
 pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
-    let chosen: Chosen = decode!(state, values, "the person's answer");
+    input_by(state, action, values, "person")
+}
+
+pub fn input_by(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
+    state.modes.actor = crate::respondent(actor).into();
+    let chosen: Chosen = decode!(state, values, "the respondent's answer");
     for (part, values) in chosen.chosen {
         if let Some(value) = values.into_iter().next()
             && part.starts_with(CHOICE)
@@ -1318,23 +1331,25 @@ pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     }
     match action {
         LEAVE => {
-            state.modes.note = "the person left them open.".into();
+            let msg = format!("{} left them open.", crate::actor_phrase(actor));
+            state.modes.note = msg.clone();
             state.modes.rows = state.modes.shown.clone();
             state.modes.left.clear();
             state.modes.by_person = false;
-            give_up(state, "the person left them open.")
+            give_up(state, &msg)
         }
-        APPLY => apply_choices(state),
+        APPLY => apply_choices(state, actor),
         // A choice changed: kept until Apply.
         _ => Vec::new(),
     }
 }
 
-/// The person's choices as the rows to write. When the person clicks Apply
+/// The respondent's choices as the rows to write. When Apply is clicked
 /// without changing any option, apply each pin's `(read)` recommendation if it
 /// is valid on that pin (and not already refused); if nothing can be applied,
 /// leave the pins open with the reason rather than looping on the same item.
-fn apply_choices(state: &mut State) -> Vec<Request> {
+fn apply_choices(state: &mut State, actor: &str) -> Vec<Request> {
+    let by = crate::respondent(actor);
     let mut rows = Vec::new();
     let mut left = Vec::new();
     for (at, row) in state.modes.shown.iter().enumerate() {
@@ -1343,7 +1358,7 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
                 number: row.number.clone(),
                 printed: row.printed.clone(),
                 default: value.clone(),
-                by: "person".into(),
+                by: by.into(),
                 read: if row.default.is_empty() {
                     "none".into()
                 } else {
@@ -1370,7 +1385,7 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
                     number: row.number.clone(),
                     printed: row.printed.clone(),
                     default: row.default.clone(),
-                    by: "person".into(),
+                    by: by.into(),
                     read: if row.default.is_empty() {
                         "none".into()
                     } else {

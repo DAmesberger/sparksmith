@@ -828,7 +828,128 @@ fn row_chunks(line: &PageLine) -> Vec<RowChunk> {
 /// ordering-table row (e.g. `"SOIC-16"` / `"SOIC (D)"` -> `"soic"`,
 /// `"SSOP (DB)"` -> `"ssop"`, `"TSSOP-16"` -> `"tssop"`, `"PDIP-8"` -> `"dip"`,
 /// `"SOT23-6L"` / `"SOT-23-6"` / `"SOT25"` -> `"sot23"`, `"WSON-8"` -> `"son"`).
-fn package_family(text: &str) -> Option<&'static str> {
+/// Normalize Unicode hyphen/dash variants (`U+2010`..`U+2013`, `U+2212`) to
+/// canonical ASCII `-` so order codes printed with non-breaking hyphens or
+/// minus signs match ASCII queries and are always persisted as ASCII.
+pub(crate) fn normalize_hyphens(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2212}' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+/// Whether `s` is a memory density / capacity value (e.g. `32M-bit`, `64M-bit`,
+/// `128Mbit`, `4Mb`, `512KB`, `16MB`, `2G-bit`) that must never be classified
+/// as an orderable part number.
+fn is_density_token(s: &str) -> bool {
+    let norm = normalize_hyphens(s.trim()).to_ascii_lowercase();
+    let bytes = norm.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+        i += 1;
+    }
+    if i == 0 || !bytes[..i].iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+    let rest = &norm[i..];
+    matches!(
+        rest,
+        "k-bit"
+            | "m-bit"
+            | "g-bit"
+            | "kbit"
+            | "mbit"
+            | "gbit"
+            | "k-bits"
+            | "m-bits"
+            | "g-bits"
+            | "kbits"
+            | "mbits"
+            | "gbits"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "kbyte"
+            | "mbyte"
+            | "gbyte"
+            | "kbytes"
+            | "mbytes"
+            | "gbytes"
+            | "bit"
+            | "bits"
+    )
+}
+
+/// Whether `candidate` is a sibling orderable part number in an adjacent
+/// sub-column of `first` (e.g. `AP3012KTR-E1` and `AP3012KTR-G1` under split
+/// RoHS / Green sub-columns of `Part Number`), rather than a chip marking.
+fn is_sibling_order_code(first: &str, candidate: &str) -> bool {
+    let a = normalize_hyphens(first.trim()).to_ascii_uppercase();
+    let b = normalize_hyphens(candidate.trim()).to_ascii_uppercase();
+    if a.is_empty()
+        || b.is_empty()
+        || a == b
+        || a.contains(char::is_whitespace)
+        || b.contains(char::is_whitespace)
+        || a.len() < 6
+        || b.len() < 6
+        || a.len().abs_diff(b.len()) > 2
+        || !has_digit(&a)
+        || !has_letter(&a)
+        || !has_digit(&b)
+        || !has_letter(&b)
+        || is_density_token(&a)
+        || is_density_token(&b)
+    {
+        return false;
+    }
+    let common = a
+        .bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common < 5 {
+        return false;
+    }
+    // Same hyphenated stem (e.g. `AP3012KTR-` for `AP3012KTR-E1` / `-G1`), or
+    // >= 60% shared leading characters of matching alphanumeric order codes.
+    let shared_hyphen_stem = a
+        .rfind('-')
+        .is_some_and(|pos| pos >= 4 && common > pos);
+    shared_hyphen_stem || common * 5 >= a.len().max(b.len()) * 3
+}
+
+/// Strip a settled manufacturer prefix from an order code at a word boundary
+/// (case-insensitive), e.g. `"MEMSIC MMC5603NJ"` + `"MEMSIC"` -> `"MMC5603NJ"`.
+fn strip_manufacturer_prefix(mpn: &str, manufacturer: &str) -> String {
+    let mpn_trim = normalize_hyphens(mpn.trim());
+    let maker_trim = manufacturer.trim();
+    if mpn_trim.is_empty() || maker_trim.is_empty() {
+        return mpn_trim;
+    }
+    let mpn_words: Vec<&str> = mpn_trim.split_whitespace().collect();
+    let maker_words: Vec<&str> = maker_trim.split_whitespace().collect();
+    if mpn_words.len() <= maker_words.len() {
+        return mpn_trim;
+    }
+    let matches_prefix = mpn_words
+        .iter()
+        .zip(maker_words.iter())
+        .all(|(a, b)| word(a) == word(b));
+    if !matches_prefix {
+        return mpn_trim;
+    }
+    let remainder = mpn_words[maker_words.len()..].join(" ");
+    if !remainder.is_empty() && has_digit(&remainder) {
+        remainder
+    } else {
+        mpn_trim
+    }
+}
+
+pub(crate) fn package_family(text: &str) -> Option<&'static str> {
     let low = text.to_lowercase();
     for token in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
         let t = token.trim_matches('-');
@@ -966,7 +1087,7 @@ fn parse_pin_segment(segment: &str) -> Option<u32> {
 /// `SOT-23`, `SOT-223`, `SOT-89`, `SC-70`, `SOD-123`, `DO-214`) from actual
 /// pin counts (`SOT-23-5` -> 5, `TO-220-3` -> 3, `SOIC-16` -> 16,
 /// `SOT23-6L` -> 6, `SOT25` -> 5, `SOT353` -> 5).
-fn package_token_pins(token: &str) -> Option<u32> {
+pub(crate) fn package_token_pins(token: &str) -> Option<u32> {
     let low = token.trim_matches('-').to_lowercase();
     match low.as_str() {
         "sot25" | "sot353" => return Some(5),
@@ -1197,7 +1318,7 @@ fn chunk_identity_value(line: &PageLine, chunk: RowChunk) -> Option<String> {
         return None;
     }
     let joined = parts.join(" ");
-    has_digit(&joined).then_some(joined)
+    (has_digit(&joined) && !is_density_token(&joined)).then_some(joined)
 }
 
 /// Classify a token span `(abs_start..abs_end)` on a data row `line` using its
@@ -1215,23 +1336,67 @@ fn classify_in_ordering_row(
     else {
         return RowColumnMatch::OtherNonIdentity;
     };
+    let span_text: String = (abs_start..abs_end)
+        .filter_map(|k| line.orig_words.get(k).map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if is_density_token(&span_text) {
+        return RowColumnMatch::OtherNonIdentity;
+    }
     let cols_after = schema.cols.len().saturating_sub(schema.identity_col + 1);
     let (id_chunk_idx, col_kind) = if schema.identity_col == 0 {
         if chunks.len() < 2 {
             return RowColumnMatch::OtherNonIdentity;
         }
-        let kind = if c_idx == 0 {
+        // Detect adjacent sibling order-code sub-columns (e.g. Diodes Inc
+        // `Part Number` split into `RoHS Compliant` / `RoHS Compliant and Green`:
+        // `AP3012KTR-E1  AP3012KTR-G1  E6B  G6B ...`).
+        let first_id = chunk_identity_value(line, chunks[0]);
+        let mut extra_id_cols = 0usize;
+        if let Some(ref first_code) = first_id {
+            while 1 + extra_id_cols < chunks.len() {
+                let Some(next_code) = chunk_identity_value(line, chunks[1 + extra_id_cols]) else {
+                    break;
+                };
+                if is_sibling_order_code(first_code, &next_code) {
+                    extra_id_cols += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let kind = if c_idx <= extra_id_cols {
             ColKind::Identity
-        } else if chunks.len() == schema.cols.len() {
-            schema.cols[c_idx]
+        } else if extra_id_cols > 0
+            && schema.cols.get(1) == Some(&ColKind::Marking)
+            && c_idx <= 1 + 2 * extra_id_cols
+        {
+            // Sibling marking sub-columns match the count of sibling identity
+            // sub-columns (e.g. `E6B`, `G6B` for `AP3012KTR-E1`, `AP3012KTR-G1`).
+            ColKind::Marking
+        } else if chunks.len() == schema.cols.len() + extra_id_cols {
+            schema
+                .cols
+                .get(c_idx.saturating_sub(extra_id_cols))
+                .copied()
+                .unwrap_or(ColKind::Other)
         } else if (c_idx + 1 == chunks.len() && schema.cols.last() == Some(&ColKind::Marking))
-            || (c_idx == 1 && schema.cols.get(1) == Some(&ColKind::Marking))
+            || (c_idx == 1 + extra_id_cols && schema.cols.get(1) == Some(&ColKind::Marking))
         {
             ColKind::Marking
         } else {
             ColKind::Other
         };
-        (0usize, kind)
+        let mapped_id = if kind == ColKind::Marking
+            && extra_id_cols > 0
+            && c_idx > extra_id_cols
+            && c_idx <= 1 + 2 * extra_id_cols
+        {
+            c_idx - (1 + extra_id_cols)
+        } else {
+            0usize
+        };
+        (mapped_id, kind)
     } else if cols_after == 0 {
         if chunks.len() < 2 {
             return RowColumnMatch::OtherNonIdentity;
@@ -1251,12 +1416,42 @@ fn classify_in_ordering_row(
     } else {
         // Interior identity column (e.g. Winbond `[Pkg, Density, Product Number,
         // Top Side Marking]` or Diodes `[Pkg, Temp, Condition, Part Number,
-        // Marking ID, Packing]`): anchor from the right because PDF rowspans
-        // omit leading left columns, not trailing right columns.
+        // Marking ID, Packing]`): normally anchor from the right because PDF
+        // rowspans omit leading left columns, EXCEPT when a trailing column
+        // wrapped onto the next line while the leading package/density columns
+        // ARE present on this line (e.g. `SOIC-8 208-mil 32M-bit W25Q32JVSSIQ`).
         if chunks.len() <= cols_after {
             return RowColumnMatch::OtherNonIdentity;
         }
-        let id_idx = chunks.len() - 1 - cols_after;
+        let right_id_idx = chunks.len() - 1 - cols_after;
+        let right_is_density = chunks.get(right_id_idx).is_some_and(|ch| {
+            let txt: String = (ch.start..ch.end)
+                .filter_map(|k| line.orig_words.get(k).map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            is_density_token(&txt)
+        });
+        let leading_pkg_present = schema.cols.first() == Some(&ColKind::Package)
+            && chunks.first().is_some_and(|ch| {
+                let txt: String = (ch.start..ch.end)
+                    .filter_map(|k| line.orig_words.get(k).map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                package_family(&txt).is_some() || chunk_pin_count(line, *ch).is_some()
+            });
+        let left_anchored = chunks.len() < schema.cols.len()
+            && chunks.len() > schema.identity_col
+            && (leading_pkg_present || right_is_density);
+        let id_idx = if right_is_density
+            && right_id_idx + 1 < chunks.len()
+            && chunk_identity_value(line, chunks[right_id_idx + 1]).is_some()
+        {
+            right_id_idx + 1
+        } else if left_anchored {
+            schema.identity_col
+        } else {
+            right_id_idx
+        };
         let kind = if c_idx == id_idx {
             ColKind::Identity
         } else if c_idx > id_idx {
@@ -1425,30 +1620,29 @@ fn has_letter(s: &str) -> bool {
 }
 
 /// Trim surrounding punctuation/quotes from one token while preserving its
-/// printed letter casing (used when citing resolved orderable part numbers).
+/// printed letter casing and normalizing Unicode hyphen/dash variants to ASCII
+/// `-` (used when matching and citing resolved orderable part numbers).
 fn word_preserve_case(token: &str) -> String {
-    token
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                ',' | ';'
-                    | ':'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '.'
-                    | '®'
-                    | '™'
-                    | '"'
-                    | '\''
-                    | '\u{2018}'
-                    | '\u{2019}'
-                    | '\u{201C}'
-                    | '\u{201D}'
-            )
-        })
-        .to_string()
+    normalize_hyphens(token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '.'
+                | '®'
+                | '™'
+                | '"'
+                | '\''
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201C}'
+                | '\u{201D}'
+        )
+    }))
 }
 
 /// A word as a page or a name has it, for comparing: no punctuation at
@@ -2414,7 +2608,7 @@ fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
 /// The person's answer on the maker card: the manufacturer they name is
 /// the decision's answer, theirs; keeping the drafts ends the run
 /// unpublished, as they chose.
-pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+pub fn named_by(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Fields {
@@ -2427,14 +2621,18 @@ pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         #[serde(default)]
         fields: Fields,
     }
+    let by = crate::respondent(actor);
     if action != crate::APPLY {
         state.asking = None;
         return unpublished(
             state,
-            "the person kept it as drafts, naming no manufacturer",
+            &format!(
+                "{} kept it as drafts, naming no manufacturer",
+                crate::actor_phrase(actor)
+            ),
         );
     }
-    let named: Named = decode!(state, values, "the person's answer");
+    let named: Named = decode!(state, values, "the respondent's answer");
     let maker = named.fields.manufacturer.trim().to_string();
     // Nothing named, or too long: the card is shown again.
     if maker.is_empty() || maker.len() > MAX_MAKER {
@@ -2451,13 +2649,17 @@ pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     });
     decided.answer = Some(answer(
         &maker,
-        "person",
-        "Named by the person: the name and the pages read name no manufacturer.".into(),
-        vec![verified("person", true, "")],
+        by,
+        format!(
+            "Named by {}: the name and the pages read name no manufacturer.",
+            crate::actor_phrase(actor)
+        ),
+        vec![verified(by, true, "")],
         Confidence::High,
     ));
     decided.status = Status::Settled;
     state.manufacturer = maker;
+    state.mpn = strip_manufacturer_prefix(&state.mpn, &state.manufacturer);
     let mut requests = vec![Request::Record {
         decisions: vec![decided],
     }];
@@ -3050,6 +3252,25 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-verify-mpn" => {
+            if !state.name_text.is_empty() {
+                Request::Data {
+                    id,
+                    file: state.name_text.clone(),
+                    want: vec!["/text".into()],
+                }
+            } else {
+                call(
+                    "assist.document_text",
+                    crate::text_map(&[
+                        ("document", state.pages.document.clone()),
+                        ("pages", number_page(state).to_string()),
+                    ]),
+                    &["/text"],
+                    false,
+                )
+            }
+        }
         "pub-maker-image" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -3478,7 +3699,7 @@ fn settle_number(state: &mut State, decision: Decision) -> Vec<Request> {
     if let Some((only, page)) = single_verified(&decision)
         && (!has_digit(&state.part) || has_digit(&only.value))
     {
-        let value = only.value.clone();
+        let value = normalize_hyphens(&only.value);
         let mut settled = decision;
         settled.answer = Some(answer(
             &value,
@@ -3518,6 +3739,7 @@ fn settle_maker(state: &mut State, decision: Decision, by: &str) -> Vec<Request>
         settled.status = Status::Settled;
         state.asking = None;
         state.manufacturer = value;
+        state.mpn = strip_manufacturer_prefix(&state.mpn, &state.manufacturer);
         let mut requests = vec![Request::Record {
             decisions: vec![settled],
         }];
@@ -4210,10 +4432,11 @@ pub fn replied(
                     });
                 }
             }
+            let folder_by = crate::respondent(&state.folder_actor);
             decision.answer = Some(answer(
                 &chosen,
-                "person",
-                "Chosen by the person.".into(),
+                folder_by,
+                format!("Chosen by {}.", crate::actor_phrase(folder_by)),
                 vec![verified("folder-written", true, &what)],
                 Confidence::High,
             ));
@@ -4235,24 +4458,130 @@ pub fn replied(
             ));
             requests
         }
+        "pub-verify-mpn" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Text {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let text: Text = decode!(state, view, "the engine's reply");
+            verify_custom_mpn(state, &text.text)
+        }
         _ => Vec::new(),
     }
 }
 
-/// The person's choice on one of this step's cards.
+/// Strictly verify an exact printed order code submitted directly on `pub-number`
+/// even when candidate heuristics did not list it: must appear on the ordering
+/// page as a verified identity (never a marking, density, package, or non-printed
+/// string) and must not conflict with the drafted package or pin count.
+fn verify_custom_mpn(state: &mut State, text: &str) -> Vec<Request> {
+    let submitted = normalize_hyphens(state.custom_mpn.trim());
+    let actor = core::mem::take(&mut state.custom_mpn_actor);
+    state.custom_mpn.clear();
+    let by = crate::respondent(&actor);
+    let page = number_page(state);
+    let words: Vec<&str> = submitted.split_whitespace().collect();
+    if submitted.is_empty()
+        || !has_digit(&submitted)
+        || is_density_token(&submitted)
+        || (words.len() == 1 && package_family(&submitted).is_some())
+    {
+        return ask(state, "pub-number", Phase::PartNumber);
+    }
+    let pages = pages_of(text);
+    let runs = printed_runs_quoted(&words, &pages, &[page]);
+    let drafted_pkg = drafted_package_family(state);
+    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
+    let exact = runs.into_iter().find(|m| {
+        let pkg_compatible = m.identity_packages.is_empty()
+            || m.identity_packages.iter().any(|&(rp, rn)| {
+                package_conflict_detail(drafted_pkg, drafted_pins, rp, rn).is_none()
+            });
+        m.status == MatchStatus::Verified
+            && normalize_hyphens(&m.value).eq_ignore_ascii_case(&submitted)
+            && pkg_compatible
+    });
+    let Some(matched) = exact else {
+        return ask(state, "pub-number", Phase::PartNumber);
+    };
+    let canonical = normalize_hyphens(&matched.value);
+    let asked = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "Which words of \"{}\" are the manufacturer's part number?",
+            state.part
+        )),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    let mut settled = decision(
+        &asked.id,
+        &asked.kind,
+        asked.question,
+        answer(
+            &canonical,
+            by,
+            format!(
+                "Chosen by {}; verified printed on page {} of {}.",
+                crate::actor_phrase(by),
+                matched.page,
+                state.pages.document
+            ),
+            vec![verified("printed-on-page", true, "")],
+            Confidence::High,
+        ),
+        Status::Settled,
+    );
+    settled.candidates = asked.candidates;
+    settled.candidates.push(Candidate {
+        value: canonical.clone(),
+        title: crate::pins::cut(format!("{canonical}, as page {} prints it", matched.page)),
+        evidence: vec![on_page(state, matched.page, "ordering table", &matched.quote)],
+    });
+    state.mpn = canonical;
+    state.mpn_source.clear();
+    let mut requests = vec![Request::Record {
+        decisions: vec![settled],
+    }];
+    requests.extend(ask(state, "pub-reread", Phase::Manufacturer));
+    requests
+}
+
+/// The person's or agent's choice on one of this step's cards.
+#[cfg(test)]
 pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
+    answered_by(state, what, values, "person")
+}
+
+pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> Vec<Request> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Chosen {
         #[serde(default)]
         value: String,
     }
-    let chosen: Chosen = decode!(state, values, "the person's answer");
+    let chosen: Chosen = decode!(state, values, "the respondent's answer");
     let Some(asked) = state.asking.clone() else {
         return Vec::new();
     };
-    // Not one of the candidates: the card is shown again.
-    let Some(taken) = asked.candidates.iter().find(|c| c.value == chosen.value) else {
+    let by = crate::respondent(actor);
+    let chosen_norm = normalize_hyphens(chosen.value.trim());
+    // Not one of the listed candidates: for `pub-number`, allow submitting an
+    // exact printed order code and verify it strictly against the ordering page.
+    let Some(taken) = asked
+        .candidates
+        .iter()
+        .find(|c| c.value == chosen.value || normalize_hyphens(&c.value) == chosen_norm)
+    else {
+        if what == "pub-number" && !chosen_norm.is_empty() && has_digit(&chosen_norm) {
+            state.custom_mpn = chosen_norm;
+            state.custom_mpn_actor = by.into();
+            return ask(state, "pub-verify-mpn", Phase::PartNumber);
+        }
         let phase = match what {
             "pub-number" => Phase::PartNumber,
             "pub-maker" => Phase::Manufacturer,
@@ -4265,6 +4594,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
     if what == "pub-folder" {
         state.asking = None;
         state.folder_choice = taken.value.clone();
+        state.folder_actor = by.into();
         let picked = taken
             .value
             .strip_prefix(FOLDER)
@@ -4283,8 +4613,8 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         let mut kept = asked.clone();
         kept.answer = Some(answer(
             HERE,
-            "person",
-            "Chosen by the person.".into(),
+            by,
+            format!("Chosen by {}.", crate::actor_phrase(by)),
             Vec::new(),
             Confidence::High,
         ));
@@ -4302,14 +4632,19 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         .evidence
         .iter()
         .any(|e| e.source == Source::Document && e.page > 0);
+    let resolved_value = if what == "pub-number" {
+        normalize_hyphens(&taken.value)
+    } else {
+        taken.value.clone()
+    };
     let mut settled = decision(
         &asked.id,
         &asked.kind,
         asked.question.clone(),
         answer(
-            &taken.value,
-            "person",
-            "Chosen by the person.".into(),
+            &resolved_value,
+            by,
+            format!("Chosen by {}.", crate::actor_phrase(by)),
             if what == "pub-ask" {
                 Vec::new()
             } else {
@@ -4330,7 +4665,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
     }];
     requests.extend(match what {
         "pub-number" => {
-            state.mpn = taken.value.clone();
+            state.mpn = resolved_value;
             state.mpn_source = taken
                 .evidence
                 .iter()
@@ -4355,6 +4690,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         }
         "pub-maker" => {
             state.manufacturer = taken.value.clone();
+            state.mpn = strip_manufacturer_prefix(&state.mpn, &state.manufacturer);
             crate::ratings::start(state)
         }
         _ if taken.value == PUBLISH => {
@@ -4363,7 +4699,10 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
             publish.extend(ask(state, "pub-publish", Phase::Publish));
             publish
         }
-        _ => unpublished(state, "the person kept it as drafts"),
+        _ => unpublished(
+            state,
+            &format!("{} kept it as drafts", crate::actor_phrase(by)),
+        ),
     });
     requests
 }
@@ -5707,6 +6046,249 @@ mod review_tests {
             "{:?}",
             state.stages
         );
+        Ok(())
+    }
+
+    fn page_text(number: u32, text: &str) -> String {
+        format!("=== page {number} ===\n{text}\n")
+    }
+
+    #[test]
+    fn a2_non_ascii_hyphen_matches_and_stores_ascii() -> Result<(), String> {
+        // 0188 AT28C256-15PU (p. 29 prints U+2011 non-breaking hyphen).
+        let at_text = page_text(
+            29,
+            "Table 9-1 Ordering Information\nOrdering Code  Package  Speed\nAT28C256\u{2011}15PU  28P6  150ns\n",
+        );
+        let mut st_at = crate::tests::started("Microchip Technology AT28C256-15PU")?;
+        st_at.pages.ordering = 29;
+        let dec_at = number_decision(&st_at, &at_text, 29);
+        assert_eq!(dec_at.candidates.len(), 1, "expected 1 candidate: {dec_at:?}");
+        assert_eq!(
+            dec_at.candidates[0].value, "AT28C256-15PU",
+            "must store canonical ASCII hyphen"
+        );
+
+        // 0046 SRV05-4MR6T1G (p. 1 prints U+2212 minus sign).
+        let srv_text = page_text(
+            1,
+            "ORDERING INFORMATION\nDevice  Package  Shipping\nSRV05\u{2212}4MR6T1G  TSOP-6  Tape & Reel\n",
+        );
+        let mut st_srv = crate::tests::started("onsemi SRV05-4MR6T1G")?;
+        st_srv.pages.ordering = 1;
+        let dec_srv = number_decision(&st_srv, &srv_text, 1);
+        assert_eq!(dec_srv.candidates.len(), 1, "expected 1 candidate: {dec_srv:?}");
+        assert_eq!(
+            dec_srv.candidates[0].value, "SRV05-4MR6T1G",
+            "must store canonical ASCII hyphen"
+        );
+
+        // Negative control: wrong suffix AT28C256-99PU must still be refused.
+        let mut st_bad = crate::tests::started("Microchip Technology AT28C256-99PU")?;
+        st_bad.pages.ordering = 29;
+        let dec_bad = number_decision(&st_bad, &at_text, 29);
+        assert!(
+            dec_bad.candidates.is_empty(),
+            "non-printed code AT28C256-99PU must still be refused: {dec_bad:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a3_winbond_density_column_not_identity_and_diodes_dual_subcolumn() -> Result<(), String> {
+        // 0204 W25Q32JVSSIQ (p. 78 exact text from Winbond datasheet).
+        let winbond_p78 = page_text(
+            78,
+            "11.1 Valid Part Numbers and Top Side Marking\n\
+             PACKAGE TYPE DENSITY PRODUCT NUMBER TOP SIDE MARKING\n\
+             SN\n\
+             SOIC-8 150mil 32M-bit W25Q32JVSNIQ\n\
+             W25Q32JVSNJQ\n\
+             25Q32JVNIQ\n\
+             SS\n\
+             SOIC-8 208-mil 32M-bit W25Q32JVSSIQ\n\
+             W25Q32JVSSJQ\n\
+             25Q32JVSIQ\n",
+        );
+        let mut st_wb = crate::tests::started("Winbond W25Q32JVSSIQ")?;
+        st_wb.pages.ordering = 78;
+        st_wb.code = "SOIC-8".into();
+        st_wb.terminals = 8;
+        let dec_wb = number_decision(&st_wb, &winbond_p78, 78);
+        assert!(
+            dec_wb.candidates.iter().any(|c| c.value == "W25Q32JVSSIQ"),
+            "W25Q32JVSSIQ must be offered as verified identity, got: {dec_wb:?}"
+        );
+        assert!(
+            !dec_wb.candidates.iter().any(|c| c.value == "32M-bit"),
+            "density column 32M-bit must NEVER be classified as identity: {dec_wb:?}"
+        );
+        assert!(
+            single_verified(&dec_wb).is_some(),
+            "W25Q32JVSSIQ should verify cleanly as identity: {dec_wb:?}"
+        );
+
+        // Negative control: asking for density "32M-bit" must never auto-settle as identity.
+        let mut st_dens = crate::tests::started("Winbond 32M-bit")?;
+        st_dens.pages.ordering = 78;
+        let dec_dens = number_decision(&st_dens, &winbond_p78, 78);
+        assert!(
+            single_verified(&dec_dens).is_none(),
+            "density token 32M-bit must never verify as orderable MPN: {dec_dens:?}"
+        );
+
+        // 1143 AP3012KTR-G1 (p. 7 exact text from Diodes Incorporated datasheet).
+        let diodes_p7 = page_text(
+            7,
+            "Ordering Information\n\
+             Part Number  Marking ID\n\
+             Package  Temperature\n\
+             Range\n\
+             Packing\n\
+             RoHS\n\
+             Compliant\n\
+             RoHS\n\
+             Compliant and\n\
+             Green\n\
+             RoHS\n\
+             Compliant\n\
+             RoHS\n\
+             Compliant\n\
+             and Green\n\
+             Qty. Carrier\n\
+             AP3012KTR-E1  AP3012KTR-G1  E6B  G6B  SOT-23-5  -40 to +85ºC  3000pcs  Tape & Reel\n",
+        );
+        let mut st_ap = crate::tests::started("Diodes Incorporated AP3012KTR-G1")?;
+        st_ap.pages.ordering = 7;
+        st_ap.code = "SOT-23-5".into();
+        st_ap.terminals = 5;
+        let dec_ap = number_decision(&st_ap, &diodes_p7, 7);
+        assert!(
+            dec_ap.candidates.iter().any(|c| c.value == "AP3012KTR-G1"),
+            "AP3012KTR-G1 must be recognized as an orderable identity: {dec_ap:?}"
+        );
+        assert!(
+            single_verified(&dec_ap).is_some(),
+            "AP3012KTR-G1 must verify cleanly, not be misread as marking of E1: {dec_ap:?}"
+        );
+
+        // Negative control: marking-only token "E6B" must NOT verify as identity.
+        let mut st_mark = crate::tests::started("Diodes Incorporated E6B")?;
+        st_mark.pages.ordering = 7;
+        let dec_mark = number_decision(&st_mark, &diodes_p7, 7);
+        assert!(
+            single_verified(&dec_mark).is_none(),
+            "marking token E6B must still be rejected as direct verified identity: {dec_mark:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d4_settled_manufacturer_prefix_stripped_from_order_code() -> Result<(), String> {
+        let memsic_p1 = page_text(1, "MEMSIC MMC5603NJ Rev A\n3-Axis Magnetic Sensor\n");
+        let mut st = crate::tests::started("MEMSIC MMC5603NJ")?;
+        st.pages.ordering = 1;
+        let dec = number_decision(&st, &memsic_p1, 1);
+        let _ = settle_number(&mut st, dec);
+        // Simulate maker settling on "MEMSIC" (printed on page 1).
+        let maker_dec = Decision {
+            id: "part/manufacturer".into(),
+            kind: KIND_MAKER.into(),
+            question: "Who makes MMC5603NJ?".into(),
+            candidates: vec![Candidate {
+                value: "MEMSIC".into(),
+                title: "MEMSIC, as page 1 prints it".into(),
+                evidence: vec![on_page(&st, 1, "page text", "MEMSIC")],
+            }],
+            answer: None,
+            status: Status::Person,
+        };
+        let _ = settle_maker(&mut st, maker_dec, "rule:printed-on-page");
+        assert_eq!(st.manufacturer, "MEMSIC");
+        assert_eq!(
+            st.mpn, "MMC5603NJ",
+            "settled manufacturer prefix must be stripped from stored MPN"
+        );
+
+        // Negative controls for D4: unrelated maker prefix must not alter MPN,
+        // and maker-only string with no digit remainder must not strip to empty.
+        assert_eq!(
+            strip_manufacturer_prefix("STM32F405RGT6", "STMicroelectronics"),
+            "STM32F405RGT6"
+        );
+        assert_eq!(strip_manufacturer_prefix("MEMSIC", "MEMSIC"), "MEMSIC");
+        assert_eq!(
+            strip_manufacturer_prefix("TI Sensor", "TI"),
+            "TI Sensor",
+            "remainder without digit must not be stripped into a non-MPN word"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a3_custom_mpn_submission_verified_strictly_against_page_and_package() -> Result<(), String> {
+        let page = page_text(
+            78,
+            "11.1 Valid Part Numbers and Top Side Marking\n\
+             PACKAGE TYPE DENSITY PRODUCT NUMBER TOP SIDE MARKING\n\
+             SOIC-8 208-mil 32M-bit W25Q32JVSSIQ 25Q32JVSIQ\n\
+             WSON-8 6x5mm 32M-bit W25Q32JVZPIQ 25Q32JVPIQ\n",
+        );
+        let mut st = crate::tests::started("Winbond W25Q32JV")?;
+        st.pages.document = "w25q32.pdf".into();
+        st.pages.ordering = 78;
+        st.code = "SOIC-8".into();
+        st.terminals = 8;
+        st.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Which words?".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+
+        // 1. Positive: exact printed compatible order code submitted directly settles cleanly.
+        let reqs = answered_by(&mut st, "pub-number", r#"{"value":"W25Q32JVSSIQ"}"#, "agent");
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "custom MPN must trigger strict page verification: {reqs:?}"
+        );
+        let verified_reqs = verify_custom_mpn(&mut st, &page);
+        assert_eq!(st.mpn, "W25Q32JVSSIQ");
+        let rec = verified_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded custom MPN decision")?;
+        assert_eq!(rec.answer.as_ref().map(|a| a.by.as_str()), Some("agent"));
+
+        // 2. Strict negative controls: non-printed code, density token, marking token,
+        // and incompatible-package code (WSON-8 for SOIC-8 draft) MUST all be refused!
+        for bad in ["W25Q32JVFAKE", "32M-bit", "25Q32JVSIQ", "W25Q32JVZPIQ"] {
+            st.mpn.clear();
+            st.asking = Some(Decision {
+                id: "part/number".into(),
+                kind: KIND_NUMBER.into(),
+                question: "Which words?".into(),
+                candidates: Vec::new(),
+                answer: None,
+                status: Status::Person,
+            });
+            st.custom_mpn = bad.into();
+            st.custom_mpn_actor = "agent".into();
+            let bad_reqs = verify_custom_mpn(&mut st, &page);
+            assert!(
+                st.mpn.is_empty(),
+                "invalid custom MPN {bad:?} must be refused, not settled"
+            );
+            assert!(
+                bad_reqs.iter().any(|r| matches!(r, Request::Decide { .. })),
+                "refused custom MPN {bad:?} must re-open pub-number decision: {bad_reqs:?}"
+            );
+        }
         Ok(())
     }
 }

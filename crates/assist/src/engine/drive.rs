@@ -623,8 +623,18 @@ impl Drive<'_> {
                 Waited::Did { id, action, values } => {
                     let values = view::text(&values)?;
                     let event = match self.run.open().get(&id) {
-                        Some(Open::Item(Waits::Open)) => Event::Input { id, action, values },
-                        _ => Event::Answer { id, action, values },
+                        Some(Open::Item(Waits::Open)) => Event::Input {
+                            id,
+                            action,
+                            values,
+                            actor: "person".into(),
+                        },
+                        _ => Event::Answer {
+                            id,
+                            action,
+                            values,
+                            actor: "person".into(),
+                        },
                     };
                     self.deliver(event)?;
                 }

@@ -68,6 +68,7 @@ fn rows(answered: bool) -> Vec<StepRow> {
                 action: "continue".into(),
                 values: r#"{"cells":[{"part":"pins","row":"1","column":"name","value":"PVIN"}]}"#
                     .into(),
+                actor: "person".into(),
             },
             vec![Request::Done {
                 outcome: Outcome::Made,
@@ -186,6 +187,7 @@ fn a_decision_is_the_options_item_and_answers_its_value() -> Fallible {
             id: 4,
             action: "choose".into(),
             values: r#"{"value":"dfn"}"#.into(),
+            actor: "person".into(),
         },
         Vec::new(),
     ));
