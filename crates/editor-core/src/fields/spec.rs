@@ -88,13 +88,16 @@ impl SpecCitation {
     }
 
     pub fn within_bounds(&self) -> bool {
+        let ok_text = |s: &String, max: usize| {
+            s.len() <= max
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || crate::ids::is_private_use(c))
+        };
         self.location
             .as_ref()
-            .is_none_or(|s| s.len() <= MAX_SPEC_TEXT && !s.chars().any(char::is_control))
-            && self
-                .quote
-                .as_ref()
-                .is_none_or(|s| s.len() <= MAX_SPEC_QUOTE && !s.chars().any(char::is_control))
+            .is_none_or(|s| ok_text(s, MAX_SPEC_TEXT))
+            && self.quote.as_ref().is_none_or(|s| ok_text(s, MAX_SPEC_QUOTE))
     }
 }
 
@@ -124,10 +127,13 @@ impl RatedSpec {
     pub fn within_bounds(&self) -> bool {
         self.value.within_bounds()
             && self.conditions.len() <= MAX_SPEC_CONDITIONS
-            && self
-                .conditions
-                .iter()
-                .all(|c| !c.trim().is_empty() && c.len() <= MAX_SPEC_TEXT && !c.chars().any(char::is_control))
+            && self.conditions.iter().all(|c| {
+                !c.trim().is_empty()
+                    && c.len() <= MAX_SPEC_TEXT
+                    && !c
+                        .chars()
+                        .any(|ch| ch.is_control() || crate::ids::is_private_use(ch))
+            })
             && self
                 .citation
                 .as_ref()

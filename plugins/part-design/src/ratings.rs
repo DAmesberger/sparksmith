@@ -64,6 +64,26 @@ fn valid_title(document: &str) -> bool {
     !title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
 }
 
+pub(crate) const fn is_private_use(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+pub(crate) fn has_private_use(text: &str) -> bool {
+    text.chars().any(is_private_use)
+}
+
+fn row_has_private_use(row: &Rating) -> bool {
+    has_private_use(&row.field)
+        || has_private_use(&row.label)
+        || has_private_use(&row.location)
+        || has_private_use(&row.value)
+        || has_private_use(&row.quote)
+        || row.conditions.iter().any(|c| has_private_use(c))
+}
+
 fn has_disallowed_control(text: &str) -> bool {
     text.chars()
         .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
@@ -253,12 +273,19 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
         && let Some(desc) = read
             .description
             .as_deref()
+            .filter(|d| !has_private_use(d))
             .and_then(crate::clean_description)
     {
         state.description = desc;
     }
     if read.ratings.is_empty() {
         return omit(state, "No unambiguous specifications were found.");
+    }
+    if read.ratings.iter().any(row_has_private_use) {
+        return omit(
+            state,
+            "A rating contains an unreadable private-use font character and was refused.",
+        );
     }
     if read.ratings.len() > 16
         || read.ratings.iter().any(|r| {
@@ -1497,6 +1524,9 @@ fn is_bare_number_token(word: &str) -> bool {
 // ranged, condition-dependent and Min/Typ/Max table rows (including lines
 // wrapped within the same paragraph).
 fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
+    if row_has_private_use(row) {
+        return false;
+    }
     let norm_label = normalize_evidence(&row.label);
     let norm_value = normalize_evidence(&row.value);
     let norm_quote = normalize_evidence(&row.quote);
@@ -3172,6 +3202,112 @@ Operating Industrial Plus –40 +105 °C";
             st_bad.review_notes.iter().any(|n| n.code == "ratings.conflict"),
             "same-meaning conflicting ratings must trigger ratings.conflict: {:?}",
             st_bad.review_notes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b9_private_use_codepoints_are_strictly_refused_in_ratings_while_mapped_unicode_passes()
+    -> Result<(), String> {
+        use crate::step;
+        use sparksmith_generator_sdk::step::wire::Event;
+        let reply = |id: u32, view: &str| Event::Reply {
+            id,
+            view: view.into(),
+            handle: "doc_mcp".into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+        // 1. PUA U+E123 in rating condition MUST be refused and never persisted.
+        for bad_cond in ["For VR \u{E123} 2.5V", "For VR \u{F0B3} 2.5V"] {
+            let mut st = crate::tests::started("Microchip MCP1700T-3302E/TT")?;
+            st.pages.document = "mcp1700.pdf".into();
+            st.pages.ratings = vec![3];
+            st.manufacturer = "Microchip".into();
+            st.mpn = "MCP1700T-3302E/TT".into();
+            st.root_id = 30;
+            st.open.clear();
+
+            let reqs = start(&mut st);
+            let [Request::Call { id, .. }] = reqs.as_slice() else {
+                return Err("expected ratings-read".into());
+            };
+            let (st, reqs) = step(Some(st), reply(*id, "{}"))?;
+            let [Request::Model { id, .. }] = reqs.as_slice() else {
+                return Err("expected ratings-model".into());
+            };
+            let answer = format!(
+                r#"{{"ratings":[{{"field":"Output current","meaning":"minimum_rating","kind":"capability","page":3,"location":"Electrical Characteristics","label":"Output Current","value":"250 mA","conditions":["{bad_cond}"],"quote":"Output Current {bad_cond} 250 mA"}}]}}"#
+            );
+            let (st, reqs) = step(
+                Some(st),
+                Event::Model {
+                    id: *id,
+                    answers: vec![answer],
+                    handles: vec!["ans".into()],
+                    refusals: Vec::new(),
+                    usage: Default::default(),
+                    samples: Vec::new(),
+                },
+            )?;
+            // Must refuse PUA cleanly before persisting (omitting ratings -> pub-part with empty rows).
+            assert!(
+                st.ratings.rows.is_empty(),
+                "PUA condition {bad_cond:?} must never be persisted: {:?}",
+                st.ratings.rows
+            );
+            assert!(
+                st.review_notes.iter().any(|n| n.code == "ratings.omitted"),
+                "PUA condition {bad_cond:?} should omit ratings cleanly: {:?} / {reqs:?}",
+                st.review_notes
+            );
+        }
+
+        // 2. Properly mapped Unicode "For VR ≥ 2.5V" MUST pass cleanly!
+        let mut st_ok = crate::tests::started("Microchip MCP1700T-3302E/TT")?;
+        st_ok.pages.document = "mcp1700.pdf".into();
+        st_ok.pages.ratings = vec![3];
+        st_ok.manufacturer = "Microchip".into();
+        st_ok.mpn = "MCP1700T-3302E/TT".into();
+        st_ok.root_id = 30;
+        st_ok.open.clear();
+
+        let reqs = start(&mut st_ok);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-read".into());
+        };
+        let (st_ok, reqs) = step(Some(st_ok), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-model".into());
+        };
+        let (st_ok, reqs) = step(
+            Some(st_ok),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"ratings":[{"field":"Output current","meaning":"minimum_rating","kind":"capability","page":3,"location":"Electrical Characteristics","label":"Output Current","value":"250 mA","conditions":["For VR ≥ 2.5V"],"quote":"Output Current For VR ≥ 2.5V 250 mA"}]}"#.into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err(format!("expected ratings-cite for mapped Unicode, got {reqs:?}"));
+        };
+        let (st_ok, reqs) = step(
+            Some(st_ok),
+            reply(
+                *id,
+                r#"{"/text":"=== page 3 ===\nOutput Current For VR ≥ 2.5V 250 mA"}"#,
+            ),
+        )?;
+        assert_eq!(st_ok.ratings.rows.len(), 1);
+        assert!(
+            matches!(reqs.as_slice(), [Request::Call { entry, dry_run: true, .. }] if entry == "library.draft_part"),
+            "mapped Unicode condition should proceed to library.draft_part: {reqs:?}"
         );
         Ok(())
     }

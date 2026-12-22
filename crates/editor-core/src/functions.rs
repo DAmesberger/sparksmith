@@ -109,26 +109,27 @@ pub struct PinElectricalFact {
 
 impl PinElectricalFact {
     pub fn within_bounds(&self) -> bool {
+        let bad = |c: char| c.is_control() || crate::ids::is_private_use(c);
         !self.parameter.trim().is_empty()
             && self.parameter.len() <= MAX_INTERFACE_ID
-            && !self.parameter.chars().any(char::is_control)
+            && !self.parameter.chars().any(bad)
             && self
                 .value
                 .as_ref()
-                .is_none_or(|v| v.len() <= MAX_INTERFACE_ID && !v.chars().any(char::is_control))
+                .is_none_or(|v| v.len() <= MAX_INTERFACE_ID && !v.chars().any(bad))
             && self
                 .location
                 .as_ref()
-                .is_none_or(|l| l.len() <= MAX_ELECTRICAL_SOURCE && !l.chars().any(char::is_control))
+                .is_none_or(|l| l.len() <= MAX_ELECTRICAL_SOURCE && !l.chars().any(bad))
             && self
                 .quote
                 .as_ref()
-                .is_none_or(|q| q.len() <= MAX_ELECTRICAL_QUOTE && !q.chars().any(char::is_control))
+                .is_none_or(|q| q.len() <= MAX_ELECTRICAL_QUOTE && !q.chars().any(bad))
             && self.conditions.len() <= MAX_ELECTRICAL_CONDITIONS
             && self.conditions.iter().all(|c| {
                 !c.trim().is_empty()
                     && c.len() <= MAX_ELECTRICAL_SOURCE
-                    && !c.chars().any(char::is_control)
+                    && !c.chars().any(bad)
             })
     }
 }
@@ -180,9 +181,10 @@ impl PinElectrical {
     }
 
     pub fn within_bounds(&self) -> bool {
+        let bad = |c: char| c.is_control() || crate::ids::is_private_use(c);
         self.source
             .as_ref()
-            .is_none_or(|s| s.len() <= MAX_ELECTRICAL_SOURCE && !s.chars().any(char::is_control))
+            .is_none_or(|s| s.len() <= MAX_ELECTRICAL_SOURCE && !s.chars().any(bad))
             && match (self.voltage_min_mv, self.voltage_max_mv) {
                 (Some(min), Some(max)) => min <= max,
                 _ => true,
@@ -191,7 +193,7 @@ impl PinElectrical {
             && self.conditions.iter().all(|c| {
                 !c.trim().is_empty()
                     && c.len() <= MAX_ELECTRICAL_SOURCE
-                    && !c.chars().any(char::is_control)
+                    && !c.chars().any(bad)
             })
             && self.facts.len() <= MAX_ELECTRICAL_FACTS
             && self.facts.iter().all(PinElectricalFact::within_bounds)

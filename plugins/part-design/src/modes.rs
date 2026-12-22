@@ -875,10 +875,212 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether `c` is a Unicode superscript digit (`⁰`..`⁹`) used for datasheet
+/// footnote markers (e.g. `VDD¹`, `RESET¹²`).
+fn is_superscript_digit(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00B9}' | '\u{00B2}' | '\u{00B3}' | '\u{2070}' | '\u{2074}'..='\u{2079}'
+    )
+}
+
+/// Whether `c` is an overbar / macron character used by PDF text layers to
+/// represent active-low bars (`\u{0304}`, `\u{0305}`, `\u{00AF}`, `\u{203E}`).
+pub(crate) fn is_overbar_char(c: char) -> bool {
+    matches!(c, '\u{0304}' | '\u{0305}' | '\u{00AF}' | '\u{203E}')
+}
+
+/// Strip trailing parenthesized footnote markers `(1)`..`(99)` / `(1,2)` and
+/// trailing Unicode superscript digits (`¹`..`⁹`) from a printed page token
+/// without loosening ASCII digit matching (`VIN1` stays `VIN1`, `VDDA` stays `VDDA`).
+pub(crate) fn strip_trailing_footnote(raw: &str) -> &str {
+    let mut s = raw.trim_end_matches(|c: char| is_edge_punct(c) && c != ')');
+    loop {
+        // 1. Trailing Unicode superscript digits (e.g. `VREF¹`, `VDD¹²`).
+        let stripped_sup = s.trim_end_matches(is_superscript_digit);
+        if stripped_sup.len() < s.len() && !stripped_sup.is_empty() {
+            s = stripped_sup;
+            continue;
+        }
+        // 2. Trailing parenthesized 1..=2 digit footnote(s), e.g. `VDD(1)`, `PC14-OSC32_IN(5)`, `VDD(1,2)`.
+        if let Some(before_close) = s.strip_suffix(')')
+            && let Some(open_idx) = before_close.rfind('(')
+        {
+            let prefix = &before_close[..open_idx];
+            let inside = &before_close[open_idx + 1..];
+            let valid_nums = !inside.is_empty()
+                && inside.split(',').all(|part| {
+                    let p = part.trim();
+                    (1..=2).contains(&p.len())
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                        && p.parse::<u32>().is_ok_and(|n| (1..=99).contains(&n))
+                });
+            let prefix_ok = !prefix.is_empty()
+                && prefix.chars().next_back().is_some_and(|c| {
+                    c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '#' | ')')
+                });
+            if valid_nums && prefix_ok {
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Normalize PDF page text for footnote/overbar/wrapped-hyphen pin matching:
+/// 1. Rejoin hyphen-wrapped tokens (`PC13-TAMPER-\nRTC(5)` -> `PC13-TAMPER-RTC(5)`).
+/// 2. Collapse spaced macron/overline single-letter runs (`¯R¯ ¯E¯ ¯S¯ ¯E¯ ¯T¯` -> `RESET`).
+/// 3. Strip standalone/combining overbar characters (`\u{0304}`, `\u{0305}`, `\u{00AF}`, `\u{203E}`).
+pub(crate) fn normalize_page_for_pin_match(text: &str) -> String {
+    // Pass 1: unwrap `-\n` / `-\r\n` between identifier characters (preserving the hyphen).
+    let mut unwrapped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' {
+            let mut look = chars.clone();
+            let mut saw_nl = false;
+            while let Some(&next_c) = look.peek() {
+                if next_c == '\n' || next_c == '\r' {
+                    saw_nl = true;
+                    look.next();
+                } else if saw_nl && (next_c == ' ' || next_c == '\t') {
+                    look.next();
+                } else {
+                    break;
+                }
+            }
+            if saw_nl
+                && unwrapped
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && look
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                unwrapped.push('-');
+                chars = look;
+                continue;
+            }
+        }
+        unwrapped.push(ch);
+    }
+
+    // Pass 2: if page contains any overbar/macron chars, collapse runs of spaced
+    // single-character overbar-marked tokens (e.g. `¯R¯  ¯E¯  ¯S¯  ¯E¯  ¯T¯` -> `RESET`)
+    // and strip overbar chars from tokens.
+    if !unwrapped.chars().any(is_overbar_char) {
+        return unwrapped;
+    }
+    let mut out = String::with_capacity(unwrapped.len());
+    for line in unwrapped.lines() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0usize;
+        let mut first = true;
+        while i < tokens.len() {
+            let clean_single = |tok: &str| -> Option<char> {
+                if !tok.chars().any(is_overbar_char) {
+                    return None;
+                }
+                let mut iter = tok.chars().filter(|c| !is_overbar_char(*c));
+                let ch = iter.next()?;
+                (iter.next().is_none() && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')))
+                    .then_some(ch)
+            };
+            if let Some(ch0) = clean_single(tokens[i]) {
+                let mut run = String::new();
+                run.push(ch0);
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    if let Some(ch_j) = clean_single(tokens[j]) {
+                        run.push(ch_j);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                out.push_str(&run);
+                i = j;
+                continue;
+            }
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            for c in tokens[i].chars() {
+                if !is_overbar_char(c) {
+                    out.push(c);
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Tokenize page text like [`words`], additionally stripping trailing footnote
+/// markers `(1)`..`(99)` and superscript digits (`¹`..`⁹`) and normalizing
+/// hyphen wraps and overbar runs on the page side only.
+pub(crate) fn words_footnote_stripped(text: &str) -> Vec<String> {
+    let normalized = normalize_page_for_pin_match(text);
+    let mut out = Vec::new();
+    for raw in normalized.split(is_word_separator) {
+        if raw.is_empty() {
+            continue;
+        }
+        let mut start = 0usize;
+        let mut prev_cjk: Option<bool> = None;
+        for (idx, ch) in raw.char_indices() {
+            let cur_cjk = is_cjk_char(ch);
+            if let Some(prev) = prev_cjk
+                && prev != cur_cjk
+            {
+                let piece = strip_trailing_footnote(&raw[start..idx]).trim_matches(is_edge_punct);
+                if !piece.is_empty() {
+                    out.push(piece.to_ascii_lowercase());
+                }
+                start = idx;
+            }
+            prev_cjk = Some(cur_cjk);
+        }
+        let tail = strip_trailing_footnote(&raw[start..]).trim_matches(is_edge_punct);
+        if !tail.is_empty() {
+            out.push(tail.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// Whether `phrase` is printed in `page` as whole words, in order.
+/// Matches exact printed words first, then allows page-side trailing footnote
+/// markers (`VDD(1)` -> `VDD`, `PC14-OSC32_IN(5)` -> `PC14-OSC32_IN`,
+/// `VREF¹` -> `VREF`), wrapped hyphens, and spaced macron overbars without
+/// loosening substring matching (`VIN` never matches `VIN1`).
 pub fn stated(page: &str, phrase: &str) -> bool {
-    let (page, phrase) = (words(page), words(phrase));
-    !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
+    let phrase_words = words(phrase);
+    if phrase_words.is_empty() {
+        return false;
+    }
+    let page_words = words(page);
+    if page_words
+        .windows(phrase_words.len())
+        .any(|w| w == phrase_words.as_slice())
+    {
+        return true;
+    }
+    let stripped_page = words_footnote_stripped(page);
+    stripped_page
+        .windows(phrase_words.len())
+        .any(|w| w == phrase_words.as_slice())
 }
 
 /// `text` with its first letter capital (`pages 14 to 15` â `Pages 14 to 15`).

@@ -232,7 +232,8 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
                 || f.electrical_conditions.iter().any(|c| {
                     c.trim().is_empty()
                         || c.len() > crate::functions::MAX_ELECTRICAL_SOURCE
-                        || c.chars().any(char::is_control)
+                        || c.chars()
+                            .any(|ch| ch.is_control() || crate::ids::is_private_use(ch))
                 })
             {
                 return Err(invalid(format!(
@@ -1240,9 +1241,18 @@ fn provenance(document: &PinoutDocument) -> String {
 }
 
 /// Whether a pin name uses standard active-low notation (leading `/`, `~`, `!`;
-/// trailing `#`, `/`, `\`, `_N`, `_B`; combining overbar `\u{0304}`/`\u{0305}`;
+/// trailing `#`, `/`, `\`, `_N`; combining overbar `\u{0304}`/`\u{0305}`;
 /// or leading lowercase `n` followed by an ASCII uppercase letter such as `nCS`).
-fn name_looks_active_low(name: &str) -> bool {
+///
+/// A trailing `_B` suffix is NOT treated as active-low when the pinout has a
+/// sibling channel/differential pair `<PREFIX>_A` (or `_C`/`_D`), e.g.
+/// `RS485_A`/`RS485_B`, `TXRXP_A`/`TXRXP_B`, `SDA_A`/`SDA_B`, `SIG_A`/`SIG_B`,
+/// or when the pin carries only non-digital (analog/power/unspecified) signals.
+fn name_looks_active_low(
+    name: &str,
+    all_upper_names: &BTreeSet<String>,
+    non_digital_only: bool,
+) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return false;
@@ -1258,7 +1268,21 @@ fn name_looks_active_low(name: &str) -> bool {
         return true;
     }
     let upper = trimmed.to_ascii_uppercase();
-    (upper.ends_with("_N") && upper.len() > 2) || (upper.ends_with("_B") && upper.len() > 2)
+    if upper.ends_with("_N") && upper.len() > 2 {
+        return true;
+    }
+    if let Some(prefix) = upper.strip_suffix("_B")
+        && !prefix.is_empty()
+    {
+        if non_digital_only {
+            return false;
+        }
+        let has_channel_sibling = ["_A", "_C", "_D"]
+            .iter()
+            .any(|suffix| all_upper_names.contains(&format!("{prefix}{suffix}")));
+        return !has_channel_sibling;
+    }
+    false
 }
 
 /// Whether a pin note describes active-low polarity in prose.
@@ -1350,9 +1374,19 @@ fn derive_pin_decorations(
             }
         }
     }
+    let all_upper_names: BTreeSet<String> = document
+        .pins
+        .iter()
+        .map(|p| p.name.trim().to_ascii_uppercase())
+        .collect();
     let mut out = BTreeMap::new();
     for (pin, terminal) in rows {
-        let name_low = name_looks_active_low(&pin.name);
+        let non_digital_only = !pin.functions.is_empty()
+            && pin
+                .functions
+                .iter()
+                .all(|f| !matches!(f.signal, crate::functions::SignalKind::Digital));
+        let name_low = name_looks_active_low(&pin.name, &all_upper_names, non_digital_only);
         let oe_low = oe_active_low.contains(pin.name.trim());
         let falling = pin.clock_edge == Some(ClockEdge::Falling);
         let role_clock = pin

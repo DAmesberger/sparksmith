@@ -270,6 +270,20 @@ pub struct FunctionKey {
 /// Longest name, label or designation.
 pub const MAX_LABEL: usize = 256;
 
+/// Whether `ch` is in a Unicode Private Use Area (BMP, Plane 15, or Plane 16).
+/// Unmapped PDF symbol-font glyphs land in PUA and must never be persisted as text.
+pub const fn is_private_use(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+/// Whether `text` contains any Unicode Private Use Area codepoint.
+pub fn has_private_use(text: &str) -> bool {
+    text.chars().any(is_private_use)
+}
+
 /// Whether `text` is acceptable display text for a published name or label:
 /// not blank, at most [`MAX_LABEL`] bytes and free of control characters.
 /// Labels are presentation and never identity.

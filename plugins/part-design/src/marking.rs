@@ -115,6 +115,16 @@ pub struct Marking {
     pub quote: String,
     /// The handle of the page's text.
     pub text: String,
+    /// Rendered page image handle (`assist.document_page`) for artwork-only
+    /// marking diagrams whose labels are missing from extracted PDF text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    /// True once `mark-lines` has actually been read with `image` in context.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub image_read: bool,
+    /// True when the accepted marking lines were established via `page_image`.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub from_image: bool,
     /// The lines as read, and those the page does not print.
     pub lines: Vec<Line>,
     /// A fixed code and its variable suffix form one printed token.
@@ -357,6 +367,22 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                 &[]
             },
         ),
+        "mark-image" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Image<'a> {
+                document: &'a str,
+                page: u32,
+            }
+            call(
+                "assist.document_page",
+                json(&Image {
+                    document: &marking.document,
+                    page: marking.page,
+                }),
+                &[],
+            )
+        }
         "mark-lines" => Request::Model {
             id,
             prompt: "marking".into(),
@@ -366,7 +392,10 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                 ("part", state.part.clone()),
                 ("page", marking.page.to_string()),
             ]),
-            context: vec![marking.text.clone()],
+            context: [marking.text.clone(), marking.image.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
             schema: "marking".into(),
             tools: Vec::new(),
             samples: 1,
@@ -990,6 +1019,87 @@ fn has_marking_evidence(text: &str) -> Option<&'static str> {
     .find(|&phrase| lower.contains(phrase))
 }
 
+/// Whether `page_text` explicitly prints a text-layer marking code value
+/// (e.g. `Device Marking: 358A`, `MARKING: 1AM`, `Part Marking = 27E`), as
+/// opposed to a heading/caption beside a vector-artwork marking diagram.
+fn has_printed_marking_value(page_text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "device marking",
+        "part marking",
+        "top side marking",
+        "top marking",
+        "package marking",
+        "marking code",
+        "top mark",
+        "marking",
+    ];
+    for line in page_text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for prefix in PREFIXES {
+            let Some(pos) = lower.find(prefix) else {
+                continue;
+            };
+            let after = line[pos + prefix.len()..].trim_start();
+            let Some(rhs) = after
+                .strip_prefix(':')
+                .or_else(|| after.strip_prefix('='))
+            else {
+                continue;
+            };
+            let rhs_tokens: Vec<&str> = rhs.split_whitespace().collect();
+            let Some(&first) = rhs_tokens.first() else {
+                continue;
+            };
+            let cleaned = first.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | '.' | ';'));
+            let lower_first = cleaned.to_ascii_lowercase();
+            // Exclude prose references like "Marking: See Figure 1" or "Marking: Top View".
+            if matches!(
+                lower_first.as_str(),
+                "see" | "refer" | "figure" | "fig" | "diagram" | "top" | "bottom" | "none" | "n/a" | "standard" | "information" | "laser"
+            ) {
+                continue;
+            }
+            if !cleaned.is_empty()
+                && cleaned.len() <= 24
+                && rhs_tokens.len() <= 4
+                && cleaned.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+                && cleaned.chars().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `page_text` lacks usable printed marking glyphs for `lines`
+/// (e.g. vector-artwork marking drawn inside a package outline on a
+/// text-bearing page with a marking diagram/caption, or a scanned page),
+/// while refusing fallback whenever the page already prints an explicit text
+/// marking value or carries no marking-diagram context at all.
+fn page_lacks_marking_text(page_text: &str, lines: &[Line]) -> bool {
+    let parts: Vec<&str> = lines
+        .iter()
+        .flat_map(|l| &l.parts)
+        .map(|p| p.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if has_printed_marking_value(page_text) {
+        return false;
+    }
+    let has_context = !crate::searchable(page_text) || has_marking_evidence(page_text).is_some();
+    if !has_context {
+        return false;
+    }
+    let matched = parts.iter().filter(|p| on_page(page_text, p)).count();
+    let multi_char: Vec<&&str> = parts.iter().filter(|p| p.len() >= 2).collect();
+    let multi_matched = multi_char.iter().filter(|p| on_page(page_text, p)).count();
+    matched == 0 || (!multi_char.is_empty() && multi_matched == 0) || matched * 2 < parts.len()
+}
+
 /// The decision as answered: the template, or `none` for a part left
 /// unmarked.
 fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision {
@@ -1003,13 +1113,17 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
     };
     let mut checks = Vec::new();
     if !marking.lines.is_empty() && !is_respondent {
-        checks.push(verified(
-            "on-cited-page",
-            ok,
-            &crate::pins::cut(marking.missing.join(", ")),
-        ));
+        if by == "page_image" {
+            checks.push(verified("page_image", ok, "read_from_page_image"));
+        } else {
+            checks.push(verified(
+                "on-cited-page",
+                ok,
+                &crate::pins::cut(marking.missing.join(", ")),
+            ));
+        }
     }
-    decision(
+    let mut made = decision(
         DECISION,
         KIND_MARKING,
         format!("What does the marking of {} read?", state.part),
@@ -1029,7 +1143,21 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
         } else {
             Status::Unverified
         },
-    )
+    );
+    if by == "page_image" && !none {
+        made.candidates = vec![sparksmith_generator_sdk::step::wire::Candidate {
+            value,
+            title: crate::pins::cut(format!("Page {} of {} (page_image)", marking.page, marking.document)),
+            evidence: vec![Evidence {
+                source: Source::Document,
+                reference: marking.document.clone(),
+                page: marking.page,
+                location: "read_from_page_image".into(),
+                quote: crate::pins::cut(marking.render_as_read()),
+            }],
+        }];
+    }
+    made
 }
 
 /// The marking is the person's own artwork: theirs to decide, with its
@@ -1082,6 +1210,9 @@ fn page_found(state: &mut State, document: String, page: u32, by: &str) -> Vec<R
     marking.document = document;
     marking.page = page;
     marking.found_by = by.into();
+    marking.image.clear();
+    marking.image_read = false;
+    marking.from_image = false;
     ask(state, "mark-read", Phase::Marking)
 }
 
@@ -1375,6 +1506,25 @@ pub fn replied(
                 state.marking.page, refusal.message
             ),
         ),
+        ("mark-image", None) => {
+            state.marking.image = handle;
+            state.marking.note = format!(
+                "The marking figure on page {} of {} is not present in extracted text. Read each marking line directly from the rendered page image.",
+                state.marking.page, state.marking.document
+            );
+            ask(state, "mark-lines", Phase::Marking)
+        }
+        ("mark-image", Some(refusal)) => {
+            state.marking.image.clear();
+            state.marking.image_read = false;
+            let why = format!(
+                "Not printed on page {} as given: {} (rendering page image failed: {}).",
+                state.marking.page,
+                state.marking.missing.join(", "),
+                refusal.message
+            );
+            refused(state, why)
+        }
         ("mark-cite", refusal) => {
             #[derive(Default, Deserialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1389,7 +1539,9 @@ pub fn replied(
             let number = part_number(&state.part);
             state.marking.compact = false;
             state.marking.seps.clear();
-            let missing = if state.marking.found_by == "rule:order-table" {
+            let is_order_table = state.marking.found_by == "rule:order-table";
+            let is_trace_table = !is_order_table && trace_code(&page.text, number).is_some();
+            let missing = if is_order_table {
                 // One printed cell cannot substantiate repeated tokens, a
                 // different case, or a placeholder invented from that cell.
                 let expected = order_row(&page.text, number);
@@ -1415,6 +1567,7 @@ pub fn replied(
             };
             state.marking.missing = missing.clone();
             if missing.is_empty() {
+                state.marking.from_image = false;
                 let why = format!(
                     "Read off page {} of {}; every part is printed there.",
                     state.marking.page, state.marking.document
@@ -1424,6 +1577,40 @@ pub fn replied(
                 }];
                 requests.extend(ask(state, "mark-set", Phase::Marking));
                 requests
+            } else if !is_order_table
+                && !is_trace_table
+                && page_lacks_marking_text(&page.text, &state.marking.lines)
+            {
+                if state.marking.image_read && !state.marking.image.is_empty() {
+                    state.marking.from_image = true;
+                    state.marking.missing.clear();
+                    state.flag(
+                        "marking.page_image",
+                        None,
+                        format!(
+                            "Marking on page {} of {} was read from rendered page image (page_image; artwork marking not in PDF text).",
+                            state.marking.page, state.marking.document
+                        ),
+                    );
+                    let why = format!(
+                        "Read from rendered page image of page {} of {} (page_image; artwork marking not in PDF text).",
+                        state.marking.page, state.marking.document
+                    );
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![marking_decision(state, "page_image", true, why)],
+                    }];
+                    requests.extend(ask(state, "mark-set", Phase::Marking));
+                    requests
+                } else if state.host_vision && state.marking.image.is_empty() {
+                    ask(state, "mark-image", Phase::Marking)
+                } else {
+                    let why = format!(
+                        "Not printed on page {} as given: {}. Give each part exactly as the page prints it.",
+                        state.marking.page,
+                        missing.join(", ")
+                    );
+                    refused(state, why)
+                }
             } else {
                 let why = format!(
                     "Not printed on page {} as given: {}. Give each part exactly as the page prints it.",
@@ -1606,6 +1793,9 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
                 return refused(state, why);
             }
             state.marking.lines = read.lines;
+            if !state.marking.image.is_empty() {
+                state.marking.image_read = true;
+            }
             ask(state, "mark-cite", Phase::Marking)
         }
         _ => Vec::new(),
@@ -2257,6 +2447,110 @@ mod tests {
         // Completing mark-clear finishes the stage as unmarked.
         let _ = replied(&mut st, "mark-clear", 0, String::new(), "{}", None);
         assert_eq!(st.marking.status, "unmarked");
+        Ok(())
+    }
+
+    #[test]
+    fn b1_artwork_marking_on_text_page_falls_back_to_page_image_and_refuses_wrong_text_marking()
+    -> Result<(), String> {
+        // 1. Positive case: fixed-text marking ("LM" / "358N") drawn in vector artwork on a
+        //    text-bearing page with marking diagram prose -> calls assist.document_page,
+        //    re-reads marking from rendered image, and records explicit page_image provenance.
+        let mut st = crate::tests::started("TI LM358N")?;
+        st.host_vision = true;
+        st.root_id = 1;
+        st.component_draft = 42;
+        st.revision = 7;
+        st.marking.attempts = 3;
+        st.marking.attempt = 1;
+        st.marking.document = "lm358.pdf".into();
+        st.marking.page = 1;
+        st.marking.text = "blob:lm358_p1_text".into();
+        st.marking.found_by = "rule:heading".into();
+        st.marking.lines = vec![
+            Line { parts: vec![Part { text: "LM".into(), kind: "text".into(), name: String::new() }] },
+            Line { parts: vec![Part { text: "358N".into(), kind: "text".into(), name: String::new() }] },
+        ];
+        st.open.clear();
+
+        let artwork_page_text = r#"{"/text":"=== page 1 ===\nLM358 Dual Operational Amplifier\nPackage Marking Information (PDIP-8)\nFigure 12. Top View Marking Diagram\nPin 1 indicator dot at bottom left corner. Body dimensions in millimeters.\n"}"#;
+        let reqs = replied(&mut st, "mark-cite", 0, String::new(), artwork_page_text, None);
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Call { entry, params, .. }
+                    if entry == "assist.document_page" && params.contains("\"page\":1")
+            )),
+            "artwork-only marking figure on text page must trigger assist.document_page: {reqs:?}"
+        );
+
+        // Host renders page 1 image -> workflow asks mark-lines with image handle in context.
+        let reqs_img = replied(&mut st, "mark-image", 0, "blob:lm358_p1_img".into(), "{}", None);
+        assert!(
+            reqs_img.iter().any(|r| matches!(
+                r,
+                Request::Model { prompt, context, .. }
+                    if prompt == "marking" && context.iter().any(|c| c == "blob:lm358_p1_img")
+            )),
+            "mark-lines must receive rendered page image handle in context: {reqs_img:?}"
+        );
+
+        // Model reads "LM" / "358N" from the rendered page image -> mark-cite accepts with page_image provenance.
+        let _ = modelled(
+            &mut st,
+            "mark-lines",
+            &[r#"{"lines":[{"parts":[{"text":"LM","kind":"text"}]},{"parts":[{"text":"358N","kind":"text"}]}]}"#.into()],
+            String::new(),
+        );
+        let reqs_ok = replied(&mut st, "mark-cite", 0, String::new(), artwork_page_text, None);
+        let rec = reqs_ok
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected recorded page_image marking decision: {reqs_ok:?}"))?;
+        let ans = rec.answer.as_ref().ok_or("expected answer on marking decision")?;
+        assert_eq!(ans.by, "page_image", "marking decision must record by: page_image (never person)");
+        assert!(
+            ans.verified.iter().any(|v| v.by == "page_image" && v.ok),
+            "marking decision must include verified page_image check: {:?}",
+            ans.verified
+        );
+        assert!(
+            st.review_notes.iter().any(|n| n.code == "marking.page_image" && n.message.contains("page_image")),
+            "draft review metadata must record marking.page_image flag: {:?}",
+            st.review_notes
+        );
+        assert!(
+            reqs_ok.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")),
+            "verified page_image marking must proceed to library.set_marking: {reqs_ok:?}"
+        );
+
+        // 2. Strict negative control: page prints explicit text marking ("Device Marking: 358A"),
+        //    model submits wrong "WRONG" -> MUST refuse without falling back to assist.document_page!
+        let mut st_neg = crate::tests::started("TI LM358N")?;
+        st_neg.host_vision = true;
+        st_neg.marking.attempts = 3;
+        st_neg.marking.attempt = 1;
+        st_neg.marking.document = "lm358.pdf".into();
+        st_neg.marking.page = 1;
+        st_neg.marking.text = "blob:lm358_p1_text".into();
+        st_neg.marking.lines = vec![Line {
+            parts: vec![Part { text: "WRONG".into(), kind: "text".into(), name: String::new() }],
+        }];
+        st_neg.open.clear();
+        let explicit_text_marking = r#"{"/text":"=== page 1 ===\nPackage Information\nDevice Marking: 358A\n"}"#;
+        let reqs_neg = replied(&mut st_neg, "mark-cite", 0, String::new(), explicit_text_marking, None);
+        assert!(
+            !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "page with explicit printed text marking must NEVER fall back to assist.document_page: {reqs_neg:?}"
+        );
+        assert!(
+            st_neg.marking.note.contains("Not printed on page 1 as given"),
+            "wrong marking on printed text page must be strictly refused: {}",
+            st_neg.marking.note
+        );
         Ok(())
     }
 }

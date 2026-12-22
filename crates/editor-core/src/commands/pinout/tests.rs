@@ -1746,3 +1746,117 @@ fn pin_decorations_round_trip_and_ambiguity_review() -> Fallible<()> {
     );
     Ok(())
 }
+
+#[test]
+fn b3_differential_pair_suffix_b_has_no_inversion_bubble_while_active_low_still_works()
+-> Fallible<()> {
+    use crate::functions::{Direction, Drive, SignalKind};
+    use crate::library::Decorations;
+    use crate::library::pinout::{
+        PINOUT_FORMAT, PinNumbers, PinoutClass, PinoutDevice, PinoutFunction, PinoutPin,
+        PinoutReference, PinoutVariant,
+    };
+    use std::collections::BTreeMap;
+
+    let mut engine = Engine::default();
+    let make_pin = |n: u32, name: &str, dir: Direction, signal: SignalKind| PinoutPin {
+        row: format!("r{n}"),
+        number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from(n.to_string()))]),
+        name: name.into(),
+        class: PinoutClass::Electrical,
+        gpio: None,
+        options: Default::default(),
+        polarity: None,
+        clock_edge: None,
+        functions: vec![PinoutFunction {
+            label: name.into(),
+            direction: dir,
+            signal,
+            drive: Drive::None,
+            output_enable: None,
+            peripheral: None,
+            role: None,
+            mux: None,
+            mux_table: None,
+            voltage_min_mv: None,
+            voltage_max_mv: None,
+            current_max_ua: None,
+            current_kind: None,
+            max_rate_khz: None,
+            min_edge_ps: None,
+            electrical_source: None,
+            electrical_conditions: Vec::new(),
+            electrical_facts: Vec::new(),
+        }],
+        default: None,
+        source: None,
+        uncertain: false,
+        note: None,
+    };
+    let doc = PinoutDocument {
+        format: PINOUT_FORMAT,
+        device: PinoutDevice {
+            name: "DIFF-TEST".into(),
+            reference: PinoutReference {
+                title: "diff.pdf".into(),
+                url: None,
+                document_revision: None,
+            },
+        },
+        variants: vec![PinoutVariant {
+            name: "SOIC-8".into(),
+            terminal_count: 8,
+            package_row: None,
+        }],
+        peripherals: Vec::new(),
+        pins: vec![
+            make_pin(1, "SIG_A", Direction::Bidirectional, SignalKind::Analog),
+            make_pin(2, "SIG_B", Direction::Bidirectional, SignalKind::Analog),
+            make_pin(3, "RS485_A", Direction::Bidirectional, SignalKind::Digital),
+            make_pin(4, "RS485_B", Direction::Bidirectional, SignalKind::Digital),
+            make_pin(5, "/RESET", Direction::Input, SignalKind::Digital),
+            make_pin(6, "~{CS}", Direction::Input, SignalKind::Digital),
+            make_pin(7, "~{Q}H", Direction::Output, SignalKind::Digital),
+            make_pin(8, "QH", Direction::Output, SignalKind::Digital),
+        ],
+        rules: Vec::new(),
+    };
+    let target = PinoutTarget::New {
+        name: "DIFF-TEST".into(),
+        row: None,
+    };
+    let plan = preview(&engine, &target, &doc)?;
+    let applied = apply(&mut engine, &target, &doc, plan.base, PinoutAccept::All)?;
+    let comp_id = *applied.drafts.first().ok_or("component")?;
+    let sym_id = *applied.drafts.get(1).ok_or("symbol")?;
+    let comp = component(&engine, comp_id)?;
+    let sym = match &engine.drafts().get(sym_id).ok_or("sym")?.definition {
+        Definition::Symbol(s) => s,
+        other => return Err(format!("expected symbol, got {other:?}").into()),
+    };
+    let dec_of = |name: &str| -> Result<Decorations, String> {
+        let tid = comp
+            .terminals
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("missing terminal {name}"))?
+            .id;
+        sym.units
+            .iter()
+            .flat_map(|u| u.pins.iter())
+            .find(|p| p.terminal == tid)
+            .map(|p| p.decorations)
+            .ok_or_else(|| format!("missing symbol pin {name}"))
+    };
+    // Differential / channel pairs ending in _B MUST NOT get an inversion bubble!
+    assert!(!dec_of("SIG_A")?.inverted, "SIG_A must not be inverted");
+    assert!(!dec_of("SIG_B")?.inverted, "SIG_B paired with SIG_A must NOT get an inversion bubble");
+    assert!(!dec_of("RS485_A")?.inverted, "RS485_A must not be inverted");
+    assert!(!dec_of("RS485_B")?.inverted, "RS485_B paired with RS485_A must NOT get an inversion bubble");
+    // Genuine active-low names MUST still get an inversion bubble, and ~{Q}H vs QH stay distinct!
+    assert!(dec_of("/RESET")?.inverted, "/RESET must be inverted");
+    assert!(dec_of("~{CS}")?.inverted, "~{{CS}} must be inverted");
+    assert!(dec_of("~{Q}H")?.inverted, "~{{Q}}H must be inverted");
+    assert!(!dec_of("QH")?.inverted, "QH must not be inverted");
+    Ok(())
+}

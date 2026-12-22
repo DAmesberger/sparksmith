@@ -748,6 +748,16 @@ pub struct State {
     /// rather than hard refusal against empty text.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pin_page_diagram: bool,
+    /// Rendered page image handles (`assist.document_page`) for pin pages whose
+    /// extracted text lacked a usable pin table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_images: Vec<String>,
+    /// Page numbers corresponding to `pin_images`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_image_pages: Vec<u32>,
+    /// True once the `pins` model step was answered with `pin_images` in context.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_page_image_read: bool,
     /// Whether the host supports vision / rendered page images.
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_vision: bool,
@@ -3119,6 +3129,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_doc: String::new(),
                 pin_page_blind: false,
                 pin_page_diagram: false,
+                pin_images: Vec::new(),
+                pin_image_pages: Vec::new(),
+                pin_page_image_read: false,
                 host_vision: host.vision,
                 number_page_blind: false,
                 pin_edit: String::new(),
@@ -3698,6 +3711,22 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     };
                     handle_pin_cite(&mut state, &page.text, true)
                 }
+                ("pin-page-image", refusal) => {
+                    pins::page_image_replied(&mut state, handle, refusal.as_ref())
+                }
+                ("pin-erratum-cite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let page: Page = match refusal {
+                        None => crate::decoded(&view, "the engine's reply")?,
+                        Some(_) => Page::default(),
+                    };
+                    pins::erratum_cite_replied(&mut state, &page.text, refusal.as_ref())
+                }
                 ("pin-ep-cite", refusal) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -3711,7 +3740,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     };
                     match pins::verify_exposed_pad_on_package_pages(&mut state, &page.text) {
                         Some(why) => pins::refused(&mut state, why),
-                        None => advance_after_pin_cite(&mut state),
+                        None => pins::check_errata_and_advance(&mut state, &page.text),
                     }
                 }
                 ("pin-fcite", refusal) => {
@@ -5163,6 +5192,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             if !handle.is_empty() {
                                 pins::strip_for_cite(&mut seen);
                             }
+                            if !state.pin_images.is_empty() {
+                                state.pin_page_image_read = true;
+                            }
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }
@@ -5460,50 +5492,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
 /// drawing/land-pattern pages ONLY when an exposed-pad row is the sole item
 /// missing from `pin_pages`.
 fn handle_pin_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Vec<Request> {
-    state.pin_page_blind = !searchable(text);
-    state.pin_page_diagram = !state.pin_page_blind && pins::is_diagram_only(state, text);
-    if state.pin_page_blind {
-        state.flag(
-            "pin.visual_only",
-            None,
-            format!(
-                "{} has no searchable text; pin names rely on visual review.",
-                state.pages.pin_pages_words()
-            ),
-        );
-    } else if state.pin_page_diagram {
-        state.flag(
-            "pin.diagram_only",
-            None,
-            format!(
-                "{} has only diagram headings without searchable pin labels; pin names rely on visual review.",
-                state.pages.pin_pages_words()
-            ),
-        );
-    }
-    let check = if state.pin_page_blind || state.pin_page_diagram {
-        None
-    } else {
-        pins::not_on_page(state, text)
-    };
-    match check {
-        Some(why) => {
-            if allow_ep_fallback && pins::missing_only_exposed_pad(state, text) {
-                ask(state, "pin-ep-cite", Phase::PinCite)
-            } else {
-                pins::refused(state, why)
-            }
-        }
-        None => {
-            if !state.pin_page_blind && !state.pin_page_diagram {
-                pins::record_cite_evidence(state, text);
-            }
-            advance_after_pin_cite(state)
-        }
-    }
+    pins::handle_cite(state, text, allow_ep_fallback)
 }
 
-fn advance_after_pin_cite(state: &mut State) -> Vec<Request> {
+pub(crate) fn advance_after_pin_cite(state: &mut State) -> Vec<Request> {
     if state.fn_texts.iter().any(|t| !t.is_empty()) {
         state.fn_cited = u32::try_from(
             state
@@ -5596,6 +5588,9 @@ fn handle_pages_revise(
     state.pin_text.clear();
     state.pin_page_blind = false;
     state.pin_page_diagram = false;
+    state.pin_images.clear();
+    state.pin_image_pages.clear();
+    state.pin_page_image_read = false;
     state.pin_polarity_evidence.clear();
     let by = respondent(actor);
     let settled = decision(

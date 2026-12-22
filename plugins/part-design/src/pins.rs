@@ -68,6 +68,17 @@ const DIRECTIONS: [&str; 6] = [
     "power_output",
 ];
 
+/// Structured erratum override when the datasheet's printed pin I/O type
+/// column contradicts the electrical description elsewhere in the document
+/// (e.g. LM555 p. 3 prints GND as `O` and Discharge as `I`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct PinErratum {
+    pub reason: String,
+    pub support_page: u32,
+    pub quote: String,
+}
+
 /// One row as the model reads it off the pin table.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -93,6 +104,8 @@ struct Row {
     clock_edge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erratum: Option<PinErratum>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -239,6 +252,8 @@ struct Function {
     electrical_conditions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     electrical_facts: Vec<ElectricalFact>,
+    #[serde(default, skip_serializing)]
+    erratum: Option<PinErratum>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -487,7 +502,6 @@ pub fn strip_for_cite(rows: &mut [Seen]) {
         row.functions.clear();
         row.gpio = None;
         row.options = None;
-        row.polarity = None;
         row.clock_edge = None;
         row.note = None;
     }
@@ -521,7 +535,11 @@ fn clean_clock_edge(value: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
-fn pin_name_looks_active_low(name: &str) -> bool {
+fn pin_name_looks_active_low(
+    name: &str,
+    all_upper_names: &[String],
+    non_digital_only: bool,
+) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return false;
@@ -537,7 +555,22 @@ fn pin_name_looks_active_low(name: &str) -> bool {
         return true;
     }
     let upper = trimmed.to_ascii_uppercase();
-    (upper.ends_with("_N") && upper.len() > 2) || (upper.ends_with("_B") && upper.len() > 2)
+    if upper.ends_with("_N") && upper.len() > 2 {
+        return true;
+    }
+    if let Some(prefix) = upper.strip_suffix("_B")
+        && !prefix.is_empty()
+    {
+        if non_digital_only {
+            return false;
+        }
+        let has_channel_sibling = ["_A", "_C", "_D"].iter().any(|suffix| {
+            let sibling = format!("{prefix}{suffix}");
+            all_upper_names.iter().any(|n| n == &sibling)
+        });
+        return !has_channel_sibling;
+    }
+    false
 }
 
 fn pin_note_hints_active_low(note: &str) -> bool {
@@ -619,11 +652,21 @@ fn ambiguous_decorations(chunk: &Chunk) -> Vec<(String, String)> {
             }
         }
     }
+    let all_upper_names: Vec<String> = chunk
+        .pins
+        .iter()
+        .map(|p| p.name.trim().to_ascii_uppercase())
+        .collect();
     let mut notes = Vec::new();
     for row in &chunk.pins {
         let number = row.number.text();
         let name = row.name.trim();
-        let name_low = pin_name_looks_active_low(name);
+        let non_digital_only = !row.functions.is_empty()
+            && row
+                .functions
+                .iter()
+                .all(|f| !f.signal.trim().eq_ignore_ascii_case("digital") && !f.signal.trim().is_empty());
+        let name_low = pin_name_looks_active_low(name, &all_upper_names, non_digital_only);
         let oe_low = oe_active_low.contains(&name);
         let pol = clean_polarity(row.polarity.as_deref()).ok().flatten();
         let edge = clean_clock_edge(row.clock_edge.as_deref()).ok().flatten();
@@ -1106,6 +1149,8 @@ pub struct Seen {
     clock_edge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erratum: Option<PinErratum>,
 }
 
 /// The kind of the role map a peripheral is: its stated kind, or the kind
@@ -1198,6 +1243,550 @@ fn lookup_type<'a>(map: &'a BTreeMap<String, Vec<String>>, code: &str) -> Option
             None
         }
     })
+}
+
+/// Strip explicit overbar / active-low punctuation (`~{...}`, Unicode
+/// overline/macron `\u{0304}`/`\u{0305}`/`\u{00AF}`/`\u{203E}`, leading
+/// `~`/`/`/`!`, trailing `#`) to recover the underlying printed base name
+/// (e.g. `~{Q}H` -> `QH`, `SH/~{LD}` -> `SH/LD`, `/RESET` -> `RESET`,
+/// `Q\u{0304}H` -> `QH`), while the stored terminal name keeps its distinct
+/// overbarred spelling.
+fn strip_overbar_markup(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("~{") {
+        let mut out = String::with_capacity(trimmed.len());
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        let mut stripped = false;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'~' && bytes[i + 1] == b'{' {
+                depth += 1;
+                stripped = true;
+                i += 2;
+                continue;
+            }
+            if depth > 0 && bytes[i] == b'}' {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            if let Some(ch) = trimmed[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if stripped && depth == 0 && !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    if trimmed.chars().any(crate::modes::is_overbar_char) {
+        let stripped: String = trimmed
+            .chars()
+            .filter(|c| !crate::modes::is_overbar_char(*c))
+            .collect();
+        if !stripped.trim().is_empty() {
+            return Some(stripped);
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix(['~', '/', '!'])
+        .or_else(|| trimmed.strip_suffix('#'))
+        && !rest.trim().is_empty()
+    {
+        return Some(rest.trim().to_string());
+    }
+    None
+}
+
+/// Whether `page_text` contains an explicit standalone `+` or `-` polarity
+/// marker token (e.g. `2 - Inputs A`, `3 + Inputs A`, `(+)` / `(-)` / `+/-`).
+fn page_has_sign_token(page_text: &str, sign: char) -> bool {
+    page_text.split_whitespace().any(|tok| {
+        let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+        match sign {
+            '+' => matches!(t, "+" | "+/-" | "+/\u{2212}" | "\u{00B1}"),
+            '-' => matches!(t, "-" | "\u{2212}" | "\u{2013}" | "+/-" | "+/\u{2212}" | "\u{00B1}"),
+            _ => false,
+        }
+    })
+}
+
+/// Match a pin name carrying a trailing `+` or `-` sign qualifier against a
+/// page that prints a shared group label plus separate `-` / `+` marks
+/// (e.g. LM393 printing `"Inputs A"` with `-` and `+`).
+fn matches_shared_label_sign(page_text: &str, name: &str) -> bool {
+    let trimmed = name.trim();
+    let Some(last) = trimmed.chars().next_back() else {
+        return false;
+    };
+    let sign = match last {
+        '+' => '+',
+        '-' | '\u{2212}' => '-',
+        _ => return false,
+    };
+    let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
+    if base.is_empty() || !page_has_sign_token(page_text, sign) {
+        return false;
+    }
+    if printed(page_text, base) {
+        return true;
+    }
+    let lower = base.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("input ")
+        && printed(page_text, &format!("Inputs {rest}"))
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("output ")
+        && printed(page_text, &format!("Outputs {rest}"))
+    {
+        return true;
+    }
+    if let Some(ch) = lower.strip_prefix("in")
+        && (1..=2).contains(&ch.len())
+        && ch.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (printed(page_text, &format!("Inputs {ch}"))
+            || printed(page_text, &format!("Input {ch}")))
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether a pin row's submitted name is substantiated by `page_text`.
+pub(crate) fn row_name_printed(state: &State, row: &Seen, page_text: &str) -> bool {
+    if printed(page_text, &row.name) {
+        return true;
+    }
+    if let Some(base) = strip_overbar_markup(&row.name)
+        && printed(page_text, &base)
+    {
+        return true;
+    }
+    let trimmed = row.name.trim();
+    if let Some(base) = trimmed
+        .strip_suffix("_N")
+        .or_else(|| trimmed.strip_suffix("_n"))
+        && !base.is_empty()
+        && printed(page_text, base)
+    {
+        let active_low_indicated = row.polarity.as_deref() == Some("active_low")
+            || row.note.as_deref().is_some_and(pin_note_hints_active_low)
+            || page_text.chars().any(crate::modes::is_overbar_char)
+            || {
+                let lower = page_text.to_ascii_lowercase();
+                lower.contains("complementary")
+                    || lower.contains("active low")
+                    || lower.contains("active-low")
+            }
+            || state
+                .chunk_rows
+                .iter()
+                .any(|other| other.number != row.number && other.name.trim().eq_ignore_ascii_case(base));
+        if active_low_indicated {
+            return true;
+        }
+    }
+    matches_shared_label_sign(page_text, &row.name)
+}
+
+fn is_unit_or_heading_word(tok: &str) -> bool {
+    let lower = tok
+        .trim_matches(|c: char| matches!(c, '.' | ':' | ',' | ';' | '(' | ')'))
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "v" | "mv" | "kv" | "a" | "ma" | "ua" | "µa" | "na" | "w" | "mw" | "uw" | "hz"
+            | "khz" | "mhz" | "ghz" | "ns" | "us" | "µs" | "ms" | "s" | "ps" | "mm" | "cm"
+            | "in" | "mil" | "°c" | "c" | "k" | "pf" | "nf" | "uf" | "µf" | "ohm" | "ω"
+            | "kω" | "mω" | "%" | "db" | "min" | "typ" | "max" | "pin" | "pins" | "figure"
+            | "fig" | "table" | "section" | "note" | "notes" | "page" | "rev" | "revision"
+            | "features" | "description" | "applications" | "package" | "ordering"
+            | "electrical" | "absolute" | "maximum" | "recommended" | "typical" | "general"
+            | "introduction" | "overview" | "history" | "mechanical" | "dimensions"
+            | "thermal" | "switching" | "timing" | "functional" | "block" | "diagram"
+            | "schematic" | "layout" | "copyright" | "specifications" | "characteristics"
+            | "configuration" | "connections" | "box" | "edition" | "version" | "chapter"
+            | "sheet" | "part" | "step" | "docid" | "top" | "bottom" | "view"
+    )
+}
+
+fn looks_like_pin_ident(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
+    !t.is_empty()
+        && t.len() <= 24
+        && !is_unit_or_heading_word(t)
+        && t.chars().any(|c| c.is_ascii_alphabetic())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '+' | '~' | '{' | '}' | '#' | '.'))
+}
+
+fn parse_small_pin_num(tok: &str, max_pin: u32) -> Option<String> {
+    let t = tok.trim_matches(|c: char| matches!(c, '.' | ':' | ',' | ';' | '(' | ')'));
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<u32>()
+        && (1..=max_pin).contains(&n)
+    {
+        return Some(n.to_string());
+    }
+    let bytes = t.as_bytes();
+    if (2..=4).contains(&bytes.len())
+        && bytes[0].is_ascii_uppercase()
+        && let Some(pos) = bytes.iter().position(u8::is_ascii_digit)
+        && (1..=2).contains(&pos)
+        && bytes[..pos].iter().all(u8::is_ascii_uppercase)
+        && bytes[pos..].iter().all(u8::is_ascii_digit)
+    {
+        return Some(t.to_string());
+    }
+    None
+}
+
+fn has_structured_pin_table_rows(page_text: &str, terminal_count: u32) -> bool {
+    let max_pin = terminal_count.clamp(16, 1024);
+    let mut distinct_nums: Vec<String> = Vec::new();
+    for line in page_text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 2 {
+            continue;
+        }
+        let (num_idx, name_idx) = if toks[0].eq_ignore_ascii_case("pin") && toks.len() >= 3 {
+            (1, 2)
+        } else {
+            (0, 1)
+        };
+        if let Some(num) = parse_small_pin_num(toks[num_idx], max_pin)
+            && looks_like_pin_ident(toks[name_idx])
+        {
+            if !distinct_nums.contains(&num) {
+                distinct_nums.push(num);
+            }
+            continue;
+        }
+        if looks_like_pin_ident(toks[0])
+            && let Some(num) = parse_small_pin_num(toks[1], max_pin)
+            && toks.get(2).is_none_or(|t| !is_unit_or_heading_word(t))
+            && !distinct_nums.contains(&num)
+        {
+            distinct_nums.push(num);
+        }
+    }
+    distinct_nums.len() >= 2
+}
+
+/// Per-table / per-figure usability check: returns `true` ONLY when the cited
+/// pin page's extracted text lacks structured pin-table rows AND none (or
+/// strictly fewer than half for >= 3 distinct names) of the submitted pin
+/// names appear in the text.
+pub fn page_lacks_usable_pin_table(state: &State, text: &str) -> bool {
+    if state.chunk_rows.is_empty() {
+        return false;
+    }
+    if !crate::searchable(text) {
+        return true;
+    }
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut checked_pages: Vec<&str> = Vec::new();
+    for row in &state.chunk_rows {
+        let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        if !checked_pages.contains(&pt) {
+            checked_pages.push(pt);
+        }
+    }
+    if checked_pages
+        .iter()
+        .any(|pt| has_structured_pin_table_rows(pt, state.terminals))
+    {
+        return false;
+    }
+    let mut distinct_names: Vec<String> = Vec::new();
+    let mut matched_distinct = 0usize;
+    for row in &state.chunk_rows {
+        let key = row.name.trim().to_ascii_lowercase();
+        if key.is_empty() || distinct_names.contains(&key) {
+            continue;
+        }
+        distinct_names.push(key);
+        let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        if row_name_printed(state, row, pt) || two_terminal_evidence(state, row, pt).is_some() {
+            matched_distinct += 1;
+        }
+    }
+    let total = distinct_names.len();
+    total > 0 && (matched_distinct == 0 || (total >= 3 && matched_distinct * 2 < total))
+}
+
+pub(crate) fn pages_to_render_for_chunk(state: &State) -> Vec<u32> {
+    let pin_pages = state.pages.pin_page_list();
+    let mut cited: Vec<u32> = state
+        .chunk_rows
+        .iter()
+        .filter_map(|r| r.page)
+        .filter(|p| pin_pages.is_empty() || pin_pages.contains(p))
+        .collect();
+    cited.sort_unstable();
+    cited.dedup();
+    if cited.is_empty() {
+        cited = pin_pages;
+    }
+    if cited.is_empty() && state.pages.pin_table > 0 {
+        cited.push(state.pages.pin_table);
+    }
+    cited.truncate(4);
+    cited
+}
+
+pub(crate) fn erratum_pages_to_read(state: &State) -> Vec<u32> {
+    let mut pages: Vec<u32> = state
+        .chunk_rows
+        .iter()
+        .filter_map(|r| r.erratum.as_ref().map(|e| e.support_page))
+        .filter(|&p| p > 0)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+fn validate_erratum(state: &State, erratum: &PinErratum, number: &str) -> Result<PinErratum, String> {
+    let reason = clean_electrical_text(&erratum.reason);
+    let quote = clean_electrical_text(&erratum.quote);
+    if reason.is_empty() {
+        return Err(format!("Pin {number}: erratum requires a non-empty reason."));
+    }
+    if quote.is_empty() {
+        return Err(format!(
+            "Pin {number}: erratum requires a non-empty verbatim quote printed on support_page."
+        ));
+    }
+    if reason.len() > 512 || quote.len() > 512 {
+        return Err(format!(
+            "Pin {number}: erratum reason and quote must each be at most 512 bytes."
+        ));
+    }
+    if reason.chars().any(char::is_control)
+        || quote.chars().any(char::is_control)
+        || crate::ratings::has_private_use(&reason)
+        || crate::ratings::has_private_use(&quote)
+    {
+        return Err(format!(
+            "Pin {number}: erratum reason and quote must not contain control or private-use characters."
+        ));
+    }
+    let max_page = state
+        .sheets
+        .iter()
+        .find(|s| s.title == state.pages.document)
+        .or_else(|| state.sheets.first())
+        .map_or(0, |s| s.pages);
+    if erratum.support_page == 0 || (max_page > 0 && erratum.support_page > max_page) {
+        return Err(format!(
+            "Pin {number}: erratum support_page {} is outside {}.",
+            erratum.support_page, state.pages.document
+        ));
+    }
+    Ok(PinErratum {
+        reason,
+        support_page: erratum.support_page,
+        quote,
+    })
+}
+
+pub(crate) fn verify_errata_on_pages(
+    state: &State,
+    pages: &BTreeMap<u32, String>,
+    raw_text: &str,
+) -> Result<Vec<u32>, String> {
+    let mut pending: Vec<u32> = Vec::new();
+    for row in &state.chunk_rows {
+        let Some(ref erratum) = row.erratum else {
+            continue;
+        };
+        let loaded = if pages.is_empty() {
+            (erratum.support_page == state.pages.pin_table).then_some(raw_text)
+        } else {
+            pages.get(&erratum.support_page).map(String::as_str)
+        };
+        if let Some(page_text) = loaded {
+            if page_text.trim().is_empty() || !crate::written(page_text, &erratum.quote) {
+                return Err(format!(
+                    "Pin {} ({}) erratum quote \"{}\" is not printed on support page {}.",
+                    row.number, row.name, erratum.quote, erratum.support_page
+                ));
+            }
+        } else if !pending.contains(&erratum.support_page) {
+            pending.push(erratum.support_page);
+        }
+    }
+    pending.sort_unstable();
+    Ok(pending)
+}
+
+pub(crate) fn verify_errata_fetched(state: &State, text: &str) -> Result<(), String> {
+    let pages = crate::rules::sections(text);
+    let wanted = erratum_pages_to_read(state);
+    for row in &state.chunk_rows {
+        let Some(ref erratum) = row.erratum else {
+            continue;
+        };
+        let page_text = if pages.is_empty() && wanted.len() == 1 && wanted[0] == erratum.support_page
+        {
+            text
+        } else {
+            pages
+                .get(&erratum.support_page)
+                .map(String::as_str)
+                .unwrap_or_default()
+        };
+        if page_text.trim().is_empty() || !crate::written(page_text, &erratum.quote) {
+            return Err(format!(
+                "Pin {} ({}) erratum quote \"{}\" is not printed on support page {}.",
+                row.number, row.name, erratum.quote, erratum.support_page
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Handle `assist.document_page` reply for `"pin-page-image"`.
+pub fn page_image_replied(
+    state: &mut State,
+    handle: String,
+    refusal: Option<&sparksmith_generator_sdk::step::wire::Refusal>,
+) -> Vec<Request> {
+    if let Some(refusal) = refusal {
+        state.pin_image_pages.clear();
+        state.pin_images.clear();
+        state.pin_page_image_read = false;
+        let prev = state.note.clone();
+        return refused(
+            state,
+            format!(
+                "Page image could not be rendered ({}) and extracted text lacked a usable pin table: {prev}",
+                refusal.message
+            ),
+        );
+    }
+    state.pin_images.push(handle);
+    if state.pin_images.len() < state.pin_image_pages.len() {
+        return ask(state, "pin-page-image", Phase::PinText);
+    }
+    state.note = format!(
+        "The extracted text of {} lacks a usable printed pin table. Read every pin number, name, and type directly from the rendered page image(s).",
+        state.pages.pin_pages_words()
+    );
+    state.chunk_attempt = 1;
+    ask(state, "pins", Phase::Pins)
+}
+
+/// Handle `pin-cite` / `pin-cite-chunk` reply.
+pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Vec<Request> {
+    let needed_pages = pages_to_render_for_chunk(state);
+    let image_covers_chunk = state.pin_page_image_read
+        && !state.pin_images.is_empty()
+        && needed_pages.iter().all(|p| state.pin_image_pages.contains(p));
+
+    if image_covers_chunk && page_lacks_usable_pin_table(state, text) {
+        state.pin_page_blind = false;
+        state.pin_page_diagram = false;
+        state.flag(
+            "pin.page_image",
+            None,
+            format!(
+                "{} lacked a usable printed pin table; pin names were read from rendered page image (page_image).",
+                state.pages.pin_pages_words()
+            ),
+        );
+        return check_errata_and_advance(state, text);
+    }
+
+    let check = not_on_page(state, text);
+    match check {
+        None => {
+            state.pin_page_blind = false;
+            state.pin_page_diagram = false;
+            state.pin_page_image_read = false;
+            record_cite_evidence(state, text);
+            check_errata_and_advance(state, text)
+        }
+        Some(why) => {
+            if allow_ep_fallback && missing_only_exposed_pad(state, text) {
+                return ask(state, "pin-ep-cite", Phase::PinCite);
+            }
+            let blind = !crate::searchable(text);
+            let lacks_table = blind || page_lacks_usable_pin_table(state, text);
+            if lacks_table && state.host_vision {
+                state.note = why;
+                state.pin_image_pages = needed_pages;
+                state.pin_images.clear();
+                state.pin_page_image_read = false;
+                return ask(state, "pin-page-image", Phase::PinText);
+            }
+            if blind {
+                state.pin_page_blind = true;
+                state.pin_page_diagram = false;
+                state.flag(
+                    "pin.visual_only",
+                    None,
+                    format!(
+                        "{} has no searchable text; pin names rely on visual review.",
+                        state.pages.pin_pages_words()
+                    ),
+                );
+                return check_errata_and_advance(state, text);
+            }
+            if is_diagram_only(state, text) {
+                state.pin_page_blind = false;
+                state.pin_page_diagram = true;
+                state.flag(
+                    "pin.diagram_only",
+                    None,
+                    format!(
+                        "{} has only diagram headings without searchable pin labels; pin names rely on visual review.",
+                        state.pages.pin_pages_words()
+                    ),
+                );
+                return check_errata_and_advance(state, text);
+            }
+            refused(state, why)
+        }
+    }
+}
+
+pub(crate) fn check_errata_and_advance(state: &mut State, text: &str) -> Vec<Request> {
+    let pages = crate::rules::sections(text);
+    match verify_errata_on_pages(state, &pages, text) {
+        Ok(pending) if !pending.is_empty() => ask(state, "pin-erratum-cite", Phase::PinCite),
+        Ok(_) => crate::advance_after_pin_cite(state),
+        Err(why) => refused(state, why),
+    }
+}
+
+/// Handle `pin-erratum-cite` reply.
+pub fn erratum_cite_replied(
+    state: &mut State,
+    text: &str,
+    refusal: Option<&sparksmith_generator_sdk::step::wire::Refusal>,
+) -> Vec<Request> {
+    if let Some(refusal) = refusal {
+        return refused(
+            state,
+            format!("Erratum support page could not be read: {}", refusal.message),
+        );
+    }
+    match verify_errata_fetched(state, text) {
+        Ok(()) => crate::advance_after_pin_cite(state),
+        Err(why) => refused(state, why),
+    }
 }
 
 /// Whether the cited pinout page(s) are a diagram-only / sparse-text figure
@@ -1419,7 +2008,7 @@ pub(crate) fn missing_only_exposed_pad(state: &State, text: &str) -> bool {
     let mut saw_missing_ep = false;
     for row in &state.chunk_rows {
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        let name_ok = printed(page_text, &row.name)
+        let name_ok = row_name_printed(state, row, page_text)
             || two_terminal_evidence(state, row, page_text).is_some();
         let type_ok = no_type(&row.code) || printed(page_text, &row.code);
         if !name_ok || !type_ok {
@@ -1503,7 +2092,7 @@ pub(crate) fn record_cite_evidence(state: &mut State, text: &str) {
     let mut ep_pages: Vec<(usize, u32)> = Vec::new();
     for (idx, row) in state.chunk_rows.iter().enumerate() {
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        if !printed(page_text, &row.name) {
+        if !row_name_printed(state, row, page_text) {
             if let Some(ev) = two_terminal_evidence(state, row, page_text) {
                 if polarity_note.is_empty() {
                     polarity_note = ev.to_string();
@@ -1533,7 +2122,7 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     let pin_pages = state.pages.pin_page_list();
     for row in &state.chunk_rows {
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        let name_ok = printed(page_text, &row.name)
+        let name_ok = row_name_printed(state, row, page_text)
             || two_terminal_evidence(state, row, page_text).is_some()
             || (is_exposed_pad_row(row) && find_exposed_pad_page(state, row, &pages, text).is_some())
             || (row.page.is_none()
@@ -1541,7 +2130,7 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
                 && pin_pages.len() > 1
                 && pin_pages
                     .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.name))));
+                    .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
         if !name_ok {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
         }
@@ -1578,12 +2167,27 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
         .flat_map(|row| {
             let (ok, note) = type_check(state, row);
             let mut made = vec![pin_decision(state, row)];
+            let mut dir_checks = vec![verified("type-direction", ok, &cut(note))];
+            if let Some(ref erratum) = row.erratum {
+                dir_checks.push(verified(
+                    "erratum_override",
+                    true,
+                    &cut(format!(
+                        "support_page {}: {}",
+                        erratum.support_page, erratum.reason
+                    )),
+                ));
+            }
             made.extend(direction_decisions(
                 state,
                 row,
-                "model",
+                if state.pin_page_image_read {
+                    "page_image"
+                } else {
+                    "model"
+                },
                 ok,
-                vec![verified("type-direction", ok, &cut(note))],
+                dir_checks,
             ));
             made
         })
@@ -1592,6 +2196,9 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
 
 /// Whether the printed type settles the row's directions, and why not.
 pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
+    if row.erratum.is_some() {
+        return (true, String::new());
+    }
     // A function with its own printed type is settled by it; the others
     // by the row's.
     if let Some(code) = row
@@ -1621,7 +2228,9 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
 /// The printed type (or, without one, the name) on the pin table's page.
 fn printed_evidence(state: &State, row: &Seen) -> Evidence {
     let mut evidence = row_page(state, row);
-    if state.pin_page_diagram {
+    if state.pin_page_image_read {
+        evidence.location = "read_from_page_image".into();
+    } else if state.pin_page_diagram {
         evidence.location = "pin diagram (visual)".into();
     } else if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
         evidence.location = "polarity specification".into();
@@ -1642,7 +2251,14 @@ fn printed_evidence(state: &State, row: &Seen) -> Evidence {
 /// `pin/<n>`: the pin's name, with its printed type as evidence. Both were
 /// found on the cited page as printed, so it is settled.
 fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
-    let (verified_list, confidence, status) = if state.pin_page_blind {
+    let (mut verified_list, confidence, status, by) = if state.pin_page_image_read {
+        (
+            vec![verified("page_image", true, "read_from_page_image")],
+            Confidence::Medium,
+            Status::Settled,
+            "page_image",
+        )
+    } else if state.pin_page_blind {
         (
             vec![verified(
                 "on-page",
@@ -1654,6 +2270,7 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             )],
             Confidence::Low,
             Status::Unverified,
+            "model",
         )
     } else if state.pin_page_diagram {
         (
@@ -1667,22 +2284,50 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             )],
             Confidence::Low,
             Status::Unverified,
+            "model",
         )
     } else {
         (
             vec![verified("on-page", true, "")],
             Confidence::Medium,
             Status::Settled,
+            "model",
         )
     };
+    if let Some(ref erratum) = row.erratum {
+        verified_list.push(verified(
+            "erratum_override",
+            true,
+            &cut(format!(
+                "support_page {}: {}",
+                erratum.support_page, erratum.reason
+            )),
+        ));
+    }
     let mut made = decision(
         &format!("pin/{}", row.number),
         KIND_PINS,
         cut(format!("What is pin {} of {}?", row.number, state.part)),
         Answer {
             value: row.name.clone(),
-            by: "model".into(),
-            why: cut(if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
+            by: by.into(),
+            why: cut(if let Some(ref erratum) = row.erratum {
+                format!(
+                    "Read off {} of {}; erratum_override (printed type {}, corrected per page {}): {}",
+                    state.pages.pin_pages_words(),
+                    state.pages.document,
+                    row.code,
+                    erratum.support_page,
+                    erratum.reason
+                )
+            } else if state.pin_page_image_read {
+                format!(
+                    "Read from rendered page image of {} of {} (page_image); type {} as read.",
+                    state.pages.pin_pages_words(),
+                    state.pages.document,
+                    row.code
+                )
+            } else if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
                 format!(
                     "Read off {} of {}; substantiated by printed \"{}\".",
                     state.pages.pin_pages_words(),
@@ -1713,10 +2358,20 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
         },
         status,
     );
+    let mut evidence = vec![printed_evidence(state, row)];
+    if let Some(ref erratum) = row.erratum {
+        evidence.push(Evidence {
+            source: Source::Document,
+            reference: state.pages.document.clone(),
+            page: erratum.support_page,
+            location: "erratum_override".into(),
+            quote: cut(erratum.quote.clone()),
+        });
+    }
     made.candidates = vec![Candidate {
         value: row.name.clone(),
         title: cut(format!("{} (type {})", row.name, row.code)),
-        evidence: vec![printed_evidence(state, row)],
+        evidence,
     }];
     made
 }
@@ -1753,14 +2408,27 @@ pub fn direction_decisions(
                 Answer {
                     value: direction.clone(),
                     by: by.into(),
-                    why: cut(format!(
-                        "Pin {} ({}) is printed as type {} on {} of {}.",
-                        row.number,
-                        row.name,
-                        row.code,
-                        state.pages.pin_pages_words(),
-                        state.pages.document
-                    )),
+                    why: cut(if let Some(ref erratum) = row.erratum {
+                        format!(
+                            "Pin {} ({}) erratum_override (printed type {} on {} of {}, corrected per page {}): {}",
+                            row.number,
+                            row.name,
+                            row.code,
+                            state.pages.pin_pages_words(),
+                            state.pages.document,
+                            erratum.support_page,
+                            erratum.reason
+                        )
+                    } else {
+                        format!(
+                            "Pin {} ({}) is printed as type {} on {} of {}.",
+                            row.number,
+                            row.name,
+                            row.code,
+                            state.pages.pin_pages_words(),
+                            state.pages.document
+                        )
+                    }),
                     verified: checks.clone(),
                     confidence: match (by, ok) {
                         ("person", _) => Confidence::High,
@@ -1781,7 +2449,7 @@ pub fn direction_decisions(
             let table = state
                 .pages
                 .function_table(row.pages.get(n).copied().unwrap_or(0));
-            let evidence = match (own, table) {
+            let mut evidence = vec![match (own, table) {
                 (Some(code), Some(table)) => Evidence {
                     source: Source::Document,
                     reference: table.document.clone(),
@@ -1790,11 +2458,20 @@ pub fn direction_decisions(
                     quote: code.clone(),
                 },
                 _ => printed_evidence(state, row),
-            };
+            }];
+            if let Some(ref erratum) = row.erratum {
+                evidence.push(Evidence {
+                    source: Source::Document,
+                    reference: state.pages.document.clone(),
+                    page: erratum.support_page,
+                    location: "erratum_override".into(),
+                    quote: cut(erratum.quote.clone()),
+                });
+            }
             made.candidates = vec![Candidate {
                 value: direction.clone(),
                 title: cut(format!("{label}: {direction}")),
-                evidence: vec![evidence],
+                evidence,
             }];
             made
         })
@@ -2148,6 +2825,10 @@ fn rows_from_chunk(chunk: &Chunk, wanted_numbers: &[String]) -> Vec<Seen> {
                 .as_deref()
                 .map(clean_electrical_text)
                 .filter(|n| !n.is_empty()),
+            erratum: row
+                .erratum
+                .clone()
+                .or_else(|| row.functions.iter().find_map(|f| f.erratum.clone())),
         };
         by_number.insert(number, seen);
     }
@@ -2244,6 +2925,11 @@ fn chunk_edit(
         let mut functions = Vec::new();
         let mut codes: Vec<&str> = Vec::new();
         let mut cited: Vec<u32> = Vec::new();
+        let mut validated_erratum: Option<PinErratum> = if let Some(ref e) = row.erratum {
+            Some(validate_erratum(state, e, &number)?)
+        } else {
+            None
+        };
         for function in &row.functions {
             let direction = function.direction.trim();
             if !DIRECTIONS.contains(&direction) {
@@ -2253,15 +2939,25 @@ fn chunk_edit(
                     DIRECTIONS.join(", ")
                 ));
             }
+            let fn_erratum = if let Some(ref e) = function.erratum {
+                let valid = validate_erratum(state, e, &number)?;
+                if validated_erratum.is_none() {
+                    validated_erratum = Some(valid.clone());
+                }
+                Some(valid)
+            } else {
+                validated_erratum.clone()
+            };
             // The direction the function's own printed type allows, read
             // strictly (a type that reads both ways is bidirectional).
             let own = function.code.trim();
             if !own.is_empty()
                 && let Some(allowed) = state.fn_map.get(own)
                 && !allowed.iter().any(|a| a == direction)
+                && fn_erratum.is_none()
             {
                 return Err(format!(
-                    "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}.",
+                    "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}. If the datasheet misprints this type, provide erratum {{reason, support_page, quote}}.",
                     row.name.trim(),
                     function.label.trim(),
                     allowed.join(" or ")
@@ -2272,9 +2968,10 @@ fn chunk_edit(
             if own.is_empty()
                 && let Some(allowed) = lookup_type(&state.type_map, code)
                 && !allowed.iter().any(|a| a == direction)
+                && fn_erratum.is_none()
             {
                 return Err(format!(
-                    "Pin {number} ({}) is printed as type {code}, which allows {}: its function {} cannot be {direction}.",
+                    "Pin {number} ({}) is printed as type {code}, which allows {}: its function {} cannot be {direction}. If the datasheet misprints this type, provide erratum {{reason, support_page, quote}}.",
                     row.name.trim(),
                     if allowed.is_empty() {
                         "no function".into()
@@ -2350,6 +3047,7 @@ fn chunk_edit(
             page: row.page,
             polarity: polarity.clone(),
             clock_edge: clock_edge.clone(),
+            erratum: validated_erratum,
             ..Seen::default()
         };
         if !type_check(state, &read).0 {
@@ -2582,6 +3280,42 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             ]),
             &[],
         ),
+        "pin-page-image" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Image<'a> {
+                document: &'a str,
+                page: u32,
+            }
+            let page = state
+                .pin_image_pages
+                .get(state.pin_images.len())
+                .copied()
+                .unwrap_or(state.pages.pin_table.max(1));
+            call(
+                "assist.document_page",
+                json(&Image {
+                    document: &state.pages.document,
+                    page,
+                }),
+                &[],
+            )
+        }
+        "pin-erratum-cite" => {
+            let pages = erratum_pages_to_read(state)
+                .into_iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            call(
+                "assist.document_text",
+                crate::text_map(&[
+                    ("document", state.pages.document.clone()),
+                    ("pages", pages),
+                ]),
+                &["/text"],
+            )
+        }
         "pin-fread" => {
             let reads = state.pages.function_reads();
             let (document, pages) = reads.get(state.fn_texts.len()).cloned().unwrap_or_default();
@@ -3077,6 +3811,9 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.chunk_attempt = 1;
     state.table_asks = 0;
     state.gave_up.clear();
+    state.pin_images.clear();
+    state.pin_image_pages.clear();
+    state.pin_page_image_read = false;
     // The pins are held to the made package's own count; the one read off
     // the pages (none for a module, or a wrong one) is kept to say so.
     state.count_said = state.terminals;
@@ -3289,12 +4026,24 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
         ),
         Answer {
             value: state.pin_doc.clone(),
-            by: "model".into(),
-            why: format!(
-                "Read off {} of {}.",
-                state.pages.pin_pages_words(),
-                state.pages.document
-            ),
+            by: if state.pin_page_image_read {
+                "page_image".into()
+            } else {
+                "model".into()
+            },
+            why: if state.pin_page_image_read {
+                format!(
+                    "Read from rendered page image of {} of {} (page_image).",
+                    state.pages.pin_pages_words(),
+                    state.pages.document
+                )
+            } else {
+                format!(
+                    "Read off {} of {}.",
+                    state.pages.pin_pages_words(),
+                    state.pages.document
+                )
+            },
             verified: {
                 let mut checks = if ok {
                     vec![
@@ -3305,6 +4054,9 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
                 } else {
                     vec![verified("pin-count", false, &cut(note.to_string()))]
                 };
+                if ok && state.pin_page_image_read {
+                    checks.push(verified("page_image", true, "read_from_page_image"));
+                }
                 if let Some(finding) = count_finding(state) {
                     checks.push(verified("package-count", ok, &finding));
                 }
@@ -4464,6 +5216,7 @@ pub fn large_answered(state: &mut State) -> Vec<Request> {
 /// table's when the pages name one.
 fn pin_context(state: &State) -> Vec<String> {
     let mut context = vec![state.pin_text.clone()];
+    context.extend(state.pin_images.iter().filter(|t| !t.is_empty()).cloned());
     context.extend(state.fn_texts.iter().filter(|t| !t.is_empty()).cloned());
     context
 }
@@ -5360,6 +6113,7 @@ mod nc_tests {
                                                     polarity: None,
                                                     clock_edge: None,
                                                     note: None,
+                                                    erratum: None,
                                                 });
                                         let num = parsed.number.text();
                                         v.numbers.split(", ").any(|tok| tok == num)
@@ -6033,6 +6787,7 @@ mod nc_tests {
                 electrical_source: None,
                 electrical_conditions: Vec::new(),
                 electrical_facts: Vec::new(),
+                erratum: None,
             }],
             page: Some(135),
             ..Default::default()
@@ -6212,6 +6967,402 @@ mod nc_tests {
         assert!(
             not_on_page(&uni, bourns_p3).is_some(),
             "3-terminal part must never use 2-terminal diode fallback"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b3_footnotes_overbars_and_shared_label_signs() -> Result<(), String> {
+        // 1. Footnote stripping: VDD(1), NC(2), PC14-OSC32_IN(5), PC13-TAMPER-\nRTC(5), VDD¹
+        let mut st = crate::tests::started("STMicroelectronics STM32F103C8T6")?;
+        st.pages.document = "stm32.pdf".into();
+        st.pages.pin_table = 28;
+        st.chunk_rows = vec![
+            Seen { number: "1".into(), name: "VDD".into(), page: Some(28), ..Default::default() },
+            Seen { number: "2".into(), name: "PC13-TAMPER-RTC".into(), page: Some(28), ..Default::default() },
+            Seen { number: "3".into(), name: "PC14-OSC32_IN".into(), page: Some(28), ..Default::default() },
+            Seen { number: "4".into(), name: "NC".into(), page: Some(28), ..Default::default() },
+            Seen { number: "5".into(), name: "VREF".into(), page: Some(28), ..Default::default() },
+        ];
+        let fn_page = "=== page 28 ===\n1 VDD(1) P Supply\n2 PC13-TAMPER-\nRTC(5) I/O Tamper\n3 PC14-OSC32_IN(5) I/O Osc\n4 NC(2) - Not connected\n5 VREF\u{00B9} P Ref\n6 VIN1 I Input\n7 VDDA P Analog\n";
+        assert_eq!(not_on_page(&st, fn_page), None, "footnote-stripped names must match");
+
+        // Strict negative controls: VIN must NEVER match VIN1, VDD must NEVER match VDDA, VDD(2) != VDD(1).
+        st.chunk_rows = vec![Seen { number: "6".into(), name: "VIN".into(), page: Some(28), ..Default::default() }];
+        assert!(not_on_page(&st, fn_page).is_some(), "VIN must NEVER match VIN1");
+        let vdda_only = "=== page 28 ===\n1 VDDA P Analog supply\n";
+        st.chunk_rows = vec![Seen { number: "1".into(), name: "VDD".into(), page: Some(28), ..Default::default() }];
+        assert!(not_on_page(&st, vdda_only).is_some(), "VDD must NEVER match VDDA");
+
+        // 2. Overbars: A4988 spaced macron `¯R¯ ¯E¯ ¯S¯ ¯E¯ ¯T¯` & SN74HC165DR distinct ~{Q}H vs QH
+        let a4988_page = "=== page 18 ===\n \u{00AF}R\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}S\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}T\u{00AF}  12 Logic input\n \u{00AF}S\u{00AF}  \u{00AF}L\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}P\u{00AF}  14 Logic input\n";
+        st.pages.pin_table = 18;
+        st.chunk_rows = vec![
+            Seen { number: "12".into(), name: "~{RESET}".into(), page: Some(18), ..Default::default() },
+            Seen { number: "14".into(), name: "/SLEEP".into(), page: Some(18), ..Default::default() },
+        ];
+        assert_eq!(not_on_page(&st, a4988_page), None, "overbarred A4988 RESET/SLEEP must match");
+
+        let hc165_page = "=== page 3 ===\n1 SH/LD I Shift or load\n7 QH O Complementary Serial Output\n9 QH O Serial Output\n";
+        st.pages.pin_table = 3;
+        st.chunk_rows = vec![
+            Seen { number: "1".into(), name: "SH/~{LD}".into(), page: Some(3), ..Default::default() },
+            Seen { number: "7".into(), name: "~{Q}H".into(), polarity: Some("active_low".into()), page: Some(3), ..Default::default() },
+            Seen { number: "9".into(), name: "QH".into(), page: Some(3), ..Default::default() },
+        ];
+        assert_eq!(not_on_page(&st, hc165_page), None, "SN74HC165DR ~{{Q}}H, QH, SH/~{{LD}} must all match distinctly");
+        assert_ne!(st.chunk_rows[1].name, st.chunk_rows[2].name, "pin 7 and pin 9 must keep distinct stored names");
+
+        // 3. Shared-label signs: LM393 "Inputs A" with - and + marks
+        let lm393_page = "=== page 1 ===\nPin 1 Output A\n2 - Inputs A\n3 + Inputs A\n4 GND\n";
+        st.pages.pin_table = 1;
+        st.chunk_rows = vec![
+            Seen { number: "2".into(), name: "Inputs A-".into(), page: Some(1), ..Default::default() },
+            Seen { number: "3".into(), name: "Inputs A+".into(), page: Some(1), ..Default::default() },
+        ];
+        assert_eq!(not_on_page(&st, lm393_page), None, "shared-label signed Inputs A-/A+ must match");
+        st.chunk_rows = vec![
+            Seen { number: "2".into(), name: "INA-".into(), page: Some(1), ..Default::default() },
+            Seen { number: "3".into(), name: "INA+".into(), page: Some(1), ..Default::default() },
+        ];
+        assert_eq!(not_on_page(&st, lm393_page), None, "shorthand INA-/INA+ for Inputs A with -/+ must match");
+        // Negative controls for shared-label signs:
+        st.chunk_rows = vec![Seen { number: "2".into(), name: "Inputs C+".into(), page: Some(1), ..Default::default() }];
+        assert!(not_on_page(&st, lm393_page).is_some(), "unprinted channel Inputs C+ must be refused");
+        let no_sign_page = "=== page 1 ===\n2 Inputs A\n3 Inputs A\n";
+        st.chunk_rows = vec![Seen { number: "2".into(), name: "Inputs A+".into(), page: Some(1), ..Default::default() }];
+        assert!(not_on_page(&st, no_sign_page).is_some(), "signed pin without + on page must be refused");
+        Ok(())
+    }
+
+    #[test]
+    fn b6_cited_erratum_overrides_misprinted_io_type_and_refuses_unverified_override()
+    -> Result<(), String> {
+        let mut st = crate::tests::started("TI LM555CN/NOPB")?;
+        st.code = "PDIP-8".into();
+        st.terminals = 8;
+        st.pages.document = "lm555.pdf".into();
+        st.pages.pin_table = 3;
+        st.sheets = vec![crate::Sheet { title: "lm555.pdf".into(), pages: 20 }];
+        st.type_map.insert("O".into(), vec!["output".into(), "power_output".into()]);
+        st.type_map.insert("I".into(), vec!["input".into(), "power_input".into(), "passive".into()]);
+        st.pin_doc = "pin_1".into();
+
+        // Negative control 1: overriding printed O -> power_input WITHOUT erratum MUST be refused!
+        let no_erratum = r#"{
+            "peripherals":[],
+            "pins":[
+                {"number":"1","name":"GND","type":"O","page":3,"functions":[{"label":"GND","direction":"power_input","signal":"power"}]}
+            ]
+        }"#;
+        assert!(
+            edit_params(&st, no_erratum).is_err(),
+            "contradicting printed type O without erratum must be refused"
+        );
+
+        // Positive case: GND printed as O on p. 3, corrected to power_input with erratum citing p. 1 quote.
+        let with_erratum = r#"{
+            "peripherals":[],
+            "pins":[
+                {
+                    "number":"1","name":"GND","type":"O","page":3,
+                    "erratum":{"reason":"Datasheet table misprints GND as O; p. 1 confirms ground reference","support_page":1,"quote":"Ground reference voltage"},
+                    "functions":[{"label":"GND","direction":"power_input","signal":"power"}]
+                }
+            ]
+        }"#;
+        let edited = edit_params(&st, with_erratum)?;
+        st.chunk_rows = edited.seen;
+        st.open.clear();
+
+        // Step through pin-cite (p. 3 text prints GND O, support_page is 1 -> must request assist.document_text for page 1!)
+        let cite_entry = crate::open(&mut st, "pin-cite", 0);
+        let p3_text = "=== page 3 ===\n1 GND O Ground\n7 Discharge I Open collector\n";
+        let (st, reqs) = crate::step(
+            Some(st),
+            sparksmith_generator_sdk::step::wire::Event::Reply {
+                id: cite_entry.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", p3_text.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let erratum_call_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text" && params.contains("\"pages\":\"1\"") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                format!("erratum citing support_page 1 must fetch page 1 text to verify quote: {reqs:?}")
+            })?;
+
+        // Negative control 2: fabricated quote NOT on support_page 1 MUST be refused!
+        let (_st_fake, reqs_fake) = crate::step(
+            Some(st.clone()),
+            sparksmith_generator_sdk::step::wire::Event::Reply {
+                id: erratum_call_id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", "=== page 1 ===\nLM555 Precision Timer Overview\n".into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            reqs_fake
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            "fabricated erratum quote not printed on support_page must be refused back to pin-table: {reqs_fake:?}"
+        );
+
+        // Positive verification: support_page 1 actually prints "Ground reference voltage" -> succeeds with erratum provenance!
+        let (_st, reqs_ok) = crate::step(
+            Some(st),
+            sparksmith_generator_sdk::step::wire::Event::Reply {
+                id: erratum_call_id,
+                handle: String::new(),
+                view: crate::text_map(&[(
+                    "/text",
+                    "=== page 1 ===\nPin 1 GND: Ground reference voltage for the timer circuit.\n".into(),
+                )]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let decisions: Vec<_> = reqs_ok
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.to_vec(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let has_erratum_prov = decisions.iter().any(|d| {
+            d.answer.as_ref().is_some_and(|a| {
+                a.verified.iter().any(|v| v.by == "erratum_override" && v.ok)
+                    && a.why.contains("page 1")
+                    && a.why.contains("Datasheet table misprints GND as O")
+            })
+        });
+        assert!(
+            has_erratum_prov,
+            "verified erratum override must store erratum_override + support_page + reason provenance: {decisions:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b1_per_figure_pin_page_image_fallback_and_strict_text_table_refusal()
+    -> Result<(), String> {
+        use sparksmith_generator_sdk::step::wire::Event;
+
+        // Case A: Scanned page with text header (0077 SN74LS08DR p. 1) -> must call assist.document_page,
+        // pass rendered image to pins model, and record explicit page_image provenance.
+        let mut st = crate::tests::started("TI SN74LS08DR")?;
+        st.host_vision = true;
+        st.code = "SOIC-14".into();
+        st.terminals = 4;
+        st.pages.document = "sn74ls08.pdf".into();
+        st.pages.pin_table = 1;
+        st.pin_text = "blob:p1_text".into();
+        st.sheets = vec![crate::Sheet { title: "sn74ls08.pdf".into(), pages: 12 }];
+        st.chunk_rows = vec![
+            Seen { number: "1".into(), name: "1A".into(), code: "I".into(), labels: vec!["1A".into()], directions: vec!["input".into()], page: Some(1), ..Default::default() },
+            Seen { number: "2".into(), name: "1B".into(), code: "I".into(), labels: vec!["1B".into()], directions: vec!["input".into()], page: Some(1), ..Default::default() },
+            Seen { number: "3".into(), name: "1Y".into(), code: "O".into(), labels: vec!["1Y".into()], directions: vec!["output".into()], page: Some(1), ..Default::default() },
+            Seen { number: "4".into(), name: "GND".into(), code: "P".into(), labels: vec!["GND".into()], directions: vec!["power_input".into()], page: Some(1), ..Default::default() },
+        ];
+        st.open.clear();
+        let header_only = "=== page 1 ===\nSN74LS08, SN74S08 QUADRUPLE 2-INPUT POSITIVE-AND GATES\nSDLS033 - DECEMBER 1983 - REVISED MARCH 1988\nPOST OFFICE BOX 655303 DALLAS TEXAS 75265\n";
+        let cite_entry = crate::open(&mut st, "pin-cite", 0);
+        let (st, reqs) = crate::step(
+            Some(st),
+            Event::Reply {
+                id: cite_entry.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", header_only.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let img_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_page" && params.contains("\"page\":1") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("scanned header page must trigger assist.document_page: {reqs:?}"))?;
+
+        let (st, reqs) = crate::step(
+            Some(st),
+            Event::Reply {
+                id: img_id,
+                handle: "blob:p1_image".into(),
+                view: "{}".into(),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let model_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Model { id, prompt, context, .. }
+                    if prompt == "pin-table" && context.iter().any(|c| c == "blob:p1_image") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected pin-table model request with rendered page image in context: {reqs:?}"))?;
+
+        let img_answer = r#"{
+            "peripherals":[],
+            "pins":[
+                {"number":"1","name":"1A","type":"I","page":1,"functions":[{"label":"1A","direction":"input","signal":"digital"}]},
+                {"number":"2","name":"1B","type":"I","page":1,"functions":[{"label":"1B","direction":"input","signal":"digital"}]},
+                {"number":"3","name":"1Y","type":"O","page":1,"functions":[{"label":"1Y","direction":"output","signal":"digital"}]},
+                {"number":"4","name":"GND","type":"P","page":1,"functions":[{"label":"GND","direction":"power_input","signal":"power"}]}
+            ]
+        }"#;
+        let (st, reqs) = crate::step(
+            Some(st),
+            Event::Model {
+                id: model_id,
+                answers: vec![img_answer.into()],
+                handles: vec!["blob:ans_img".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let cite_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected pin-cite after image read: {reqs:?}"))?;
+        let (st, reqs) = crate::step(
+            Some(st),
+            Event::Reply {
+                id: cite_id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", header_only.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            st.review_notes.iter().any(|n| n.code == "pin.page_image" && n.message.contains("page_image")),
+            "draft review metadata must record page_image provenance: {:?}",
+            st.review_notes
+        );
+        let decisions: Vec<_> = reqs
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.to_vec(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(
+            decisions.iter().any(|d| d.id == "pin/1" && d.answer.as_ref().is_some_and(|a| a.by == "page_image")),
+            "pin decisions must record by: page_image (never person): {decisions:?}"
+        );
+        assert!(
+            decisions.iter().all(|d| d.answer.as_ref().is_none_or(|a| a.by != "person")),
+            "page_image read must NEVER claim by: person: {decisions:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Record { .. }) || matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
+            "image-read pins must proceed to record/edit: {reqs:?}"
+        );
+
+        // Case B: Artwork pinout on dense text page (0246 LD1117 p. 6 where note mentions VOUT).
+        let mut st_ld = crate::tests::started("STMicroelectronics LD1117S50TR")?;
+        st_ld.host_vision = true;
+        st_ld.code = "SOT-223".into();
+        st_ld.terminals = 3;
+        st_ld.pages.document = "ld1117.pdf".into();
+        st_ld.pages.pin_table = 6;
+        st_ld.pin_text = "blob:ld_p6".into();
+        st_ld.chunk_rows = vec![
+            Seen { number: "1".into(), name: "ADJ/GND".into(), page: Some(6), ..Default::default() },
+            Seen { number: "2".into(), name: "VOUT".into(), page: Some(6), ..Default::default() },
+            Seen { number: "3".into(), name: "VIN".into(), page: Some(6), ..Default::default() },
+        ];
+        st_ld.open.clear();
+        let ld_p6 = format!(
+            "=== page 6 ===\n2 Pin configuration\nFigure 2. Pin connections (top view)\nSOT-223 DPAK SO-8 TO-220\nNote: The TAB is connected to the VOUT.\n{}\n",
+            "Electrical performance and package overview notes for the low drop voltage regulator family. ".repeat(6)
+        );
+        let cite_ld = crate::open(&mut st_ld, "pin-cite", 0);
+        let (_st_ld, reqs_ld) = crate::step(
+            Some(st_ld),
+            Event::Reply {
+                id: cite_ld.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", ld_p6)]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            reqs_ld.iter().any(|r| matches!(r, Request::Call { entry, params, .. } if entry == "assist.document_page" && params.contains("\"page\":6"))),
+            "LD1117 artwork figure on dense text page must trigger assist.document_page: {reqs_ld:?}"
+        );
+
+        // Case C (STRICT NEGATIVE CONTROL): Normal text pin table with wrong pin name VOUT ->
+        // MUST strictly refuse "Not printed on page 2 as given" and NEVER call assist.document_page!
+        let mut st_neg = crate::tests::started("TI DEMO-IC")?;
+        st_neg.host_vision = true;
+        st_neg.code = "SOIC-4".into();
+        st_neg.terminals = 4;
+        st_neg.pages.document = "demo.pdf".into();
+        st_neg.pages.pin_table = 2;
+        st_neg.pin_text = "blob:demo_p2".into();
+        st_neg.chunk_rows = vec![
+            Seen { number: "1".into(), name: "VCC".into(), code: "P".into(), page: Some(2), ..Default::default() },
+            Seen { number: "2".into(), name: "GND".into(), code: "P".into(), page: Some(2), ..Default::default() },
+            Seen { number: "3".into(), name: "VOUT".into(), code: "O".into(), page: Some(2), ..Default::default() },
+            Seen { number: "4".into(), name: "IN".into(), code: "I".into(), page: Some(2), ..Default::default() },
+        ];
+        st_neg.open.clear();
+        let real_table = "=== page 2 ===\nPin  Name  Type  Description\n1    VCC   P     Power supply\n2    GND   P     Ground\n3    OUT   O     Output pin\n4    IN    I     Input pin\n";
+        let cite_neg = crate::open(&mut st_neg, "pin-cite", 0);
+        let (st_neg, reqs_neg) = crate::step(
+            Some(st_neg),
+            Event::Reply {
+                id: cite_neg.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", real_table.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "normal text pin table with wrong pin name VOUT must NEVER fall back to assist.document_page: {reqs_neg:?}"
+        );
+        assert!(
+            st_neg.note.contains("Not printed on page 2 as given") && st_neg.note.contains("VOUT"),
+            "wrong pin name VOUT must be strictly refused: {}",
+            st_neg.note
         );
         Ok(())
     }

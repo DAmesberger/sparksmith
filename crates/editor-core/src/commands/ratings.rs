@@ -231,6 +231,11 @@ fn collect_conditions(explicit: &[String], inline: Vec<String>) -> Result<Vec<St
         if cleaned.is_empty() {
             continue;
         }
+        if crate::ids::has_private_use(cleaned) {
+            return Err(Error::Invalid(
+                "operating condition contains an unreadable private-use font character".into(),
+            ));
+        }
         if cleaned.len() > MAX_SPEC_TEXT || cleaned.chars().any(char::is_control) {
             return Err(Error::Invalid(
                 "operating condition must be printable and at most 256 bytes".into(),
@@ -258,9 +263,16 @@ fn validate_citation(citation: Option<&SpecCitation>) -> Result<Option<SpecCitat
     if citation.page == Some(0) {
         return Err(Error::Invalid("citation page must be positive".into()));
     }
+    if citation.location.as_deref().is_some_and(crate::ids::has_private_use)
+        || citation.quote.as_deref().is_some_and(crate::ids::has_private_use)
+    {
+        return Err(Error::Invalid(
+            "citation location or quote contains an unreadable private-use font character".into(),
+        ));
+    }
     if !citation.within_bounds() {
         return Err(Error::Invalid(
-            "citation location or quote exceeds bounds or contains control characters".into(),
+            "citation location or quote exceeds bounds or contains control or private-use characters".into(),
         ));
     }
     Ok(Some(citation.clone()))
@@ -1542,6 +1554,88 @@ mod tests {
             }),
         );
         assert!(pub_res.is_err(), "same (field, meaning, conditions) duplicate must block publish");
+        Ok(())
+    }
+
+    #[test]
+    fn b9_core_rejects_private_use_in_rating_conditions_and_citations() -> Result<()> {
+        // 1. PUA U+E123 and U+F0B3 in rating conditions must be rejected specifically for private-use.
+        for bad_cond in ["For VR \u{E123} 2.5V", "For VR \u{F0B3} 2.5V"] {
+            let (mut engine, comp) = demo_drafted_component()?;
+            let err = draft_part_with_ratings(
+                &mut engine,
+                comp,
+                "Microchip",
+                "MCP1700T-3302E/TT",
+                "mcp1700.pdf",
+                vec![PrintedRating {
+                    field: "Quiescent current".into(),
+                    value: "250 µA".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec![bad_cond.into()],
+                    citation: None,
+                }],
+            )
+            .err()
+            .ok_or_else(|| Error::Invalid(format!("expected PUA rejection for {bad_cond:?}")))?;
+            assert!(
+                err.to_string().contains("private-use"),
+                "expected private-use error for {bad_cond:?}, got: {err}"
+            );
+        }
+
+        // 2. PUA in citation quote or location must be rejected specifically for private-use.
+        let (mut engine, comp) = demo_drafted_component()?;
+        let err_quote = draft_part_with_ratings(
+            &mut engine,
+            comp,
+            "Microchip",
+            "MCP1700T-3302E/TT",
+            "mcp1700.pdf",
+            vec![PrintedRating {
+                field: "Quiescent current".into(),
+                value: "250 µA".into(),
+                meaning: SpecMeaning::MaximumLimit,
+                kind: Some(RatingKind::Limit),
+                conditions: vec!["For VR >= 2.5V".into()],
+                citation: Some(SpecCitation {
+                    page: Some(3),
+                    location: Some("Table 1".into()),
+                    quote: Some("For VR \u{F0B3} 2.5V 250 µA".into()),
+                }),
+            }],
+        )
+        .err()
+        .ok_or_else(|| Error::Invalid("expected PUA rejection in citation quote".into()))?;
+        assert!(
+            err_quote.to_string().contains("private-use"),
+            "expected private-use error for citation quote, got: {err_quote}"
+        );
+
+        // 3. Properly mapped Unicode "For VR ≥ 2.5V" must succeed.
+        let (mut engine_ok, comp_ok) = demo_drafted_component()?;
+        let (_id, part_ok) = draft_part_with_ratings(
+            &mut engine_ok,
+            comp_ok,
+            "Microchip",
+            "MCP1700T-3302E/TT",
+            "mcp1700.pdf",
+            vec![PrintedRating {
+                field: "Quiescent current".into(),
+                value: "250 µA".into(),
+                meaning: SpecMeaning::MaximumLimit,
+                kind: Some(RatingKind::Limit),
+                conditions: vec!["For VR ≥ 2.5V".into()],
+                citation: Some(SpecCitation {
+                    page: Some(3),
+                    location: Some("Table 1".into()),
+                    quote: Some("For VR ≥ 2.5V 250 µA".into()),
+                }),
+            }],
+        )?;
+        assert_eq!(part_ok.specs.len(), 1);
+        assert_eq!(part_ok.specs[0].conditions, vec!["For VR ≥ 2.5V"]);
         Ok(())
     }
 }
