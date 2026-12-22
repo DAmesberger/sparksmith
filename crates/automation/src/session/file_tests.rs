@@ -789,3 +789,95 @@ fn multiboard_automation_open_edit_save_and_save_as_preserve_all_boards() -> Fal
     }
     Ok(())
 }
+
+/// ASM-1: Opening a multi-board `.sparksmith` file through a hosted Desktop
+/// assistant/MCP session (`Session::lend_file`) would replace the single active
+/// board without loading sibling boards into the Desktop workspace. It must be
+/// refused before touching the hosted engine or path, while single-board hosted
+/// `project.open` continues to work.
+#[test]
+fn hosted_open_refuses_multiboard_file_without_changing_engine() -> Fallible {
+    use sparksmith_core::format::{
+        BoardManifestEntry, LoadMode, MANIFEST_PATH, decode_tree, encode_tree_with_board_id,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("a.sparksmith");
+    let b = dir.path().join("b.sparksmith");
+    let multi = dir.path().join("multi.sparksmith");
+
+    let mut file_a = Engine::demo()?.to_file();
+    file_a.project.name = "Initial Hosted Board".into();
+    sparksmith_io::write_project(&a, &file_a)?;
+
+    let mut file_b = Engine::demo()?.to_file();
+    file_b.project.name = "Single Board B".into();
+    sparksmith_io::write_project(&b, &file_b)?;
+
+    let make_board = |slug: &str, title: &str| -> Fallible<sparksmith_core::format::EditorFile> {
+        let mut f = Engine::demo()?.to_file();
+        f.project.name = "Multi Project".into();
+        f.project.production.project_id = Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+        let board_guid = if slug == "main" {
+            "11111111-1111-4111-8111-111111111111"
+        } else {
+            "22222222-2222-4222-8222-222222222222"
+        };
+        f.project.production.board_id = Some(board_guid.into());
+        f.project.properties.title = title.into();
+        Ok(f)
+    };
+
+    let main_tree = encode_tree_with_board_id(&make_board("main", "main title")?, "main")?;
+    let sensor_tree = encode_tree_with_board_id(&make_board("sensor", "sensor title")?, "sensor")?;
+    let mut combined = main_tree.clone();
+    for (p, bytes) in sensor_tree.iter() {
+        if p.starts_with("boards/sensor/") {
+            combined.insert(p, bytes.clone())?;
+        }
+    }
+    let mut manifest: Value =
+        serde_json::from_slice(combined.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
+    let entry = |id: &str| {
+        serde_json::to_value(BoardManifestEntry {
+            id: id.into(),
+            name: format!("Board {id}"),
+            path: format!("boards/{id}"),
+        })
+    };
+    manifest["boards"] = json!([entry("main")?, entry("sensor")?]);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.remove("format");
+        obj.remove("version");
+    }
+    let mbytes = sparksmith_core::format::layout::write_document(
+        &sparksmith_core::format::records::PROJECT_MANIFEST,
+        sparksmith_core::format::FILE_VERSION,
+        &manifest,
+    )?;
+    combined.insert_text(MANIFEST_PATH, mbytes)?;
+    let multi_file = decode_tree(&combined, LoadMode::Full)?;
+    sparksmith_io::write_project(&multi, &multi_file)?;
+
+    let mut engine = Engine::from_file(sparksmith_io::read_project(&a)?)?;
+    let rev_before = engine.revision();
+    let mut lending = Session::lending();
+    let hosted = host(&a, Some(rev_before));
+    let (reply, changes) = lending.lend_file(&mut engine, &hosted, |s| open(s, &multi));
+    assert_eq!(reply["ok"], false, "expected multi-board hosted open refusal: {reply}");
+    let msg = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("multi-board") && msg.contains("File -> Open"),
+        "unexpected refusal message: {msg}"
+    );
+    assert!(changes.is_empty(), "refused open must emit no FileChange");
+    assert_eq!(engine.revision(), rev_before);
+    assert_eq!(engine.project().name, "Initial Hosted Board");
+
+    // Single-board hosted open still succeeds cleanly.
+    let (reply, changes) = lending.lend_file(&mut engine, &hosted, |s| open(s, &b));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(engine.project().name, "Single Board B");
+    assert!(matches!(&changes[..], [FileChange::Opened { path, .. }] if *path == b));
+    Ok(())
+}

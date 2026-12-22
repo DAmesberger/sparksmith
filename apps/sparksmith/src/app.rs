@@ -681,6 +681,20 @@ impl App {
             self.say(Level::Info, "Wait for the file operation to finish");
             return;
         }
+        if matches!(operation, Operation::Library(LibraryCommand::Compact {}))
+            && self.project_workspace.is_multi_board()
+        {
+            self.refuse(
+                ctx,
+                origin,
+                sparksmith_core::Error::Invalid(
+                    "library.compact is not supported on multi-board projects yet because sibling boards share the library."
+                        .into(),
+                ),
+                action.as_deref(),
+            );
+            return;
+        }
         if let Operation::Schematic(
             command @ (sparksmith_core::schematic::SchematicCommand::PlaceSheetSymbol {
                 child: Some(_),
@@ -689,6 +703,9 @@ impl App {
             | sparksmith_core::schematic::SchematicCommand::SetSheetChild { .. }),
         ) = &operation
         {
+            if self.refuse_if_in_coop_room("placing a hierarchical sheet") {
+                return;
+            }
             if self.sheet_work.is_some() {
                 self.say(
                     Level::Info,
@@ -1036,8 +1053,8 @@ impl App {
             self.say(Level::Info, "Sheet placement cancelled");
             return;
         }
-        let result = match work.result.try_recv() {
-            Ok(result) => result.and_then(|p| self.engine.commit_sheet(p)),
+        let received = match work.result.try_recv() {
+            Ok(result) => Ok(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(
                 sparksmith_core::Error::Invalid("The sheet worker stopped.".into()),
@@ -1045,6 +1062,10 @@ impl App {
         };
         let origin = work.origin;
         self.sheet_work = None;
+        if self.refuse_if_in_coop_room("placing a hierarchical sheet") {
+            return;
+        }
+        let result = received.and_then(|r| r.and_then(|p| self.engine.commit_sheet(p)));
         match result {
             Ok(()) => self.clear_error(),
             Err(error) => self.refuse(ctx, origin, error, Some("place sheet")),
@@ -1468,12 +1489,30 @@ impl App {
                     self.say(Level::Info, "No pads needed fanout");
                     return;
                 }
-                let rev = self.engine.revision();
                 let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
                     edits: plan.edits,
                 });
-                match self.engine.apply_all_hosted(rev, vec![op], evaluators) {
-                    Ok(_) => {
+                let applied: Result<(), String> = if self.is_coop_room_active() {
+                    if !self.project_sync.coop.is_editing_live() {
+                        Err(
+                            "Co-op Room is read-only or paused; fanout result was not applied."
+                                .into(),
+                        )
+                    } else {
+                        self.coop_apply_automated_ops(vec![op])
+                            .map(|_| ())
+                            .map_err(|err| format!("Co-op edit refused: {err}"))
+                    }
+                } else {
+                    let rev = self.engine.revision();
+                    self.engine
+                        .apply_all_hosted(rev, vec![op], evaluators)
+                        .map(|_| ())
+                        .map_err(|err| crate::refusal::shown_error(&err))
+                };
+                match applied {
+                    Ok(()) => {
+                        self.project_workspace.observe_active(&self.engine);
                         let r = &plan.report;
                         self.say_with(
                             Level::Ok,
@@ -1488,7 +1527,7 @@ impl App {
                             vec![ToastAction::Undo],
                         );
                     }
-                    Err(err) => self.say(Level::Warning, crate::refusal::shown_error(&err)),
+                    Err(err) => self.say(Level::Warning, err),
                 }
             }
             RoutingToolOutcome::Fanout(Err(err)) => self.say(Level::Warning, err),
@@ -1505,12 +1544,30 @@ impl App {
                     );
                     return;
                 }
-                let rev = self.engine.revision();
                 let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
                     edits: plan.edits,
                 });
-                match self.engine.apply_all_hosted(rev, vec![op], evaluators) {
-                    Ok(_) => {
+                let applied: Result<(), String> = if self.is_coop_room_active() {
+                    if !self.project_sync.coop.is_editing_live() {
+                        Err(
+                            "Co-op Room is read-only or paused; pair tuning result was not applied."
+                                .into(),
+                        )
+                    } else {
+                        self.coop_apply_automated_ops(vec![op])
+                            .map(|_| ())
+                            .map_err(|err| format!("Co-op edit refused: {err}"))
+                    }
+                } else {
+                    let rev = self.engine.revision();
+                    self.engine
+                        .apply_all_hosted(rev, vec![op], evaluators)
+                        .map(|_| ())
+                        .map_err(|err| crate::refusal::shown_error(&err))
+                };
+                match applied {
+                    Ok(()) => {
+                        self.project_workspace.observe_active(&self.engine);
                         let r = &plan.report;
                         self.say_with(
                             Level::Ok,
@@ -1523,7 +1580,7 @@ impl App {
                             vec![ToastAction::Undo],
                         );
                     }
-                    Err(err) => self.say(Level::Warning, crate::refusal::shown_error(&err)),
+                    Err(err) => self.say(Level::Warning, err),
                 }
             }
             RoutingToolOutcome::TunePairs(Err(err)) => self.say(Level::Warning, err),
@@ -1553,6 +1610,22 @@ impl App {
     /// Messages. The severity is explicit, never guessed from the text.
     fn say(&mut self, level: Level, text: impl Into<String>) {
         self.say_with(level, text, Vec::new());
+    }
+
+    /// Refuse a local direct-engine action that is not yet wired into the
+    /// Co-op reconciler while a Co-op Room is active, leaving `self.engine`
+    /// untouched rather than silently losing work or diverging from peers.
+    pub(super) fn refuse_if_in_coop_room(&mut self, action: &str) -> bool {
+        if self.is_coop_room_active() {
+            self.say(
+                Level::Warning,
+                format!(
+                    "Leave the Co-op Room before {action} (not yet supported during live Co-op)."
+                ),
+            );
+            return true;
+        }
+        false
     }
 
     /// [`Self::say`] with toast actions. Undo applies to the step just made.
@@ -1667,6 +1740,9 @@ impl App {
             self.say(Level::Info, "Wait for the file operation to finish");
             return;
         }
+        if self.refuse_if_in_coop_room("editing library parts or drafts") {
+            return;
+        }
         let result = match request {
             part_editor::Request::Blank => {
                 part_editor::create_blank(&mut self.engine).map(|component| {
@@ -1712,7 +1788,7 @@ impl App {
     /// Library sources before the editors draw: finished background work,
     /// and the palette's context when it changed.
     fn library_sources(&mut self, ctx: &egui::Context) {
-        let busy = self.files.busy();
+        let busy = self.files.busy() || self.is_coop_room_active();
         self.sources.tick(ctx, &mut self.engine, busy);
         for notice in self.sources.take_notices() {
             let level = if notice.error {
@@ -1832,10 +1908,14 @@ impl App {
                 .read_bundle(&self.engine, pick, BundlePurpose::Update(None));
         }
         match action {
-            Some(library_sources::ComponentAction::Promote { component, name }) => {
+            Some(library_sources::ComponentAction::Promote { component, name })
+                if !self.refuse_if_in_coop_room("promoting a component to a library") =>
+            {
                 self.sources.begin_promote(component, name);
             }
-            Some(library_sources::ComponentAction::Duplicate { component, name }) => {
+            Some(library_sources::ComponentAction::Duplicate { component, name })
+                if !self.refuse_if_in_coop_room("duplicating a component") =>
+            {
                 match library_sources::duplicate(&mut self.engine, component, &name) {
                     Ok(lineage) => {
                         self.part.open(lineage, &self.engine);
@@ -1848,7 +1928,7 @@ impl App {
                     Err(error) => self.say(Level::Error, error),
                 }
             }
-            None => {}
+            _ => {}
         }
         self.library_bundles();
         self.review_closed();
@@ -1891,6 +1971,9 @@ impl App {
                     self.update_project_copy(read.pick, bundle, only.as_deref());
                 }
                 BundlePurpose::Assign(instances) => {
+                    if self.refuse_if_in_coop_room("assigning a library part") {
+                        continue;
+                    }
                     let designators: Vec<String> = instances
                         .iter()
                         .filter_map(|id| self.engine.project().instance(*id))
@@ -1919,6 +2002,9 @@ impl App {
         bundle: sparksmith_core::library::Bundle,
         other_revision: sparksmith_core::library::import::OtherRevision,
     ) {
+        if self.refuse_if_in_coop_room("placing a part from a library") {
+            return;
+        }
         let position = self.schematic.place_point();
         match library_sources::place(&mut self.engine, bundle, position, other_revision) {
             Ok(library_sources::Placed::Placed {
@@ -1950,6 +2036,9 @@ impl App {
         bundle: sparksmith_core::library::Bundle,
         only: Option<&[sparksmith_core::Id]>,
     ) {
+        if self.refuse_if_in_coop_room("updating a project library copy") {
+            return;
+        }
         match library_sources::import_for_update(&mut self.engine, bundle, only) {
             Ok(import) => {
                 let copied = import.imported.is_some();
@@ -1996,6 +2085,9 @@ impl App {
             return;
         };
         if closed != crate::update_preview::Closed::Cancelled {
+            return;
+        }
+        if self.refuse_if_in_coop_room("cancelling a library import") {
             return;
         }
         if self.engine.still_at(pending.revision) && self.engine.undo().is_ok() {
@@ -2202,6 +2294,9 @@ impl App {
     fn edit_copy(&mut self) {
         if self.files.busy() {
             self.say(Level::Info, "Wait for the file operation to finish");
+            return;
+        }
+        if self.refuse_if_in_coop_room("copying a library part into the project") {
             return;
         }
         let (Some(bundle), Some(pick)) =
@@ -3494,19 +3589,32 @@ impl App {
             let ctx = ui.ctx().clone();
             self.apply(&ctx, Origin::Canvas, operation);
             // A just-created part placed on the board joins its create.
-            if let Some(revision) = self.pcb.take_place_join() {
+            if let Some(revision) = self.pcb.take_place_join()
+                && !self.is_coop_room_active()
+            {
                 let _ = self.engine.join_last_step(revision);
             }
             // The first placement of a just-created part joins its create:
             // one undo takes back both (refused, harmlessly, if it failed).
-            if let Some(revision) = self.schematic.take_template_join() {
+            if let Some(revision) = self.schematic.take_template_join()
+                && !self.is_coop_room_active()
+            {
                 let _ = self.engine.join_last_step(revision);
             }
-            if let Some(revision) = self.schematic.take_template_undo()
-                && self.engine.still_at(revision)
-                && self.engine.undo().is_ok()
-            {
-                self.say(Level::Info, "Cancelled: the component was not kept");
+            if let Some(revision) = self.schematic.take_template_undo() {
+                if self.is_coop_room_active() {
+                    if self.engine.still_at(revision) {
+                        if self.project_sync.coop.is_editing_live()
+                            && self.coop_undo_local().is_ok_and(|n| n > 0)
+                        {
+                            self.say(Level::Info, "Cancelled: the component was not kept");
+                        } else {
+                            self.refuse_if_in_coop_room("cancelling a newly created component");
+                        }
+                    }
+                } else if self.engine.still_at(revision) && self.engine.undo().is_ok() {
+                    self.say(Level::Info, "Cancelled: the component was not kept");
+                }
             }
             self.canvas_menu_requests(&ctx);
             return;
@@ -4222,6 +4330,9 @@ mod browser_pcb_tests;
 #[cfg(test)]
 #[path = "app/browser_tree_tests.rs"]
 mod browser_tree_tests;
+#[cfg(test)]
+#[path = "app/coop_guard_tests.rs"]
+mod coop_guard_tests;
 #[cfg(test)]
 #[path = "app/dimension_2d_tests.rs"]
 mod dimension_2d_tests;

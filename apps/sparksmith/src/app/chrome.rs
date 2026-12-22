@@ -1088,22 +1088,7 @@ impl App {
         if let Some((done_msg, ops)) = self.pcb.take_floorplan_batch()
             && !ops.is_empty()
         {
-            let evaluators = sparksmith_core::Evaluators {
-                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-                board: crate::pcb_editor::board_shape::host_evaluator(),
-            };
-            let rev = self.engine.revision();
-            match self.engine.apply_all_hosted(rev, ops, evaluators) {
-                Ok(_) => self.say_with(
-                    crate::kit::severity::Level::Ok,
-                    done_msg,
-                    vec![crate::kit::toast::ToastAction::Undo],
-                ),
-                Err(error) => self.say(
-                    crate::kit::severity::Level::Warning,
-                    crate::refusal::shown_error(&error),
-                ),
-            }
+            self.apply_floorplan_batch(done_msg, ops);
         }
         self.open_new_part();
         if let Some(id) = self.pcb.take_show_in_schematic() {
@@ -1112,6 +1097,43 @@ impl App {
                 .select_instance(Some(id), self.engine.project());
         }
         self.issues_column(ctx, column);
+    }
+
+    pub(super) fn apply_floorplan_batch(
+        &mut self,
+        done_msg: String,
+        ops: Vec<sparksmith_core::Operation>,
+    ) {
+        let applied: Result<(), String> = if self.is_coop_room_active() {
+            if !self.project_sync.coop.is_editing_live() {
+                Err("Co-op Room is read-only or paused; floorplan edit was not applied.".into())
+            } else {
+                self.coop_apply_automated_ops(ops)
+                    .map(|_| ())
+                    .map_err(|err| format!("Co-op edit refused: {err}"))
+            }
+        } else {
+            let evaluators = sparksmith_core::Evaluators {
+                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            };
+            let rev = self.engine.revision();
+            self.engine
+                .apply_all_hosted(rev, ops, evaluators)
+                .map(|_| ())
+                .map_err(|error| crate::refusal::shown_error(&error))
+        };
+        match applied {
+            Ok(()) => {
+                self.project_workspace.observe_active(&self.engine);
+                self.say_with(
+                    crate::kit::severity::Level::Ok,
+                    done_msg,
+                    vec![crate::kit::toast::ToastAction::Undo],
+                );
+            }
+            Err(error) => self.say(crate::kit::severity::Level::Warning, error),
+        }
     }
 
     /// The Issues card under the subject slot, always shown.

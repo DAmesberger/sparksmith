@@ -1264,10 +1264,16 @@ impl App {
 
     /// Atomically apply a `board_clone` subagent [`sparksmith_assist::subagent::ChangeSet`]
     /// to the live engine in 1 undoable step.
-    fn apply_subagent_changeset(
+    pub(super) fn apply_subagent_changeset(
         &mut self,
         changeset: &sparksmith_assist::subagent::ChangeSet,
     ) -> Result<sparksmith_assist::subagent::ApplyResult, String> {
+        if self.refuse_if_in_coop_room("applying a subagent candidate") {
+            return Err(
+                "Leave the Co-op Room before applying a subagent candidate (not yet supported during live Co-op)."
+                    .into(),
+            );
+        }
         let grant = self.chat_grant().ok().map(|(g, _)| g);
         let from = (self.engine.revision(), self.engine.document().clone());
         let outcome = changeset
@@ -1318,11 +1324,17 @@ impl App {
 
     /// Runs a sequence of front-door calls inside a single undoable turn
     /// (`project.turn_begin` .. `project.turn_end`) as the built-in agent.
-    fn run_mission_front_door(
+    pub(super) fn run_mission_front_door(
         &mut self,
         label: &str,
         calls: Vec<(String, Value)>,
     ) -> Result<Vec<Value>, String> {
+        if self.refuse_if_in_coop_room("running mission card edits") {
+            return Err(
+                "Leave the Co-op Room before running mission card edits (not yet supported during live Co-op)."
+                    .into(),
+            );
+        }
         let (grant, _) = self.chat_grant()?;
         let path = self.files.path().map(std::path::Path::to_path_buf);
         let (mut window, engine, assistant) = self.window_for_assistant(None);
@@ -3740,7 +3752,19 @@ impl App {
                     }
                 } else if let Some(built) = done.built {
                     let rev_now = self.engine.revision();
-                    if rev_now != done.base_revision {
+                    if self.is_coop_room_active() {
+                        let _ = done.request.reply.send(Called {
+                            envelope: json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "coop.unsupported_assistant_op",
+                                    "message": "This assistant action cannot be replicated over a live Co-op Room; leave the Co-op Room first. Nothing was changed."
+                                }
+                            }),
+                            before: rev_now,
+                            after: rev_now,
+                        });
+                    } else if rev_now != done.base_revision {
                         let _ = done.request.reply.send(Called {
                             envelope: crate::engine_worker::stale_envelope(
                                 &done.entry,

@@ -2379,9 +2379,21 @@ impl Session {
             }
             Request::Open(params) => {
                 self.host_allows(true)?;
-                self.started = None;
                 let path = PathBuf::from(params.path);
                 let (file, identity) = sparksmith_io::open_project(&path)?;
+                if self.hosting.is_some()
+                    && file
+                        .project
+                        .container_state()
+                        .is_some_and(sparksmith_core::model::ContainerState::is_multi_board)
+                {
+                    return Err(sparksmith_io::Error::Invalid(
+                        "Opening a multi-board project from the assistant is not supported yet; use File -> Open in Sparksmith so all boards stay loaded."
+                            .into(),
+                    )
+                    .into());
+                }
+                self.started = None;
                 // Stage host data before replacing the document: a missing
                 // library must leave history and the previous save path intact.
                 let defaults = sparksmith_io::new_project::shipped()?;
