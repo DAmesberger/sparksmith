@@ -752,7 +752,7 @@ impl App {
         );
     }
 
-    fn catalog_action(&mut self, action: Action) {
+    pub(super) fn catalog_action(&mut self, action: Action) {
         match action {
             Action::Open(Item::Project { lineage, key, .. }) => {
                 self.workspace = Workspace::Part;
@@ -773,6 +773,9 @@ impl App {
                 key,
                 ..
             }) => {
+                if self.refuse_if_in_coop_room("placing a part from the catalog") {
+                    return;
+                }
                 let position = self.schematic.place_point();
                 match library_sources::place_project(&mut self.engine, component, position) {
                     Ok(library_sources::Placed::Placed {
@@ -800,6 +803,9 @@ impl App {
                 component: None, ..
             }) => self.say(Level::Info, "Publish the component before placing it"),
             Action::Place(Item::Folder { pick, key }) => {
+                if self.refuse_if_in_coop_room("placing a part from a library") {
+                    return;
+                }
                 // The palette shows the other-revision choice and any
                 // refusal, so the Schematic comes forward now.
                 self.sources.used(key);
@@ -831,40 +837,8 @@ impl App {
                             .map_err(|e| e.to_string())
                         }) {
                         Ok(snapshot) => {
-                            let sheet = self.engine.project().sheets.first();
-                            let pt = self.schematic.place_point();
-                            let offset_nm =
-                                sparksmith_core::units::PointNm::from_mm_f64_rounded(pt)
-                                    .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
-                            let rev = self.engine.revision();
-                            let op = sparksmith_core::Operation::Block(
-                                sparksmith_core::instances::blocks::BlockCommand::InstantiateSnapshot {
-                                    snapshot: Box::new(snapshot),
-                                    sheet,
-                                    offset_nm,
-                                    board_offset_nm: None,
-                                    name: None,
-                                },
-                            );
-                            match self.engine.apply(rev, op) {
-                                Ok(_) => {
-                                    self.sources.used(item.key());
-                                    self.workspace = Workspace::Schematic;
-                                    self.say_with(
-                                        Level::Ok,
-                                        "Placed with datasheet reference layout",
-                                        vec![ToastAction::Undo],
-                                    );
-                                    return;
-                                }
-                                Err(err) => {
-                                    self.say(
-                                        Level::Error,
-                                        format!("Could not instantiate reference layout: {err}"),
-                                    );
-                                    return;
-                                }
-                            }
+                            self.instantiate_reference_snapshot(item.key(), snapshot);
+                            return;
                         }
                         Err(_) => {
                             // Fall back cleanly to standalone placement below.
@@ -882,6 +856,56 @@ impl App {
             }
             Action::Favourite(key) => self.sources.toggle_favourite(key),
             Action::ManageSources => self.sources.open_card(),
+        }
+    }
+
+    pub(super) fn instantiate_reference_snapshot(
+        &mut self,
+        key: EntryKey,
+        snapshot: sparksmith_core::schematic::blocks::LibraryBlockSnapshot,
+    ) {
+        let sheet = self.engine.project().sheets.first();
+        let pt = self.schematic.place_point();
+        let offset_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(pt)
+            .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
+        let op = sparksmith_core::Operation::Block(
+            sparksmith_core::instances::blocks::BlockCommand::InstantiateSnapshot {
+                snapshot: Box::new(snapshot),
+                sheet,
+                offset_nm,
+                board_offset_nm: None,
+                name: None,
+            },
+        );
+        let applied: Result<(), String> = if self.is_coop_room_active() {
+            if !self.project_sync.coop.is_editing_live() {
+                Err("Co-op Room is read-only or paused; reference layout was not placed.".into())
+            } else {
+                self.coop_apply_local_op(op)
+                    .map(|_| ())
+                    .map_err(|err| format!("Co-op edit refused: {err}"))
+            }
+        } else {
+            let rev = self.engine.revision();
+            self.engine
+                .apply(rev, op)
+                .map(|_| ())
+                .map_err(|err| format!("Could not instantiate reference layout: {err}"))
+        };
+        match applied {
+            Ok(()) => {
+                self.project_workspace.observe_active(&self.engine);
+                self.sources.used(key);
+                self.workspace = Workspace::Schematic;
+                self.say_with(
+                    Level::Ok,
+                    "Placed with datasheet reference layout",
+                    vec![ToastAction::Undo],
+                );
+            }
+            Err(err) => {
+                self.say(Level::Error, err);
+            }
         }
     }
 }

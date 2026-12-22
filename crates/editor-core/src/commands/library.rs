@@ -1511,6 +1511,16 @@ pub(crate) fn apply_library(
             super::body::replace_body(document, *request, None, evaluator)
         }
         LibraryCommand::Compact {} => {
+            if document
+                .project
+                .container_state()
+                .is_some_and(crate::model::ContainerState::is_multi_board)
+            {
+                return Err(Error::Invalid(
+                    "library.compact is not supported on multi-board projects yet because sibling boards share the library."
+                        .into(),
+                ));
+            }
             let report =
                 crate::model::compact(Arc::make_mut(&mut document.project), &document.drafts);
             Ok(Outcome::LibraryCompacted { report })
@@ -1868,5 +1878,139 @@ mod manufacturer_tests {
         assert!(!manufacturers_compatible("Microchip", "STMicroelectronics"));
         assert!(!manufacturers_compatible("Espressif", ""));
         assert!(!manufacturers_compatible("---", "Espressif"));
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use crate::commands::{LibraryCommand, Outcome};
+    use crate::diagnostics::{Error, Result};
+    use crate::fields::QuantityKind;
+    use crate::library::{Definition, DefinitionMeta};
+    use crate::model::{BoardManifestEntry, ContainerState, ProjectKind};
+    use crate::quantity::{UnitOfMeasure, UnitSet};
+    use crate::{Engine, Operation};
+    use std::collections::BTreeMap;
+
+    fn add_unused_quantity_kind(engine: &mut Engine, name: &str) -> Result<crate::ids::DefinitionId> {
+        let draft_ids: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
+        for id in draft_ids {
+            engine.apply(
+                engine.revision(),
+                Operation::Library(LibraryCommand::DiscardDraft { id }),
+            )?;
+        }
+        let unused_qk = match engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                definition: Definition::QuantityKind(QuantityKind {
+                    units: UnitSet {
+                        dimension: [0, 0, -1, 0, 0, 0, 0],
+                        units: vec![UnitOfMeasure {
+                            symbol: "Hz".into(),
+                            aliases: Vec::new(),
+                            scale: 1.0,
+                            offset: None,
+                            si_prefixes: true,
+                        }],
+                    },
+                    default_unit: "Hz".into(),
+                }),
+            }),
+        )? {
+            Outcome::DraftCreated { id } => id,
+            other => return Err(Error::Invalid(format!("expected DraftCreated: {other:?}"))),
+        };
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![unused_qk],
+                close: true,
+            }),
+        )?;
+        Ok(unused_qk)
+    }
+
+    #[test]
+    fn library_compact_refuses_multi_board_container_and_preserves_sibling_parts() -> Result<()> {
+        let mut engine = Engine::demo()?;
+        let sibling_only = add_unused_quantity_kind(&mut engine, "SiblingBoardKind")?;
+        engine.set_container_state(Some(ContainerState {
+            active_board_id: "main".into(),
+            active_board_path: "boards/main".into(),
+            kind: ProjectKind::Project,
+            min_reader_version: 2,
+            required_features: Vec::new(),
+            boards: vec![
+                BoardManifestEntry {
+                    id: "main".into(),
+                    name: "Main".into(),
+                    path: "boards/main".into(),
+                },
+                BoardManifestEntry {
+                    id: "sensor".into(),
+                    name: "Sensor".into(),
+                    path: "boards/sensor".into(),
+                },
+            ],
+            assemblies: Vec::new(),
+            mechanical: Vec::new(),
+            extensions: BTreeMap::new(),
+            preserved_entries: BTreeMap::new(),
+        }));
+        let rev_before = engine.revision();
+        let err = engine
+            .apply(
+                engine.revision(),
+                Operation::Library(LibraryCommand::Compact {}),
+            )
+            .err()
+            .ok_or_else(|| Error::Invalid("expected compact to fail on multi-board".into()))?;
+        assert!(
+            matches!(err, Error::Invalid(ref msg) if msg.contains("multi-board")),
+            "expected Invalid multi-board error, got {err:?}"
+        );
+        assert_eq!(engine.revision(), rev_before);
+        assert!(
+            engine
+                .project()
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == sibling_only),
+            "sibling-board library definition must remain intact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn library_compact_still_prunes_unreferenced_definitions_on_single_board() -> Result<()> {
+        let mut engine = Engine::demo()?;
+        let unused_qk = add_unused_quantity_kind(&mut engine, "SingleBoardUnused")?;
+        let report = match engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Compact {}),
+        )? {
+            Outcome::LibraryCompacted { report } => report,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "expected LibraryCompacted: {other:?}"
+                )));
+            }
+        };
+        assert_eq!(report.removed_revisions, 1);
+        assert!(
+            !engine
+                .project()
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == unused_qk)
+        );
+        Ok(())
     }
 }
