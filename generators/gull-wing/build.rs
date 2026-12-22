@@ -7,10 +7,13 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// The part files, by file stem; each becomes `<STEM>` in upper case.
-const PARTS: [&str; 3] = [
+const PARTS: [&str; 6] = [
     "gull-wing-four-sided",
+    "gull-wing-four-sided-ep",
     "gull-wing-two-sided",
     "gull-wing-two-sided-bevel",
+    "gull-wing-two-sided-bevel-ep",
+    "gull-wing-two-sided-ep",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

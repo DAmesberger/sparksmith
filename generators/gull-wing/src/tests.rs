@@ -270,7 +270,14 @@ fn every_preset_names_its_part_file_with_every_dimension() -> Result<(), String>
 fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     for (stem, hash) in [
         ("gull-wing-two-sided", parts::GULL_WING_TWO_SIDED),
+        ("gull-wing-two-sided-bevel", parts::GULL_WING_TWO_SIDED_BEVEL),
         ("gull-wing-four-sided", parts::GULL_WING_FOUR_SIDED),
+        ("gull-wing-two-sided-ep", parts::GULL_WING_TWO_SIDED_EP),
+        (
+            "gull-wing-two-sided-bevel-ep",
+            parts::GULL_WING_TWO_SIDED_BEVEL_EP,
+        ),
+        ("gull-wing-four-sided-ep", parts::GULL_WING_FOUR_SIDED_EP),
     ] {
         let path = format!("{}/parts/{stem}.solidcraft", env!("CARGO_MANIFEST_DIR"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -659,6 +666,144 @@ fn gull_wing_span_max_preserves_worst_case_lateral_clearance_and_courtyard()
     assert!(
         GullWing::generate(&request(Scope::Package, &bad_two)).is_err(),
         "expected span_x_max refusal on two-sided package"
+    );
+    Ok(())
+}
+
+/// C1 (`0860` DRV8874PWPR HTSSOP-16 PowerPAD + `2.46 x 3.55 mm` exposed pad):
+/// Builds pad 17 with segmented solder-paste windows, zero pad/EP overlap, and
+/// a 3D exposed-pad part file while refusing an EP that overlaps gull-wing leads.
+#[test]
+fn c1_gull_wing_exposed_thermal_pad_drv8874pwpr_and_overlap_refusal() -> Result<(), Vec<Problem>> {
+    let drv8874_base = vec![
+        ("sides".into(), ParamValue::Text("two".into())),
+        kv("leads", 8),
+        kv("leads_short", 0),
+        kv("pitch", 650_000),
+        kv("body_length", 5_000_000),
+        kv("body_width", 4_400_000),
+        kv("body_height", 900_000),
+        kv("standoff", 100_000),
+        kv("overall_height_max", 1_200_000),
+        kv("span", 6_400_000),
+        kv("lead_width", 245_000),
+        kv("lead_thickness", 150_000),
+        kv("foot_length", 600_000),
+        kv("land_width", 450_000),
+        kv("land_length", 1_500_000),
+        kv("land_row_span", 5_800_000),
+    ];
+
+    let mut with_ep = drv8874_base.clone();
+    with_ep.push(kv("ep_length", 3_550_000));
+    with_ep.push(kv("ep_width", 2_460_000));
+
+    let g = GullWing::generate(&request(Scope::Component, &with_ep))?;
+    assert_eq!(g.footprint.pads.len(), 17);
+    assert_eq!(g.package.terminals.len(), 17);
+    assert_eq!(g.package.geometry.leads.len(), 17);
+    assert_eq!(g.binding.len(), 17);
+    assert_eq!(
+        g.component.as_ref().map(|c| c.terminals.len()),
+        Some(17)
+    );
+
+    let ep = g
+        .footprint
+        .pads
+        .last()
+        .ok_or_else(|| vec![problem("test", "ep", "missing ep pad".into())])?;
+    assert_eq!(ep.key, "17");
+    assert_eq!(ep.terminal, "17");
+    assert_eq!(ep.at, [0, 0]);
+    assert_eq!(
+        ep.shape,
+        PadShape::Rect {
+            size: [3_550_000, 2_460_000]
+        }
+    );
+
+    // Segmented paste windows (not a 100% paste blob), strictly inside the EP land.
+    let Opening::Windows(windows) = &ep.paste else {
+        return Err(vec![problem(
+            "test",
+            "ep_paste",
+            format!("expected segmented paste windows, got {:?}", ep.paste),
+        )]);
+    };
+    assert!(
+        windows.len() >= 4,
+        "large 3.55 x 2.46 mm EP must be segmented into multiple paste windows, got {}",
+        windows.len()
+    );
+    let mut paste_area: i128 = 0;
+    for w in windows {
+        let v1::Window::Rect { min, max, .. } = w else {
+            return Err(vec![problem("test", "ep_paste", "expected rect window".into())]);
+        };
+        assert!(min[0] > -1_775_000 && max[0] < 1_775_000, "window x out of EP: {w:?}");
+        assert!(min[1] > -1_230_000 && max[1] < 1_230_000, "window y out of EP: {w:?}");
+        assert!(max[0] > min[0] && max[1] > min[1]);
+        paste_area += i128::from(max[0] - min[0]) * i128::from(max[1] - min[1]);
+    }
+    let ep_area = i128::from(3_550_000) * i128::from(2_460_000);
+    let coverage_pct = (paste_area * 100) / ep_area;
+    assert!(
+        (50..=70).contains(&coverage_pct),
+        "expected ~60% paste coverage, got {coverage_pct}%"
+    );
+
+    // Zero pad/EP overlap.
+    let ep_box = land::pad_box(ep);
+    for lead_pad in g.footprint.pads.iter().take(16) {
+        let b = land::pad_box(lead_pad);
+        let separated = b.max[0] < ep_box.min[0]
+            || ep_box.max[0] < b.min[0]
+            || b.max[1] < ep_box.min[1]
+            || ep_box.max[1] < b.min[1];
+        assert!(
+            separated,
+            "lead pad {} ({b:?}) overlaps EP ({ep_box:?})",
+            lead_pad.key
+        );
+    }
+
+    // 3D model selects an EP part file with positive underside metal plate dimensions.
+    let Some(v1::Model::PartFile { asset, values }) = &g.model else {
+        return Err(vec![problem("test", "model", "missing 3D model".into())]);
+    };
+    assert_ne!(
+        asset,
+        parts::GULL_WING_TWO_SIDED,
+        "EP package must select an EP 3D part file"
+    );
+    assert!(
+        matches!(values.get("ep_body_length"), Some(ParamValue::Int(v)) if *v > 0 && *v <= 3_550_000),
+        "missing/invalid ep_body_length: {values:?}"
+    );
+    assert!(
+        matches!(values.get("ep_body_width"), Some(ParamValue::Int(v)) if *v > 0 && *v <= 2_460_000),
+        "missing/invalid ep_body_width: {values:?}"
+    );
+
+    // Negative control 1: EP overlapping gull-wing inner lands (inner span 4.30 mm) is refused.
+    let mut overlap = drv8874_base.clone();
+    overlap.push(kv("ep_length", 3_550_000));
+    overlap.push(kv("ep_width", 4_500_000));
+    let err = GullWing::generate(&request(Scope::Package, &overlap))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|p| p.code == "param.inconsistent"),
+        "expected EP overlap refusal, got {err:?}"
+    );
+
+    // Negative control 2: setting only ep_width without ep_length is refused.
+    let mut half = drv8874_base;
+    half.push(kv("ep_width", 2_460_000));
+    assert!(
+        GullWing::generate(&request(Scope::Package, &half)).is_err(),
+        "ep_width without ep_length must be refused"
     );
     Ok(())
 }

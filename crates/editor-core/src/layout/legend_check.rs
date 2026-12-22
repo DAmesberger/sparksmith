@@ -84,11 +84,8 @@ pub fn silk_over_pads(project: &Project) -> SilkOverPads {
     let rules = project.rules.effective();
     let mut openings: Vec<MaskOpening> = Vec::new();
     for pad in placed_pads(project) {
-        let Some(by) = pad.mask_expansion(rules.mask.expansion_nm.to_mm_f64()) else {
-            continue;
-        };
         let owner = (pad.instance, pad.pad.id);
-        for piece in pad.pad.shape.offset_pieces(by, CHORD_MM) {
+        for piece in pad.mask_pieces(rules.mask.expansion_nm.to_mm_f64(), CHORD_MM) {
             let ring = piece
                 .outer
                 .transformed(&pad.pad_transform())

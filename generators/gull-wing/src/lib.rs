@@ -47,7 +47,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// and separate nominal `envelope_nm` vs worst-case `max_envelope_nm`.
 /// 9: distinct `span_max` / `span_x_max` for worst-case tip-to-tip clearance
 /// and courtyard sizing while keeping nominal 3D models and `envelope_nm`.
-const VERSION: u32 = 9;
+/// 10: optional exposed thermal pad (`ep_length`, `ep_width`, `ep_body_length`,
+/// `ep_body_width`, `ep_paste_percent`, `ep_terminal`) for PowerPAD/HTSSOP/HTQFP.
+const VERSION: u32 = 10;
 
 /// Most leads on one side: the part files' lead looks are named up to
 /// this count, and four sides of it are the core's 512 leads of a form.
@@ -288,6 +290,72 @@ fn description_with(presets: Vec<Preset>) -> Description {
         "Four sides only: maximum tip-to-tip lead span across x from the drawing's tolerance; 0 uses span_x. The maximum clearance envelope and courtyard enclose this."
             .into(),
     );
+    let mut ep_length =
+        length("ep_length", "Exposed pad length (x)", 0, 0, "exposed pad").advanced();
+    ep_length.help = Some(
+        "Exposed thermal pad PCB land length along x (e.g. HTSSOP PowerPAD); 0 for no exposed pad."
+            .into(),
+    );
+    let mut ep_width =
+        length("ep_width", "Exposed pad width (y)", 0, 0, "exposed pad").advanced();
+    ep_width.help = Some(
+        "Exposed thermal pad PCB land width along y (must clear the gull-wing inner lands); 0 for no exposed pad."
+            .into(),
+    );
+    let mut ep_body_length = length(
+        "ep_body_length",
+        "3D exposed plate length (x)",
+        0,
+        0,
+        "exposed pad",
+    )
+    .advanced();
+    ep_body_length.help = Some(
+        "Optional 3D metal thermal plate length along x on the package underside; 0 defaults to ep_length clamped inside the body."
+            .into(),
+    );
+    let mut ep_body_width = length(
+        "ep_body_width",
+        "3D exposed plate width (y)",
+        0,
+        0,
+        "exposed pad",
+    )
+    .advanced();
+    ep_body_width.help = Some(
+        "Optional 3D metal thermal plate width along y on the package underside; 0 defaults to ep_width clamped inside the body."
+            .into(),
+    );
+    let ep_paste_percent = Param {
+        key: "ep_paste_percent".into(),
+        label: "Exposed pad paste coverage (%)".into(),
+        help: Some(
+            "Target solder-paste coverage on the exposed pad as a segmented window grid (1–99%), 100 for a single full opening, or 0 for no paste."
+                .into(),
+        ),
+        ty: ParamType::Count {
+            min: 0,
+            max: 100,
+            step: Some(5),
+        },
+        default: ParamValue::Int(60),
+        group: Some("exposed pad".into()),
+        ..Param::BLANK
+    }
+    .advanced();
+    let ep_terminal = Param {
+        key: "ep_terminal".into(),
+        label: "Exposed pad terminal number".into(),
+        help: Some(
+            "Terminal designation for the exposed thermal pad (e.g. \"17\" or \"EP\"); empty defaults to pins + 1."
+                .into(),
+        ),
+        ty: ParamType::Text { max_chars: 16 },
+        default: ParamValue::Text(String::new()),
+        group: Some("exposed pad".into()),
+        ..Param::BLANK
+    }
+    .advanced();
     let mut params = vec![
         land::mask_expansion_param(include!("../../standalone-mask-expansion-nm.json")),
         sides,
@@ -370,6 +438,12 @@ fn description_with(presets: Vec<Preset>) -> Description {
         land_row_span,
         land_inner_span,
         land_outer_span,
+        ep_length,
+        ep_width,
+        ep_body_length,
+        ep_body_width,
+        ep_paste_percent,
+        ep_terminal,
         Param {
             key: "pin1_bevel".into(),
             label: "Bevelled pin-1 edge".into(),
@@ -468,6 +542,16 @@ struct Dims {
     land_outer_span: i64,
     /// The pin-1 row's top edge bevelled (two sides).
     bevel: bool,
+    /// Optional exposed thermal pad PCB land size (0: disabled).
+    ep_length: i64,
+    ep_width: i64,
+    /// Optional 3D underside metal plate size (0: derive from ep_length/ep_width).
+    ep_body_length: i64,
+    ep_body_width: i64,
+    /// Target solder-paste coverage percent on the exposed pad (0..=100).
+    ep_paste_percent: i64,
+    /// Explicit exposed pad terminal designation (empty: `pins + 1`).
+    ep_terminal: String,
 }
 
 type Point2 = [i64; 2];
@@ -480,6 +564,45 @@ fn centred(i: i64, n: i64, pitch: i64) -> i64 {
 impl Dims {
     fn leads(&self) -> i64 {
         2 * (self.n + if self.four { self.m } else { 0 })
+    }
+
+    fn has_ep(&self) -> bool {
+        self.ep_length > 0 && self.ep_width > 0
+    }
+
+    fn ep_key(&self) -> Option<String> {
+        if !self.has_ep() {
+            return None;
+        }
+        let trimmed = self.ep_terminal.trim();
+        if trimmed.is_empty() {
+            Some((self.leads() + 1).to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Resolved 3D exposed thermal plate dimensions `[length_x, width_y]` inside
+    /// the drafted underside of the moulded body.
+    fn ep_body_size(&self) -> Option<[i64; 2]> {
+        if !self.has_ep() {
+            return None;
+        }
+        // Conservative underside inset clearing the 8° mould draft on each side.
+        let margin = div_round(self.body_height * 8, 100).unwrap_or(0) + 100_000;
+        let max_x = (self.body_length - 2 * margin).max(MIN_LENGTH_NM);
+        let max_y = (self.body_width - 2 * margin).max(MIN_LENGTH_NM);
+        let bx = if self.ep_body_length > 0 {
+            self.ep_body_length
+        } else {
+            self.ep_length.min(max_x)
+        };
+        let by = if self.ep_body_width > 0 {
+            self.ep_body_width
+        } else {
+            self.ep_width.min(max_y)
+        };
+        Some([bx, by])
     }
 
     /// The envelope's outline: the body, and across the lead rows the
@@ -591,6 +714,12 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         land_inner_span: args.int("land_inner_span").map_err(one)?,
         land_outer_span: args.int("land_outer_span").map_err(one)?,
         bevel: args.flag("pin1_bevel").map_err(one)?,
+        ep_length: args.int("ep_length").map_err(one)?,
+        ep_width: args.int("ep_width").map_err(one)?,
+        ep_body_length: args.int("ep_body_length").map_err(one)?,
+        ep_body_width: args.int("ep_body_width").map_err(one)?,
+        ep_paste_percent: args.int("ep_paste_percent").map_err(one)?,
+        ep_terminal: args.text("ep_terminal").map_err(one)?.to_string(),
     };
     let mut problems = Vec::new();
     let mut rule = |ok: bool, field: &str, message: String| {
@@ -803,6 +932,69 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
             ),
         );
     }
+    let any_ep = d.ep_length > 0 || d.ep_width > 0;
+    if !any_ep {
+        rule(
+            d.ep_body_length == 0,
+            "ep_body_length",
+            "ep_body_length requires ep_length and ep_width > 0.".into(),
+        );
+        rule(
+            d.ep_body_width == 0,
+            "ep_body_width",
+            "ep_body_width requires ep_length and ep_width > 0.".into(),
+        );
+        rule(
+            d.ep_terminal.trim().is_empty(),
+            "ep_terminal",
+            "ep_terminal requires ep_length and ep_width > 0.".into(),
+        );
+    } else {
+        rule(
+            d.ep_length >= MIN_LENGTH_NM,
+            "ep_length",
+            "Exposed pad requires both ep_length and ep_width >= 0.01 mm.".into(),
+        );
+        rule(
+            d.ep_width >= MIN_LENGTH_NM,
+            "ep_width",
+            "Exposed pad requires both ep_length and ep_width >= 0.01 mm.".into(),
+        );
+        rule(
+            d.ep_body_length == 0
+                || (d.ep_body_length >= MIN_LENGTH_NM && d.ep_body_length < d.body_length),
+            "ep_body_length",
+            format!(
+                "3D exposed plate length {} mm must be smaller than body length {} mm.",
+                mm(d.ep_body_length),
+                mm(d.body_length)
+            ),
+        );
+        rule(
+            d.ep_body_width == 0
+                || (d.ep_body_width >= MIN_LENGTH_NM && d.ep_body_width < d.body_width),
+            "ep_body_width",
+            format!(
+                "3D exposed plate width {} mm must be smaller than body width {} mm.",
+                mm(d.ep_body_width),
+                mm(d.body_width)
+            ),
+        );
+        let ep_term = d.ep_terminal.trim();
+        if !ep_term.is_empty() {
+            let collides = ep_term
+                .parse::<i64>()
+                .is_ok_and(|k| (1..=d.leads()).contains(&k));
+            rule(
+                !ep_term.chars().any(char::is_control) && !collides,
+                "ep_terminal",
+                format!(
+                    "Exposed pad terminal \"{ep_term}\" must be printable and distinct from lead numbers 1..={}.",
+                    d.leads()
+                ),
+            );
+        }
+    }
     if problems.is_empty() {
         Ok(d)
     } else {
@@ -876,11 +1068,74 @@ fn pads(d: &Dims) -> Vec<Pad> {
         .collect()
 }
 
+/// Integer square root of `n` (pure integer, deterministic for WASM).
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Solder-paste opening for an exposed thermal pad: segmented window grid for
+/// `1..=99`%, full opening for `100`%, or no paste for `0`%.
+fn ep_paste_opening(ep_length: i64, ep_width: i64, percent: i64) -> Opening {
+    if percent <= 0 {
+        return Opening::None;
+    }
+    if percent >= 100 {
+        return Opening::Default;
+    }
+    const TARGET_CELL_NM: i64 = 1_500_000;
+    let mut cols = ((ep_length + TARGET_CELL_NM - 1) / TARGET_CELL_NM).clamp(1, 8);
+    let mut rows = ((ep_width + TARGET_CELL_NM - 1) / TARGET_CELL_NM).clamp(1, 8);
+    if cols == 1 && rows == 1 && ep_length.max(ep_width) >= TARGET_CELL_NM {
+        if ep_length >= ep_width {
+            cols = 2;
+        } else {
+            rows = 2;
+        }
+    }
+    let pct_u128 = u128::try_from(percent).unwrap_or(60);
+    let scale_ppm = i64::try_from(isqrt_u128(pct_u128 * 10_000_000_000)).unwrap_or(774_596);
+    let cell_w = ep_length / cols;
+    let cell_h = ep_width / rows;
+    let max_w = (cell_w - 2 * UM).max(MIN_LENGTH_NM);
+    let max_h = (cell_h - 2 * UM).max(MIN_LENGTH_NM);
+    let win_w = div_round(cell_w * scale_ppm, 1_000_000)
+        .unwrap_or(max_w)
+        .clamp(MIN_LENGTH_NM, max_w);
+    let win_h = div_round(cell_h * scale_ppm, 1_000_000)
+        .unwrap_or(max_h)
+        .clamp(MIN_LENGTH_NM, max_h);
+    let hw = win_w / 2;
+    let hh = win_h / 2;
+    let mut windows = Vec::with_capacity(usize::try_from(cols * rows).unwrap_or(1));
+    for r in 0..rows {
+        let cy = centred(r, rows, cell_h);
+        for c in 0..cols {
+            let cx = centred(c, cols, cell_w);
+            windows.push(v1::Window::Rect {
+                min: [cx - hw, cy - hh],
+                max: [cx + hw, cy + hh],
+                radius_nm: 0,
+            });
+        }
+    }
+    Opening::Windows(windows)
+}
+
 /// A rectangle with the first half of the pins down its left side and the
 /// rest up its right side, on the symbol grid, the designator above and
 /// the name below (the host's IC box). Pin names of at most three
 /// characters (512 leads) always fit its four-module width.
-fn symbol(pins: i64) -> Symbol {
+fn symbol(keys: &[String]) -> Symbol {
+    let pins = i64::try_from(keys.len()).unwrap_or(0);
     let module = draw::MODULE_NM;
     let left = (pins + 1) / 2;
     let rows = left.max(1);
@@ -895,14 +1150,15 @@ fn symbol(pins: i64) -> Symbol {
         Fill::Body,
     );
     d.labels(top + module, top - rows * module);
-    for k in 0..pins {
+    for (idx, key) in keys.iter().enumerate() {
+        let k = i64::try_from(idx).unwrap_or(0);
         let (at, rot_mdeg) = if k < left {
             ([-3 * module, top - k * module], RIGHT)
         } else {
             ([3 * module, top - (pins - 1 - k) * module], LEFT)
         };
         d.pins.push(SymbolPin {
-            terminal: (k + 1).to_string(),
+            terminal: key.clone(),
             at,
             length_nm: module,
             rot_mdeg,
@@ -945,15 +1201,20 @@ fn model(d: &Dims) -> v1::Model {
         set("leads_short", d.m);
         set("span_x", d.span_x);
     }
+    if let Some([ep_bx, ep_by]) = d.ep_body_size() {
+        set("ep_body_length", ep_bx);
+        set("ep_body_width", ep_by);
+    }
+    let asset = match (d.four, d.bevel, d.has_ep()) {
+        (true, _, false) => parts::GULL_WING_FOUR_SIDED,
+        (true, _, true) => parts::GULL_WING_FOUR_SIDED_EP,
+        (false, true, false) => parts::GULL_WING_TWO_SIDED_BEVEL,
+        (false, true, true) => parts::GULL_WING_TWO_SIDED_BEVEL_EP,
+        (false, false, false) => parts::GULL_WING_TWO_SIDED,
+        (false, false, true) => parts::GULL_WING_TWO_SIDED_EP,
+    };
     v1::Model::PartFile {
-        asset: if d.four {
-            parts::GULL_WING_FOUR_SIDED
-        } else if d.bevel {
-            parts::GULL_WING_TWO_SIDED_BEVEL
-        } else {
-            parts::GULL_WING_TWO_SIDED
-        }
-        .into(),
+        asset: asset.into(),
         values,
     }
 }
@@ -961,14 +1222,19 @@ fn model(d: &Dims) -> v1::Model {
 /// The part's name, e.g. "SO-8 1.27 mm, 4.9 × 3.9 mm body" or "QFP-64
 /// 0.5 mm, 10.0 × 10.0 mm body".
 fn name(d: &Dims) -> String {
-    format!(
+    let base = format!(
         "{}-{} {} mm, {} × {} mm body",
         if d.four { "QFP" } else { "SO" },
         d.leads(),
         mm(d.pitch),
         mm(d.body_length),
         mm(d.body_width)
-    )
+    );
+    if d.has_ep() {
+        format!("{base}, EP {} × {} mm", mm(d.ep_length), mm(d.ep_width))
+    } else {
+        base
+    }
 }
 
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
@@ -976,7 +1242,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let args = checked(&description, &request.params)?;
     let mask_expansion = args.int(v1::BOARD_MASK_EXPANSION).map_err(|p| vec![p])?;
     let d = dims(&args)?;
-    let pads = pads(&d);
+    let mut pads = pads(&d);
     if let Some(target_span) = d.explicit_row_span() {
         for (pad, (_, short_side)) in pads.iter().zip(d.feet()) {
             let actual_span = if short_side {
@@ -1003,6 +1269,44 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
                 )]);
             }
         }
+    }
+    if let Some(ep_key) = d.ep_key() {
+        let ep_box = Box2::centred([0, 0], [d.ep_length, d.ep_width]);
+        for (pad, (_, short_side)) in pads.iter().zip(d.feet()) {
+            let b = land::pad_box(pad);
+            let overlaps = ep_box.min[0] <= b.max[0]
+                && b.min[0] <= ep_box.max[0]
+                && ep_box.min[1] <= b.max[1]
+                && b.min[1] <= ep_box.max[1];
+            if overlaps {
+                let field = if short_side { "ep_length" } else { "ep_width" };
+                return Err(vec![problem(
+                    "param.inconsistent",
+                    field,
+                    format!(
+                        "Exposed pad {} × {} mm overlaps gull-wing lead pad {}.",
+                        mm(d.ep_length),
+                        mm(d.ep_width),
+                        pad.key
+                    ),
+                )]);
+            }
+        }
+        pads.push(Pad {
+            terminal: ep_key.clone(),
+            key: ep_key,
+            shape: PadShape::Rect {
+                size: [d.ep_length, d.ep_width],
+            },
+            at: [0, 0],
+            rot_mdeg: 0,
+            side: Side::Top,
+            hole: None,
+            mask: Opening::Default,
+            paste: ep_paste_opening(d.ep_length, d.ep_width, d.ep_paste_percent),
+            number: None,
+            kind: None,
+        });
     }
     let outline = d.outline();
     let courtyard = land::courtyard(&pads, Some(d.courtyard_outline())).unwrap_or_default();
@@ -1034,7 +1338,10 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             fill: Fill::Solid,
         });
     }
-    let keys: Vec<String> = (1..=d.leads()).map(|k| k.to_string()).collect();
+    let mut keys: Vec<String> = (1..=d.leads()).map(|k| k.to_string()).collect();
+    if let Some(ep_key) = d.ep_key() {
+        keys.push(ep_key);
+    }
     let size = outline.size();
     let max_size = d.courtyard_outline().size();
     let nominal_envelope = [size[0], size[1], d.standoff + d.body_height];
@@ -1090,7 +1397,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             name: name(&d),
             fields: Vec::new(),
         }),
-        symbol: component_part.then(|| symbol(d.leads())),
+        symbol: component_part.then(|| symbol(&keys)),
         package,
         footprint,
         binding: if component_part {

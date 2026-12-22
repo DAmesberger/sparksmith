@@ -54,8 +54,8 @@ pub use footprint::lands;
 pub use footprint::{
     ApertureId, CHECK_CHORD_MM, CornerMask, Datum, FiducialRole, FootprintDefinition,
     FootprintKeepout, Hole, HoleShape, KeepoutScope, MASK_EXPANSION_NM, MAX_FOOTPRINT_KEEPOUTS,
-    MAX_OUTLINE_SEGMENTS, MAX_PAD_VIAS, MAX_PASTE_WINDOWS, MIN_MASK_WEB_MM,
-    MIN_SILK_TEXT_HEIGHT_MM, MIN_SILK_WIDTH_MM, MaskRule, OffsetPiece, Outline,
+    MAX_MASK_WINDOWS, MAX_OUTLINE_SEGMENTS, MAX_PAD_VIAS, MAX_PASTE_WINDOWS, MIN_MASK_WEB_MM,
+    MIN_SILK_TEXT_HEIGHT_MM, MIN_SILK_WIDTH_MM, MaskRule, MaskWindow, OffsetPiece, Outline,
     PAD_ARC_TOLERANCE_MM, Pad, PadCopper, PadDefaults, PadDefaultsParams, PadKind, PadShape,
     PadSide, PadVia, PasteRule, PasteWindow, Segment, TerminalRule, bulge_arc, offset_polygon,
 };

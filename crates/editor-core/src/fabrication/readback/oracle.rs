@@ -1082,13 +1082,25 @@ pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
             pad.pad.kind,
             PadKind::PlatedThrough | PadKind::NonPlatedHole
         ) || pad.layer == side;
-        let by = match pad.pad.mask {
-            MaskRule::Inherit => rule,
-            MaskRule::Tented => continue,
-            MaskRule::Expansion(e) => e.to_mm_f64(),
-        };
-        if here {
-            out.push(Prim::new(land(&pad.pad.shape), pad.frame, by, &pad.name));
+        if !here {
+            continue;
+        }
+        match &pad.pad.mask {
+            MaskRule::Inherit => out.push(Prim::new(land(&pad.pad.shape), pad.frame, rule, &pad.name)),
+            MaskRule::Tented => {}
+            MaskRule::Expansion(e) => out.push(Prim::new(
+                land(&pad.pad.shape),
+                pad.frame,
+                e.to_mm_f64(),
+                &pad.name,
+            )),
+            MaskRule::Windows(windows) => {
+                for w in windows {
+                    if let Ok(area) = window(&w.shape) {
+                        out.push(Prim::new(area, pad.frame, 0.0, &pad.name));
+                    }
+                }
+            }
         }
     }
     let stack = project.stackup.layers();

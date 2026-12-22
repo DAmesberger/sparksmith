@@ -170,10 +170,7 @@ fn solve_side(
         if !pad.pad.kind.through_hole() && pad.layer != side {
             continue;
         }
-        let Some(by) = pad.mask_expansion(rules.mask.expansion_nm.to_mm_f64()) else {
-            continue;
-        };
-        for piece in pad.pad.shape.offset_pieces(by, CHORD_MM) {
+        for piece in pad.mask_pieces(rules.mask.expansion_nm.to_mm_f64(), CHORD_MM) {
             let ring = piece
                 .outer
                 .transformed(&pad.pad_transform())

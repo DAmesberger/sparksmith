@@ -68,6 +68,7 @@ enum MaskChoice {
     Inherit,
     Tented,
     Expansion,
+    Windows,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,10 +287,11 @@ impl PartEditor {
 
 /// A pad's openings in one line: "inherits" or its own rules.
 fn openings_summary(pad: &Pad, defaults: &sparksmith_core::library::PadDefaults) -> String {
-    let mask = match pad.mask {
+    let mask = match &pad.mask {
         MaskRule::Inherit => signed_mm(defaults.mask_expansion_mm(), '+'),
         MaskRule::Tented => "tented".to_owned(),
         MaskRule::Expansion(e) => signed_mm(e.to_mm_f64(), '+'),
+        MaskRule::Windows(w) => format!("{} windows", w.len()),
     };
     let paste = match &pad.paste {
         PasteRule::Inherit if pad.hole.is_some() || pad.kind == PadKind::Fiducial => {
@@ -540,7 +542,7 @@ fn signed_mm(value: f64, sign: char) -> String {
 }
 
 fn opening_rows(ui: &mut Ui, pad: &mut Pad, defaults: &sparksmith_core::library::PadDefaults) {
-    let masks = [
+    let mut masks = vec![
         (
             MaskChoice::Inherit,
             format!("Default ({})", signed_mm(defaults.mask_expansion_mm(), '+')),
@@ -548,21 +550,30 @@ fn opening_rows(ui: &mut Ui, pad: &mut Pad, defaults: &sparksmith_core::library:
         (MaskChoice::Tented, "Tented".to_owned()),
         (MaskChoice::Expansion, "Expansion".to_owned()),
     ];
-    let current = match pad.mask {
+    let current = match &pad.mask {
         MaskRule::Inherit => MaskChoice::Inherit,
         MaskRule::Tented => MaskChoice::Tented,
         MaskRule::Expansion(_) => MaskChoice::Expansion,
+        MaskRule::Windows(_) => MaskChoice::Windows,
     };
+    if current == MaskChoice::Windows {
+        masks.push((MaskChoice::Windows, "Windows".to_owned()));
+    }
     let mut choice = current;
     if kit::choice_row(ui, "Mask", &mut choice, &masks) && choice != current {
         pad.mask = match choice {
             MaskChoice::Inherit => MaskRule::Inherit,
             MaskChoice::Tented => MaskRule::Tented,
             MaskChoice::Expansion => MaskRule::Expansion(defaults.mask_expansion_nm),
+            MaskChoice::Windows => pad.mask.clone(),
         };
     }
-    if let MaskRule::Expansion(e) = &mut pad.mask {
-        nm_row(ui, "Expansion", e, OPENING);
+    match &mut pad.mask {
+        MaskRule::Expansion(e) => {
+            nm_row(ui, "Expansion", e, OPENING);
+        }
+        MaskRule::Windows(w) => kit::value_row(ui, "Windows", &w.len().to_string()),
+        _ => {}
     }
     let mut pastes = vec![
         (

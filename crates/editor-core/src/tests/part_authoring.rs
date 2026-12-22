@@ -88,6 +88,9 @@ fn pad_row(number: &str, at: [f64; 2], terminal: &str) -> PadRow {
         drill: None,
         terminal: Some(terminal.into()),
         mechanical: false,
+        mask: None,
+        mask_expansion_mm: None,
+        mask_windows: None,
     }
 }
 

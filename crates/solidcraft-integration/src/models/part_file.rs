@@ -317,13 +317,52 @@ pub fn material_of(appearance: &str) -> Option<MaterialId> {
     serde_json::from_value(serde_json::Value::String(key)).ok()
 }
 
+/// Whether `name` explicitly names a mechanical board-retention feature
+/// (locating peg, snap-in clip, mounting boss, or alignment post) that
+/// legitimately extends below the `z = 0` seating plane into a board hole.
+pub fn is_retention_feature_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "peg"
+                | "pegs"
+                | "clip"
+                | "clips"
+                | "boss"
+                | "bosses"
+                | "post"
+                | "posts"
+                | "locating"
+                | "snap"
+                | "snaps"
+        )
+    });
+    let has_pin_loc = tokens.windows(2).any(|w| w[0] == "pin" && w[1] == "loc");
+    has_token || has_pin_loc
+}
+
 /// The bottom of the part as it sits on the board: the lowest body, a
-/// lead counting from the seating plane at the lowest, since a lead (a
-/// body of a lead material) may reach below it, as a through-hole post or
-/// wire does. `None` without bodies.
+/// lead counting from the seating plane at the lowest (since a lead of a
+/// lead material may reach below it, as a through-hole post or wire does),
+/// and explicitly named mechanical board-retention features (pegs, clips,
+/// bosses, locating posts) excluded from the seating-plane minimum provided
+/// at least one non-retention body exists. `None` without bodies.
 pub fn seated_bottom(bodies: &[PartBody]) -> Option<f64> {
-    bodies
+    if bodies.is_empty() {
+        return None;
+    }
+    let non_retention = bodies
         .iter()
+        .filter(|b| {
+            role_of(b.material) == BodyRole::Termination || !is_retention_feature_name(&b.name)
+        })
         .map(|b| {
             let bottom = b.bounds_mm[0][2];
             if role_of(b.material) == BodyRole::Termination {
@@ -332,7 +371,8 @@ pub fn seated_bottom(bodies: &[PartBody]) -> Option<f64> {
                 bottom
             }
         })
-        .reduce(f64::min)
+        .reduce(f64::min);
+    non_retention.or_else(|| bodies.iter().map(|b| b.bounds_mm[0][2]).reduce(f64::min))
 }
 
 /// A part-file body's role, from its material: a body plated or made in a

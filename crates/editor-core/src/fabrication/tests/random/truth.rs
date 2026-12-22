@@ -760,13 +760,31 @@ pub(super) fn mask(project: &Project, side: Layer) -> Vec<(Shape, f64)> {
             pad.pad.kind,
             PadKind::PlatedThrough | PadKind::NonPlatedHole
         );
-        let by = match pad.pad.mask {
-            MaskRule::Inherit => rule,
-            MaskRule::Tented => continue,
-            MaskRule::Expansion(e) => e.to_mm_f64(),
-        };
-        if through || pad.side == side {
-            out.push((pad.land, by));
+        if !(through || pad.side == side) {
+            continue;
+        }
+        match &pad.pad.mask {
+            MaskRule::Inherit => out.push((pad.land, rule)),
+            MaskRule::Tented => {}
+            MaskRule::Expansion(e) => out.push((pad.land, e.to_mm_f64())),
+            MaskRule::Windows(windows) => {
+                for window in windows {
+                    let ring = match &window.shape {
+                        ShapeNm::Circle { center, radius_nm } => {
+                            disc(center.to_mm_f64(), radius_nm.to_mm_f64())
+                        }
+                        ShapeNm::Rect { a, b, radius_nm } => {
+                            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+                            let middle = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                            let size = [(b[0] - a[0]).abs(), (b[1] - a[1]).abs()];
+                            let ring = boxed(size, radius_nm.to_mm_f64(), [true; 4]);
+                            Affine::shift(middle).all(&ring)
+                        }
+                        _ => continue,
+                    };
+                    out.push((Shape::new(vec![pad.to_board.all(&ring)]), 0.0));
+                }
+            }
         }
     }
     let stack = project.stackup.layers();

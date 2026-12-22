@@ -62,6 +62,9 @@ const MAX_PER_SIDE: i64 = 64;
 const LAND_WIDTH_EXTRA_NM: i64 = 50_000;
 /// …and this much longer.
 const LAND_LENGTH_EXTRA_NM: i64 = 400_000;
+/// Least copper-to-copper gap between adjacent perimeter lands when
+/// `mask_web == 0` (fine-pitch gang-mask opening): 0.10 mm.
+const MIN_GANG_COPPER_GAP_NM: i64 = 100_000;
 
 /// The pin-1 dot: a filled silkscreen circle of this radius beyond pad 1's
 /// −x edge, clear of its mask opening by the silkscreen clearance (as the
@@ -815,9 +818,14 @@ impl Dims {
     }
 
     /// The least copper gap between two lands: the mask web plus the
-    /// captured mask expansion on both sides.
+    /// captured mask expansion on both sides, or `MIN_GANG_COPPER_GAP_NM`
+    /// when `mask_web == 0` (an intentional fine-pitch gang-mask opening).
     fn copper_gap(&self) -> i64 {
-        (self.mask_web + 2 * self.mask_expansion).max(0)
+        if self.mask_web == 0 {
+            MIN_GANG_COPPER_GAP_NM
+        } else {
+            (self.mask_web + 2 * self.mask_expansion).max(0)
+        }
     }
 }
 
@@ -985,18 +993,42 @@ fn dims(args: &Args<'_>, estimate_lands: bool) -> Result<Dims, Vec<Problem>> {
             ),
         );
     }
-    if estimate_lands && d.land_width == 0 && tw < d.pitch && (d.n > 1 || d.m > 1) {
+    if d.land_width > 0 && (d.n > 1 || d.m > 1) {
         rule(
-            tw + d.copper_gap() <= d.pitch,
-            "mask_web",
+            d.land_width < d.pitch,
+            "land_width",
             format!(
-                "At {} mm pitch a {} mm terminal cannot keep a {} mm mask web with {} mm mask expansion per side. Give a verified land width or choose compatible mask rules.",
-                mm(d.pitch),
-                mm(tw),
-                mm(d.mask_web),
-                mm(d.mask_expansion)
+                "Lands {} mm wide touch at a pitch of {} mm.",
+                mm(d.land_width),
+                mm(d.pitch)
             ),
         );
+    }
+    if estimate_lands && d.land_width == 0 && tw < d.pitch && (d.n > 1 || d.m > 1) {
+        if d.mask_web == 0 {
+            rule(
+                tw + d.copper_gap() <= d.pitch,
+                "terminal_width",
+                format!(
+                    "At {} mm pitch a {} mm terminal leaves less than {} mm copper gap between lands under a gang mask. Give a verified land width or adjust terminal width.",
+                    mm(d.pitch),
+                    mm(tw),
+                    mm(MIN_GANG_COPPER_GAP_NM)
+                ),
+            );
+        } else {
+            rule(
+                tw + d.copper_gap() <= d.pitch,
+                "mask_web",
+                format!(
+                    "At {} mm pitch a {} mm terminal cannot keep a {} mm mask web with {} mm mask expansion per side. Give a verified land width or choose compatible mask rules.",
+                    mm(d.pitch),
+                    mm(tw),
+                    mm(d.mask_web),
+                    mm(d.mask_expansion)
+                ),
+            );
+        }
     }
     rule(
         d.body_length_max == 0 || d.body_length_max >= bl,
@@ -1817,6 +1849,7 @@ fn derive(params: &Params) -> Params {
         ux::int(params, "mask_web"),
         ux::int(params, v1::BOARD_MASK_EXPANSION),
     ) {
+        (Some(0), Some(0), Some(_)) => Some(MIN_GANG_COPPER_GAP_NM),
         (Some(0), Some(web), Some(expansion)) => {
             Some(web.saturating_add(expansion.saturating_mul(2)).max(0))
         }

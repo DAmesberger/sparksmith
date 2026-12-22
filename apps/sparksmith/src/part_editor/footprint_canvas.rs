@@ -294,7 +294,7 @@ impl PartEditor {
         }
         if layers.mask {
             for pad in &set.footprint.pads {
-                if let Some(mask) = pad.mask_opening(&defaults, chord) {
+                for mask in pad.mask_openings(&defaults, chord) {
                     symbol_view::paint_shape(&painter, view, &mask, Some(ink.mask), None);
                 }
             }

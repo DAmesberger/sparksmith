@@ -76,9 +76,20 @@ pub fn courtyard_from(
 /// reaches beyond it, by the clearance and by half the stroke. The generator
 /// SDK's drawing (`land::silk_box`) is held to the same `silk_cases`.
 fn keep_out(pad: &Pad, defaults: &PadDefaults, stroke: f64) -> Bounds {
-    let grow = pad.mask_expansion(defaults).unwrap_or(0.0);
-    pad.bounds()
-        .inflated(grow.max(0.0) + SILK_PAD_CLEARANCE_MM + stroke / 2.0)
+    let margin = SILK_PAD_CLEARANCE_MM + stroke / 2.0;
+    if let Some(grow) = pad.mask_expansion(defaults) {
+        return pad.bounds().inflated(grow.max(0.0) + margin);
+    }
+    let mask_bounds = pad
+        .mask_openings(defaults, super::CHECK_CHORD_MM * 10.0)
+        .into_iter()
+        .map(|s| s.bounds(0.0))
+        .reduce(Bounds::union);
+    let combined = match mask_bounds {
+        Some(mb) => pad.bounds().union(mb),
+        None => pad.bounds(),
+    };
+    combined.inflated(margin)
 }
 
 /// The pieces of segment `a`–`b` (horizontal or vertical) outside every box.

@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "gull-wing-four-sided-ep",
+  "title": "Gull-wing package, four sides, exposed thermal pad",
+  "summary": "Gull-wing package with leads on all four sides and a bottom exposed thermal pad (HTQFP, HLQFP, EQFP): a transfer-moulded body in two drafted halves, a pin-1 dimple, formed tin leads, and a flush underside metal thermal plate seated at z = 0; a marking-top surface on the top face (leads, leads_short, pitch, body_length, body_width, body_height, standoff, span, span_x, lead_width, lead_thickness, foot_length, ep_body_length, ep_body_width).",
+  "use": "package_body",
+  "prefix": "U",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work derived from gull-wing-four-sided.solidcraft through SolidCraft commands by adding a parametric bottom exposed thermal plate and pocket cut."
+}

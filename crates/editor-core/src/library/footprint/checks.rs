@@ -1,6 +1,6 @@
 //! The footprint publish rules and the advisory footprint lint.
 use super::geometry::{CHECK_CHORD_MM, TerminalRule, ring_gap, ring_within};
-use super::{FootprintDefinition, HoleShape, Pad, PadKind, PadShape, PadSide, PasteRule};
+use super::{FootprintDefinition, HoleShape, MaskRule, Pad, PadKind, PadShape, PadSide, PasteRule};
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Finding, ObjectRef};
 use crate::geometry::{polygon_self_intersects, signed_area2, size_valid};
@@ -289,6 +289,63 @@ fn containment_findings(id: DefinitionId, pad: &Pad, out: &mut Vec<Finding>) {
                 ));
             }
         }
+    }
+    match &pad.mask {
+        MaskRule::Expansion(e) if *e < crate::units::Nm::ZERO => {
+            if pad
+                .shape
+                .offset_pieces(e.to_mm_f64(), CHECK_CHORD_MM)
+                .is_empty()
+            {
+                out.push(issue(
+                    FindingCode::FootprintMaskOpeningEmpty,
+                    format!(
+                        "Negative solder-mask expansion ({:.3} mm) shrinks the opening of pad {} to empty.",
+                        e.to_mm_f64(),
+                        pad_label(pad)
+                    ),
+                    pad_object(id, pad),
+                ));
+            }
+        }
+        MaskRule::Windows(windows) => {
+            if windows.is_empty() {
+                out.push(issue(
+                    FindingCode::FootprintMaskWindowShape,
+                    format!(
+                        "Pad {} has an empty solder-mask windows list; use tented or supply at least one window.",
+                        pad_label(pad)
+                    ),
+                    pad_object(id, pad),
+                ));
+            }
+            let mut mask_apertures = BTreeSet::new();
+            for window in windows {
+                if !mask_apertures.insert(window.id) {
+                    out.push(issue(
+                        FindingCode::FootprintApertureDuplicate,
+                        format!(
+                            "Pad {} uses one mask aperture more than once.",
+                            pad_label(pad)
+                        ),
+                        pad_object(id, pad),
+                    ));
+                }
+                let ring = window.shape.to_mm().flatten(CHECK_CHORD_MM);
+                if !window.shape.is_closed() || ring.len() < 3 || signed_area2(&ring).abs() <= 1e-9
+                {
+                    out.push(issue(
+                        FindingCode::FootprintMaskWindowShape,
+                        format!(
+                            "A solder-mask window of pad {} needs a closed shape with area.",
+                            pad_label(pad)
+                        ),
+                        pad_object(id, pad),
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -824,6 +881,51 @@ impl FootprintDefinition {
                 }
             }
         }
+        // Explicit mask windows: overlapping/shared gang openings have gap <= 0
+        // and merge intentionally, while thin positive slivers < min_web warn.
+        let window_openings: Vec<_> = self
+            .pads
+            .iter()
+            .filter(|pad| matches!(pad.mask, MaskRule::Windows(_)))
+            .flat_map(|pad| {
+                pad.mask_openings(&self.defaults, super::geometry::CHECK_CHORD_MM * 10.0)
+                    .into_iter()
+                    .filter_map(move |shape| {
+                        let ring = shape.flatten(super::geometry::CHECK_CHORD_MM * 10.0);
+                        let bounds = crate::geometry::Bounds::of(ring.iter().copied())?;
+                        Some((pad, ring, bounds))
+                    })
+            })
+            .collect();
+        for (i, (a, ra, ba)) in window_openings.iter().enumerate() {
+            for (b, rb, bb) in window_openings.iter().skip(i + 1) {
+                if a.id == b.id || reported >= 64 {
+                    continue;
+                }
+                let shared = a.kind.through_hole() || b.kind.through_hole() || a.side == b.side;
+                if !shared || !ba.inflated(min_web).intersects(bb) {
+                    continue;
+                }
+                let gap = ring_gap(ra, rb);
+                if gap <= 0.0 {
+                    continue;
+                }
+                if gap < min_web - WEB_TOLERANCE_MM {
+                    reported += 1;
+                    out.push(Finding::new(
+                        FindingCode::FootprintMaskWeb,
+                        format!(
+                            "The solder-mask web between pads {} and {} is {:.3} mm; {}.",
+                            pad_label(a),
+                            pad_label(b),
+                            gap,
+                            needs(&limits.mask_web)
+                        ),
+                        vec![object(id, a.id.0), object(id, b.id.0)],
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -1060,5 +1162,57 @@ mod rules_tests {
         );
         assert!(messages(&closer, &default, "footprint.silk_over_pad").is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn c2_mask_smd_negative_expansion_and_mask_windows_validation() {
+        use crate::library::{ApertureId, MaskWindow};
+
+        let mut fp = footprint();
+        // Positive SMD control: -0.05 mm on 0.50 x 0.50 mm pad leaves a 0.40 x 0.40 mm opening.
+        fp.pads[0].mask = MaskRule::Expansion(nm(-0.05));
+        let mut out = Vec::new();
+        fp.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.is_empty(),
+            "valid SMD negative mask expansion must produce no blocking findings: {out:?}"
+        );
+        let openings = fp.pads[0].mask_openings(&fp.defaults, CHECK_CHORD_MM);
+        assert_eq!(openings.len(), 1);
+        let b = openings[0].bounds(0.0);
+        assert!((b.size()[0] - 0.40).abs() < 1e-6 && (b.size()[1] - 0.40).abs() < 1e-6);
+
+        // Strict negative control: -0.25 mm shrinks a 0.50 x 0.50 mm pad to 0 -> blocking finding.
+        let mut empty_smd = fp.clone();
+        empty_smd.pads[0].mask = MaskRule::Expansion(nm(-0.25));
+        let mut out = Vec::new();
+        empty_smd.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.iter().any(|f| f.code == FindingCode::FootprintMaskOpeningEmpty),
+            "degenerate negative expansion <= 0 must emit FootprintMaskOpeningEmpty: {out:?}"
+        );
+
+        // Positive MaskRule::Windows control: dimensioned 0.70 x 0.70 mm window larger than 0.50 x 0.50 mm pad.
+        let mut win_fp = footprint();
+        win_fp.pads[0].mask = MaskRule::Windows(vec![MaskWindow {
+            id: ApertureId(1),
+            shape: shape_nm(crate::geometry::Shape::rect([-0.35, -0.35], [0.35, 0.35])),
+        }]);
+        let mut out = Vec::new();
+        win_fp.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.is_empty(),
+            "valid MaskRule::Windows larger than copper must pass cleanly: {out:?}"
+        );
+
+        // Strict negative control: empty MaskRule::Windows is refused.
+        let mut empty_win = footprint();
+        empty_win.pads[0].mask = MaskRule::Windows(Vec::new());
+        let mut out = Vec::new();
+        empty_win.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.iter().any(|f| f.code == FindingCode::FootprintMaskWindowShape),
+            "empty MaskRule::Windows must emit FootprintMaskWindowShape: {out:?}"
+        );
     }
 }

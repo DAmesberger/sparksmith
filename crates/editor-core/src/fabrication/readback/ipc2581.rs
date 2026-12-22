@@ -545,10 +545,7 @@ fn check_mask_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
             if !on {
                 continue;
             }
-            let Some(by) = pad.mask_expansion(e) else {
-                continue;
-            };
-            for piece in pad.pad.shape.offset_pieces(by, CHECK_CHORD_MM) {
+            for piece in pad.mask_pieces(e, CHECK_CHORD_MM) {
                 if piece.holes.is_empty() {
                     expected_pad_openings += 1;
                 } else {

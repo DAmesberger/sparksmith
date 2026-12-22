@@ -1203,11 +1203,27 @@ fn footprint_pads(generation: &v1::Generation, terminals: &Ids, ids: &mut Ids) -
                 v1::Opening::Default => MaskRule::Inherit,
                 v1::Opening::Expansion(by) => MaskRule::Expansion(nm(*by)?),
                 v1::Opening::None => MaskRule::Tented,
-                v1::Opening::Windows(_) => {
-                    return Err(refused(format!(
-                        "pad {} gives its solder mask windows; only paste has windows",
-                        pad.key
-                    )));
+                v1::Opening::Windows(windows) => {
+                    if windows.is_empty() {
+                        return Err(refused(format!(
+                            "pad {} gives an empty solder mask windows list",
+                            pad.key
+                        )));
+                    }
+                    MaskRule::Windows(
+                        windows
+                            .iter()
+                            .enumerate()
+                            .map(|(k, w)| {
+                                Ok(crate::library::MaskWindow {
+                                    id: crate::library::ApertureId(
+                                        u32::try_from(k + 1).unwrap_or(u32::MAX),
+                                    ),
+                                    shape: window(w)?,
+                                })
+                            })
+                            .collect::<Result<_>>()?,
+                    )
                 }
             },
             paste: match &pad.paste {
@@ -1327,6 +1343,7 @@ fn footprint(
         datum: Default::default(),
         defaults: Default::default(),
         keepouts: source.keepouts.iter().map(keepout).collect::<Result<_>>()?,
+        unlanded_terminals: Vec::new(),
     })
 }
 

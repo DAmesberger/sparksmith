@@ -26,14 +26,15 @@ use sparksmith_core::library::graphics::{
     ShapeNm, Side, designator_placeholder,
 };
 use sparksmith_core::library::pad_table::{
-    self, FootprintFromPads, HoleRow, PadRow, PadTableReport, SlotRow,
+    self, FootprintFromPads, HoleRow, MaskWindowSpec, PadMaskSpec, PadRow, PadTableReport, SlotRow,
 };
 use sparksmith_core::library::{
     ApertureId, BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
-    FootprintDefinition, MAX_LABEL, MAX_NOTE, MAX_PADS, MAX_PASTE_WINDOWS, MaskRule,
-    ModelPlacement, Outline, PackageDefinition, PackageLead, PackageModel, PackageTerminal, Pad,
-    PadKind, PadShape, PadSide, PasteRule, PasteWindow, Terminal, TerminalClass, TerminalMap,
-    designator_prefix_valid, package_fit, symbol_blocks,
+    FootprintDefinition, FootprintKeepout, KeepoutScope, MAX_FOOTPRINT_KEEPOUTS, MAX_LABEL,
+    MAX_NOTE, MAX_PADS, MAX_PASTE_WINDOWS, ModelPlacement, Outline, PackageDefinition,
+    PackageLead, PackageModel, PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule,
+    PasteWindow, Terminal, TerminalClass, TerminalMap, designator_prefix_valid, package_fit,
+    symbol_blocks,
 };
 use sparksmith_core::units::{Angle, Nm, PointNm};
 use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
@@ -62,8 +63,38 @@ pub struct CustomTerminalSpec {
     /// Exact datasheet terminal designation (e.g. `"1"`, `"A1"`, `"TAB"`).
     pub designation: String,
     /// Exact lead contact point `[x_mm, y_mm]` at `z = 0` in the package frame,
-    /// stored separately from PCB land centres.
-    pub contact_mm: [f64; 2],
+    /// stored separately from PCB land centres. Required unless `unlanded: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_mm: Option<[f64; 2]>,
+    /// Explicit opt-in for a numbered physical terminal with no PCB land
+    /// (e.g. a cropped TO-252 center lead or upright TO-220 tab internally
+    /// tied to a landed terminal via `logical_terminals`).
+    #[serde(default)]
+    pub unlanded: bool,
+}
+
+/// One copper keep-out zone on a custom package (e.g. an RF module's PCB
+/// antenna keep-out area), in footprint-local millimetres.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomKeepoutSpec {
+    /// Display name (e.g. `"antenna"`, `"rf_keepout"`).
+    #[serde(default)]
+    pub name: String,
+    /// Closed polygon vertices `[x_mm, y_mm]` (3..=64 unique vertices).
+    /// Provide either `outline` or `rect`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Vec<[f64; 2]>>,
+    /// Axis-aligned rectangle `[[min_x, min_y], [max_x, max_y]]` in mm.
+    /// Provide either `rect` or `outline`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[[f64; 2]; 2]>,
+    /// Which copper layers the keep-out covers (`all_copper`, `component_side`, `opposite_side`).
+    #[serde(default)]
+    pub scope: KeepoutScope,
+    /// Also forbid other components' pads inside this keep-out.
+    #[serde(default)]
+    pub forbid_pads: bool,
 }
 
 /// One explicit rectangular solder-paste stencil aperture in pad-local mm.
@@ -100,6 +131,15 @@ pub struct CustomPadRow {
     /// Optional explicit rectangular solder-paste stencil apertures in pad-local mm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paste_windows: Vec<PasteWindowSpec>,
+    /// Optional per-pad solder-mask mode (`inherit`, `tented`, `smd`, `nsmd`, or structured expansion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<PadMaskSpec>,
+    /// Optional per-pad solder-mask expansion in mm (positive for NSMD, negative for SMD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_expansion_mm: Option<f64>,
+    /// Optional explicit rectangular solder-mask aperture windows in pad-local mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_windows: Option<Vec<MaskWindowSpec>>,
 }
 
 /// One logical electrical component terminal mapping one or more permanently
@@ -161,6 +201,9 @@ pub struct CreateCustomPackageParams {
     /// Unplated locating/mounting holes (NPTH).
     #[serde(default)]
     pub holes: Vec<HoleRow>,
+    /// Optional copper/antenna keep-out zones in footprint-local millimetres.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keepouts: Vec<CustomKeepoutSpec>,
     /// Optional explicit datasheet courtyard `[width_x, height_y]` in mm,
     /// centred on the footprint origin (must enclose max envelope and all pads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +432,15 @@ fn build_custom_pad(
         PasteRule::Windows(windows)
     };
 
+    let pad_shape = PadShape::Custom { outline };
+    let mask = pad_table::resolve_pad_mask(
+        &row.number,
+        &pad_shape,
+        row.mask.as_ref(),
+        row.mask_expansion_mm,
+        row.mask_windows.as_deref(),
+    )?;
+
     Ok(Pad {
         id,
         kind,
@@ -398,11 +450,106 @@ fn build_custom_pad(
         position,
         rotation_mdeg: Angle::ZERO,
         side: row.side,
-        shape: PadShape::Custom { outline },
+        shape: pad_shape,
         hole: None,
-        mask: MaskRule::Inherit,
+        mask,
         paste,
         vias: Vec::new(),
+    })
+}
+
+fn build_custom_keepout(idx: usize, spec: &CustomKeepoutSpec) -> Result<FootprintKeepout> {
+    let label = if spec.name.trim().is_empty() {
+        format!("#{}", idx + 1)
+    } else {
+        spec.name.trim().to_owned()
+    };
+    if !spec.name.is_empty() && !is_printable_label(&spec.name) {
+        return Err(invalid(format!(
+            "keepouts[{idx}].name must be printable and at most {MAX_LABEL} bytes"
+        )));
+    }
+    let pts: Vec<Point> = match (&spec.outline, &spec.rect) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(format!(
+                "keepout {label} must specify either outline or rect, not both"
+            )));
+        }
+        (None, None) => {
+            return Err(invalid(format!(
+                "keepout {label} must specify either outline or rect"
+            )));
+        }
+        (Some(raw), None) => {
+            let mut pts = Vec::with_capacity(raw.len());
+            for pt in raw {
+                if !pt[0].is_finite() || !pt[1].is_finite() {
+                    return Err(invalid(format!(
+                        "keepout {label} outline vertices must be finite"
+                    )));
+                }
+                pts.push(*pt);
+            }
+            while pts.len() >= 2 {
+                if let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+                    && distance(first, last) <= 1e-9
+                {
+                    pts.pop();
+                } else {
+                    break;
+                }
+            }
+            if !(MIN_CUSTOM_OUTLINE_VERTICES..=MAX_CUSTOM_OUTLINE_VERTICES).contains(&pts.len()) {
+                return Err(invalid(format!(
+                    "keepout {label} outline needs {MIN_CUSTOM_OUTLINE_VERTICES}..={MAX_CUSTOM_OUTLINE_VERTICES} unique vertices (got {})",
+                    pts.len()
+                )));
+            }
+            pts
+        }
+        (None, Some([min, max])) => {
+            if !min[0].is_finite()
+                || !min[1].is_finite()
+                || !max[0].is_finite()
+                || !max[1].is_finite()
+            {
+                return Err(invalid(format!(
+                    "keepout {label} rect coordinates must be finite"
+                )));
+            }
+            let size = [max[0] - min[0], max[1] - min[1]];
+            if !size_valid(&size) {
+                return Err(invalid(format!(
+                    "keepout {label} rect must have positive finite dimensions (got max < min or zero area)"
+                )));
+            }
+            vec![*min, [max[0], min[1]], *max, [min[0], max[1]]]
+        }
+    };
+    let outline = Outline::from_polygon_mm(&pts)?;
+    let ring = outline.flatten(CHECK_CHORD_MM);
+    if !outline.closed() || ring.len() < MIN_CUSTOM_OUTLINE_VERTICES {
+        return Err(invalid(format!(
+            "keepout {label} must be a closed polygon with at least {MIN_CUSTOM_OUTLINE_VERTICES} vertices"
+        )));
+    }
+    if polygon_self_intersects(&ring) {
+        return Err(invalid(format!(
+            "keepout {label} outline must not self-intersect"
+        )));
+    }
+    if signed_area2(&ring).abs() <= 1e-9
+        || !Bounds::of(ring.iter().copied()).is_some_and(|b| size_valid(&b.size()))
+    {
+        return Err(invalid(format!(
+            "keepout {label} must be a non-degenerate polygon with positive area"
+        )));
+    }
+    Ok(FootprintKeepout {
+        name: spec.name.trim().to_owned(),
+        outline,
+        scope: spec.scope,
+        forbid_pads: spec.forbid_pads,
     })
 }
 
@@ -537,9 +684,21 @@ fn build_footprint_graphics(
             .pads
             .iter()
             .map(|p| {
-                let grow = p.mask_expansion(&footprint.defaults).unwrap_or(0.0).max(0.0);
-                p.bounds()
-                    .inflated(grow + SILK_PAD_CLEARANCE_MM + SILK_STROKE_MM / 2.0)
+                let margin = SILK_PAD_CLEARANCE_MM + SILK_STROKE_MM / 2.0;
+                if let Some(grow) = p.mask_expansion(&footprint.defaults) {
+                    p.bounds().inflated(grow.max(0.0) + margin)
+                } else {
+                    let mask_bounds = p
+                        .mask_openings(&footprint.defaults, CHECK_CHORD_MM * 10.0)
+                        .into_iter()
+                        .map(|s| s.bounds(0.0))
+                        .reduce(Bounds::union);
+                    let combined = match mask_bounds {
+                        Some(mb) => p.bounds().union(mb),
+                        None => p.bounds(),
+                    };
+                    combined.inflated(margin)
+                }
             })
             .chain(std::iter::once(max_envelope_bounds.inflated(SILK_STROKE_MM)))
             .reduce(Bounds::union)
@@ -692,6 +851,7 @@ impl Session {
         let mut seen_designations = BTreeSet::new();
         let mut package_terminals = Vec::with_capacity(params.terminals.len());
         let mut package_leads = Vec::with_capacity(params.terminals.len());
+        let mut declared_unlanded = Vec::new();
         for (idx, spec) in params.terminals.iter().enumerate() {
             if !is_printable_label(&spec.designation) {
                 return Err(invalid(format!(
@@ -705,12 +865,6 @@ impl Session {
                     spec.designation
                 )));
             }
-            if !spec.contact_mm[0].is_finite() || !spec.contact_mm[1].is_finite() {
-                return Err(invalid(format!(
-                    "terminal '{}' contact_mm must be finite",
-                    spec.designation
-                )));
-            }
             let tid = u32::try_from(idx + 1)
                 .map_err(|_| invalid("terminal local identity overflow"))?;
             let pkg_tid = PackageTerminalId(tid);
@@ -718,10 +872,44 @@ impl Session {
                 id: pkg_tid,
                 designation: spec.designation.clone(),
             });
-            package_leads.push(PackageLead {
-                terminal: pkg_tid,
-                contact: PointNm::from_mm_f64_rounded(spec.contact_mm)?,
-            });
+            if spec.unlanded {
+                if let Some(pt) = spec.contact_mm
+                    && (!pt[0].is_finite() || !pt[1].is_finite())
+                {
+                    return Err(invalid(format!(
+                        "terminal '{}' contact_mm must be finite",
+                        spec.designation
+                    )));
+                }
+                declared_unlanded.push(pkg_tid);
+            } else {
+                let Some(contact) = spec.contact_mm else {
+                    return Err(invalid(format!(
+                        "terminal '{}' requires contact_mm (or set unlanded: true)",
+                        spec.designation
+                    )));
+                };
+                if !contact[0].is_finite() || !contact[1].is_finite() {
+                    return Err(invalid(format!(
+                        "terminal '{}' contact_mm must be finite",
+                        spec.designation
+                    )));
+                }
+                package_leads.push(PackageLead {
+                    terminal: pkg_tid,
+                    contact: PointNm::from_mm_f64_rounded(contact)?,
+                });
+            }
+        }
+        if params.keepouts.len() > MAX_FOOTPRINT_KEEPOUTS {
+            return Err(invalid(format!(
+                "a footprint has at most {MAX_FOOTPRINT_KEEPOUTS} keepouts (got {})",
+                params.keepouts.len()
+            )));
+        }
+        let mut footprint_keepouts = Vec::with_capacity(params.keepouts.len());
+        for (idx, spec) in params.keepouts.iter().enumerate() {
+            footprint_keepouts.push(build_custom_keepout(idx, spec)?);
         }
 
         // 3. Pad/slot count validation.
@@ -821,8 +1009,22 @@ impl Session {
                 .ok_or_else(|| invalid("footprint local identities exhausted"))?;
             footprint.pads.push(build_custom_pad(pad_id, row, &package)?);
         }
+        footprint.keepouts = footprint_keepouts;
+        footprint.unlanded_terminals = declared_unlanded.clone();
 
         // 5. Terminal landing & pad assignment completeness check.
+        let unlanded_set: BTreeSet<PackageTerminalId> =
+            declared_unlanded.iter().copied().collect();
+        for &tid in &declared_unlanded {
+            if footprint.pads.iter().any(|p| p.terminal == Some(tid)) {
+                let desig = package
+                    .terminal(tid)
+                    .map_or("?", |t| t.designation.as_str());
+                return Err(invalid(format!(
+                    "terminal '{desig}' is marked unlanded: true and cannot also be assigned a pad"
+                )));
+            }
+        }
         let unassigned: Vec<String> = footprint
             .pads
             .iter()
@@ -838,7 +1040,10 @@ impl Session {
         let unlanded: Vec<String> = package
             .terminals
             .iter()
-            .filter(|t| !footprint.pads.iter().any(|p| p.terminal == Some(t.id)))
+            .filter(|t| {
+                !unlanded_set.contains(&t.id)
+                    && !footprint.pads.iter().any(|p| p.terminal == Some(t.id))
+            })
             .map(|t| t.designation.clone())
             .collect();
         if !unassigned.is_empty() || !unlanded.is_empty() {
@@ -1285,6 +1490,7 @@ mod tests {
     use super::*;
     use crate::Request;
     use sparksmith_core::Engine;
+    use sparksmith_core::library::MaskRule;
     use sparksmith_core::library::pad_table::RowShape;
     use sparksmith_core::units::Degrees;
 
@@ -1309,6 +1515,9 @@ mod tests {
             drill: None,
             terminal: terminal.map(str::to_owned),
             mechanical: false,
+            mask: None,
+            mask_expansion_mm: None,
+            mask_windows: None,
         }
     }
 
@@ -1330,6 +1539,9 @@ mod tests {
             drill: Some(nm_mm(drill_d)),
             terminal: terminal.map(str::to_owned),
             mechanical: false,
+            mask: None,
+            mask_expansion_mm: None,
+            mask_windows: None,
         }
     }
 
@@ -1345,7 +1557,8 @@ mod tests {
             let num = (idx + 1).to_string();
             terminals.push(CustomTerminalSpec {
                 designation: num.clone(),
-                contact_mm: [0.975, y],
+                contact_mm: Some([0.975, y]),
+                unlanded: false,
             });
             pads.push(smd_pad(&num, 1.025, y, 0.50, 0.35, Some(&num)));
         }
@@ -1354,7 +1567,8 @@ mod tests {
             let num = (idx + 5).to_string();
             terminals.push(CustomTerminalSpec {
                 designation: num.clone(),
-                contact_mm: [-0.975, y],
+                contact_mm: Some([-0.975, y]),
+                unlanded: false,
             });
             pads.push(smd_pad(&num, -1.025, y, 0.50, 0.35, Some(&num)));
         }
@@ -1373,6 +1587,7 @@ mod tests {
             custom_pads: Vec::new(),
             slots: Vec::new(),
             holes: Vec::new(),
+            keepouts: Vec::new(),
             courtyard_mm: None,
             dry_run,
             expected_revision: rev,
@@ -1528,19 +1743,23 @@ mod tests {
             terminals: vec![
                 CustomTerminalSpec {
                     designation: "1".into(),
-                    contact_mm: [0.915, -0.500],
+                    contact_mm: Some([0.915, -0.500]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "2".into(),
-                    contact_mm: [0.915, 0.500],
+                    contact_mm: Some([0.915, 0.500]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "3".into(),
-                    contact_mm: [-0.915, 0.500],
+                    contact_mm: Some([-0.915, 0.500]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "4".into(),
-                    contact_mm: [-0.915, -0.500],
+                    contact_mm: Some([-0.915, -0.500]),
+                    unlanded: false,
                 },
             ],
             logical_terminals: Vec::new(),
@@ -1553,6 +1772,7 @@ mod tests {
             custom_pads: Vec::new(),
             slots: Vec::new(),
             holes: Vec::new(),
+            keepouts: Vec::new(),
             courtyard_mm: None,
             dry_run: false,
             expected_revision: rev,
@@ -1613,19 +1833,23 @@ mod tests {
             terminals: vec![
                 CustomTerminalSpec {
                     designation: "1".into(),
-                    contact_mm: [-3.25, 2.25],
+                    contact_mm: Some([-3.25, 2.25]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "2".into(),
-                    contact_mm: [3.25, 2.25],
+                    contact_mm: Some([3.25, 2.25]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "3".into(),
-                    contact_mm: [-3.25, -2.25],
+                    contact_mm: Some([-3.25, -2.25]),
+                    unlanded: false,
                 },
                 CustomTerminalSpec {
                     designation: "4".into(),
-                    contact_mm: [3.25, -2.25],
+                    contact_mm: Some([3.25, -2.25]),
+                    unlanded: false,
                 },
             ],
             logical_terminals: vec![
@@ -1647,6 +1871,7 @@ mod tests {
             custom_pads: Vec::new(),
             slots: Vec::new(),
             holes: Vec::new(),
+            keepouts: Vec::new(),
             courtyard_mm: None,
             dry_run: false,
             expected_revision: rev,
@@ -1696,12 +1921,14 @@ mod tests {
             .enumerate()
             .map(|(i, &y)| CustomTerminalSpec {
                 designation: (i + 1).to_string(),
-                contact_mm: [-6.60, y],
+                contact_mm: Some([-6.60, y]),
+                unlanded: false,
             })
             .collect();
         terminals.push(CustomTerminalSpec {
             designation: "TAB".into(),
-            contact_mm: [2.20, 0.0],
+            contact_mm: Some([2.20, 0.0]),
+            unlanded: false,
         });
         let pads: Vec<PadRow> = lead_ys
             .iter()
@@ -1748,6 +1975,9 @@ mod tests {
                     size: [2.80, 3.40],
                 },
             ],
+            mask: None,
+            mask_expansion_mm: None,
+            mask_windows: None,
         };
 
         let params = CreateCustomPackageParams {
@@ -1786,6 +2016,7 @@ mod tests {
             custom_pads: vec![stepped_flange],
             slots: Vec::new(),
             holes: Vec::new(),
+            keepouts: Vec::new(),
             courtyard_mm: None,
             dry_run: false,
             expected_revision: rev,
@@ -1889,7 +2120,7 @@ mod tests {
 
         // 5. Contact 5.0 mm away from its assigned pad (misnumbered / mirrored!).
         let mut misnumbered = bme280_params(rev, false);
-        misnumbered.terminals[0].contact_mm = [-4.0, 0.975];
+        misnumbered.terminals[0].contact_mm = Some([-4.0, 0.975]);
         must_refuse(
             session.execute(Request::CreateCustomPackage(Box::new(misnumbered))),
             "outside assigned pad",
@@ -1900,7 +2131,8 @@ mod tests {
         let mut bowtie = bme280_params(rev, false);
         bowtie.terminals.push(CustomTerminalSpec {
             designation: "EP".into(),
-            contact_mm: [0.0, 0.0],
+            contact_mm: Some([0.0, 0.0]),
+            unlanded: false,
         });
         bowtie.custom_pads.push(CustomPadRow {
             number: "EP".into(),
@@ -1911,6 +2143,9 @@ mod tests {
             mechanical: false,
             exposed_thermal: true,
             paste_windows: Vec::new(),
+            mask: None,
+            mask_expansion_mm: None,
+            mask_windows: None,
         });
         must_refuse(
             session.execute(Request::CreateCustomPackage(Box::new(bowtie))),
@@ -2022,6 +2257,389 @@ mod tests {
             "component"
         );
         assert_eq!(session.engine().drafts().items.len(), 5);
+        Ok(())
+    }
+
+    /// C2 (`1168` DRV8833PWPR SMD pad, `0417` BME680 dimensioned opening, `1239` SHT30 shared mask window):
+    /// Per-pad `mask`, `mask_expansion_mm`, and `mask_windows` work on both `custom_pads` and `pads`,
+    /// while degenerate negative expansion, empty `mask_windows`, and conflicting mask settings are refused.
+    #[test]
+    fn c2_custom_package_per_pad_mask_smd_dimensioned_and_windows() -> TestResult {
+        use crate::gate::Caller;
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        // 1. DRV8833PWPR-style SMD exposed pad (-0.05 mm negative expansion) + BME680 dimensioned
+        //    opening (+0.10 mm -> 0.60 mm around 0.40 mm land) + SHT30 shared mask_windows.
+        let req = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "C2 Mask Test Package",
+                "designator_prefix": "U",
+                "description": "SMD negative mask, dimensioned NSMD, and shared mask window test",
+                "provenance": "DRV8833PWPR p. 27 / BME680 / SHT30",
+                "mounting": "surface_mount",
+                "envelope_mm": [5.0, 4.4, 1.0],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-2.0, -1.5]},
+                    {"designation": "2", "contact_mm": [-2.0, 0.0]},
+                    {"designation": "3", "contact_mm": [-2.0, 1.5]},
+                    {"designation": "17", "contact_mm": [0.0, 0.0]}
+                ],
+                "pads": [
+                    {
+                        "number": "1",
+                        "at": [-2.0, -1.5],
+                        "size": [0.40, 0.40],
+                        "terminal": "1",
+                        "mask_expansion_mm": 0.10
+                    },
+                    {
+                        "number": "2",
+                        "at": [-2.0, 0.0],
+                        "size": [0.40, 0.40],
+                        "terminal": "2",
+                        "mask_windows": [{"at": [0.0, 0.75], "size": [0.60, 2.10]}]
+                    },
+                    {
+                        "number": "3",
+                        "at": [-2.0, 1.5],
+                        "size": [0.40, 0.40],
+                        "terminal": "3",
+                        "mask": "tented"
+                    }
+                ],
+                "custom_pads": [
+                    {
+                        "number": "17",
+                        "at": [0.0, 0.0],
+                        "outline": [[-1.28, -1.205], [1.28, -1.205], [1.28, 1.205], [-1.28, 1.205]],
+                        "terminal": "17",
+                        "exposed_thermal": true,
+                        "mask": "smd",
+                        "mask_expansion_mm": -0.05
+                    }
+                ],
+                "dry_run": false,
+                "expected_revision": rev
+            }
+        });
+        let applied = session.respond(Caller::Operator, req);
+        assert_eq!(applied["ok"], true, "{applied}");
+        let result = &applied["result"];
+        verify_all_five_drafts_pass_check_and_publish(&mut session, result)?;
+
+        let fp_id = rev_id(result, 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        let p1 = fp.pads.iter().find(|p| p.number == "1").ok_or("pad 1")?;
+        assert_eq!(p1.mask, MaskRule::Expansion(nm_mm(0.10)));
+        let p2 = fp.pads.iter().find(|p| p.number == "2").ok_or("pad 2")?;
+        assert!(matches!(&p2.mask, MaskRule::Windows(w) if w.len() == 1));
+        let p3 = fp.pads.iter().find(|p| p.number == "3").ok_or("pad 3")?;
+        assert_eq!(p3.mask, MaskRule::Tented);
+        let p17 = fp.pads.iter().find(|p| p.number == "17").ok_or("pad 17")?;
+        assert_eq!(p17.mask, MaskRule::Expansion(nm_mm(-0.05)));
+
+        // Also test custom_pad with explicit mask_windows (DRV8833PWPR 3.4 x 5.0 copper, 2.46 x 2.31 window).
+        let rev2 = session.engine().revision();
+        let req_win = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "DRV8833PWPR Mask Window",
+                "designator_prefix": "U",
+                "provenance": "TI DRV8833PWPR p. 27",
+                "mounting": "surface_mount",
+                "envelope_mm": [5.0, 4.4, 1.0],
+                "terminals": [{"designation": "17", "contact_mm": [0.0, 0.0]}],
+                "custom_pads": [{
+                    "number": "17",
+                    "at": [0.0, 0.0],
+                    "outline": [[-1.70, -2.50], [1.70, -2.50], [1.70, 2.50], [-1.70, 2.50]],
+                    "terminal": "17",
+                    "exposed_thermal": true,
+                    "mask": "smd",
+                    "mask_windows": [{"at": [0.0, 0.0], "size": [2.46, 2.31]}]
+                }],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_win = session.respond(Caller::Operator, req_win);
+        assert_eq!(r_win["ok"], true, "{r_win}");
+
+        // Negative control 1: degenerate negative expansion shrinking opening to <= 0 is refused.
+        let bad_neg = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Bad SMD",
+                "designator_prefix": "U",
+                "provenance": "test",
+                "mounting": "surface_mount",
+                "envelope_mm": [2.0, 2.0, 1.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "pads": [{"number": "1", "at": [0.0, 0.0], "size": [0.40, 0.40], "terminal": "1", "mask_expansion_mm": -0.25}],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_bad_neg = session.respond(Caller::Operator, bad_neg);
+        assert_eq!(r_bad_neg["ok"], false, "degenerate negative mask expansion must be refused: {r_bad_neg}");
+
+        // Negative control 2: empty mask_windows is refused.
+        let bad_empty = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Bad Empty Windows",
+                "designator_prefix": "U",
+                "provenance": "test",
+                "mounting": "surface_mount",
+                "envelope_mm": [2.0, 2.0, 1.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "custom_pads": [{
+                    "number": "1",
+                    "at": [0.0, 0.0],
+                    "outline": [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+                    "terminal": "1",
+                    "mask_windows": []
+                }],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_bad_empty = session.respond(Caller::Operator, bad_empty);
+        assert_eq!(r_bad_empty["ok"], false, "empty mask_windows must be refused: {r_bad_empty}");
+
+        // Negative control 3: conflicting mask="tented" + mask_expansion_mm is refused.
+        let bad_conflict = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Bad Conflict",
+                "designator_prefix": "U",
+                "provenance": "test",
+                "mounting": "surface_mount",
+                "envelope_mm": [2.0, 2.0, 1.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "pads": [{"number": "1", "at": [0.0, 0.0], "size": [0.5, 0.5], "terminal": "1", "mask": "tented", "mask_expansion_mm": 0.05}],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_bad_conflict = session.respond(Caller::Operator, bad_conflict);
+        assert_eq!(r_bad_conflict["ok"], false, "tented + mask_expansion_mm conflict must be refused: {r_bad_conflict}");
+        Ok(())
+    }
+
+    /// C3 (`0371` LM1117DT-3.3/NOPB, `0449` LM78M05CDTX/NOPB, `2690` LM2940CT):
+    /// Explicitly declared `unlanded: true` terminal passes creation, draft check,
+    /// and publish (including when tied via `logical_terminals` to a landed tab),
+    /// while an ordinary terminal without a pad still fails with `unlanded terminals`.
+    #[test]
+    fn c3_custom_package_unlanded_numbered_terminal_to252_and_negative_control() -> TestResult {
+        use crate::gate::Caller;
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        // Positive reproducer: TI TO-252 (NDP0003B) with cropped lead 2 (`unlanded: true`)
+        // tied to tab terminal 4 via `logical_terminals`.
+        let to252 = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "TI TO-252-3 NDP0003B",
+                "designator_prefix": "U",
+                "provenance": "LM1117DT-3.3/NOPB pp. 41-42",
+                "package_code": "TO-252-3",
+                "mounting": "surface_mount",
+                "envelope_mm": [6.60, 10.00, 2.30],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-2.285, -4.50]},
+                    {"designation": "2", "contact_mm": [0.0, -3.50], "unlanded": true},
+                    {"designation": "3", "contact_mm": [2.285, -4.50]},
+                    {"designation": "4", "contact_mm": [0.0, 2.20]}
+                ],
+                "logical_terminals": [
+                    {"name": "INPUT", "terminals": ["1"]},
+                    {"name": "VOUT", "terminals": ["2", "4"]},
+                    {"name": "GND", "terminals": ["3"]}
+                ],
+                "pads": [
+                    {"number": "1", "at": [-2.285, -4.50], "size": [1.60, 2.50], "terminal": "1"},
+                    {"number": "3", "at": [2.285, -4.50], "size": [1.60, 2.50], "terminal": "3"}
+                ],
+                "custom_pads": [
+                    {
+                        "number": "4",
+                        "at": [0.0, 2.20],
+                        "outline": [[-3.35, -3.10], [3.35, -3.10], [3.35, 3.10], [-3.35, 3.10]],
+                        "terminal": "4",
+                        "exposed_thermal": true
+                    }
+                ],
+                "dry_run": false,
+                "expected_revision": rev
+            }
+        });
+        let applied = session.respond(Caller::Operator, to252);
+        assert_eq!(applied["ok"], true, "{applied}");
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
+
+        let fp_id = rev_id(&applied["result"], 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        assert_eq!(fp.unlanded_terminals, vec![PackageTerminalId(2)]);
+
+        // Strict negative control 1: ordinary terminal (`unlanded` omitted/false) with no pad MUST still fail.
+        let rev2 = session.engine().revision();
+        let ordinary_missing = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Missing Land Control",
+                "designator_prefix": "U",
+                "provenance": "negative control",
+                "mounting": "surface_mount",
+                "envelope_mm": [6.60, 10.00, 2.30],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-2.285, -4.50]},
+                    {"designation": "2", "contact_mm": [0.0, -3.50]},
+                    {"designation": "3", "contact_mm": [2.285, -4.50]},
+                    {"designation": "4", "contact_mm": [0.0, 2.20]}
+                ],
+                "logical_terminals": [
+                    {"name": "INPUT", "terminals": ["1"]},
+                    {"name": "VOUT", "terminals": ["2", "4"]},
+                    {"name": "GND", "terminals": ["3"]}
+                ],
+                "pads": [
+                    {"number": "1", "at": [-2.285, -4.50], "size": [1.60, 2.50], "terminal": "1"},
+                    {"number": "3", "at": [2.285, -4.50], "size": [1.60, 2.50], "terminal": "3"},
+                    {"number": "4", "at": [0.0, 2.20], "size": [6.70, 6.20], "terminal": "4"}
+                ],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_missing = session.respond(Caller::Operator, ordinary_missing);
+        assert_eq!(r_missing["ok"], false, "{r_missing}");
+        assert!(
+            r_missing.to_string().contains("unlanded terminals: [2]"),
+            "ordinary missing pad must still report unlanded terminals: [2], got {r_missing}"
+        );
+
+        // Strict negative control 2: terminal marked `unlanded: true` that ALSO has a pad is refused.
+        let both_unlanded_and_padded = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Conflicting Unlanded",
+                "designator_prefix": "U",
+                "provenance": "negative control",
+                "mounting": "surface_mount",
+                "envelope_mm": [3.0, 3.0, 1.0],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-1.0, 0.0]},
+                    {"designation": "2", "contact_mm": [1.0, 0.0], "unlanded": true}
+                ],
+                "pads": [
+                    {"number": "1", "at": [-1.0, 0.0], "size": [0.6, 0.6], "terminal": "1"},
+                    {"number": "2", "at": [1.0, 0.0], "size": [0.6, 0.6], "terminal": "2"}
+                ],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_conflict = session.respond(Caller::Operator, both_unlanded_and_padded);
+        assert_eq!(r_conflict["ok"], false, "unlanded terminal with an assigned pad must be refused: {r_conflict}");
+        Ok(())
+    }
+
+    /// E1 (`0387` ESP32-S3-WROOM-1-N8, `0790` MDBT50Q-1MV2):
+    /// Custom packages accept `keepouts` (rect or closed polygon, scope, forbid_pads),
+    /// persist them in `FootprintDefinition::keepouts`, and refuse degenerate/empty outlines.
+    #[test]
+    fn e1_custom_package_antenna_keepouts_and_degenerate_refusal() -> TestResult {
+        use crate::gate::Caller;
+        use sparksmith_core::library::KeepoutScope;
+
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        let esp_module = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "ESP32-S3-WROOM-1-N8",
+                "designator_prefix": "U",
+                "provenance": "Espressif ESP32-S3-WROOM-1 datasheet pp. 10, 45",
+                "package_code": "MODULE-18x25.5",
+                "mounting": "surface_mount",
+                "envelope_mm": [18.0, 25.5, 3.1],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-8.5, -8.0]},
+                    {"designation": "2", "contact_mm": [8.5, -8.0]}
+                ],
+                "pads": [
+                    {"number": "1", "at": [-8.5, -8.0], "size": [1.5, 0.9], "terminal": "1"},
+                    {"number": "2", "at": [8.5, -8.0], "size": [1.5, 0.9], "terminal": "2"}
+                ],
+                "keepouts": [
+                    {
+                        "name": "antenna",
+                        "rect": [[-9.0, 6.75], [9.0, 12.75]],
+                        "scope": "all_copper",
+                        "forbid_pads": true
+                    },
+                    {
+                        "name": "rf_clearance",
+                        "outline": [[-4.0, 4.0], [4.0, 4.0], [4.0, 6.5], [-4.0, 6.5]],
+                        "scope": "component_side",
+                        "forbid_pads": false
+                    }
+                ],
+                "dry_run": false,
+                "expected_revision": rev
+            }
+        });
+        let applied = session.respond(Caller::Operator, esp_module);
+        assert_eq!(applied["ok"], true, "{applied}");
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
+
+        let fp_id = rev_id(&applied["result"], 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        assert_eq!(fp.keepouts.len(), 2);
+        assert_eq!(fp.keepouts[0].name, "antenna");
+        assert_eq!(fp.keepouts[0].scope, KeepoutScope::AllCopper);
+        assert!(fp.keepouts[0].forbid_pads);
+        assert!(fp.keepouts[0].outline.closed());
+        assert_eq!(fp.keepouts[1].name, "rf_clearance");
+        assert_eq!(fp.keepouts[1].scope, KeepoutScope::ComponentSide);
+        assert!(!fp.keepouts[1].forbid_pads);
+
+        // Negative control: degenerate/empty keepout polygon is refused cleanly.
+        let rev2 = session.engine().revision();
+        let bad_keepout = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Bad Keepout Module",
+                "designator_prefix": "U",
+                "provenance": "negative control",
+                "mounting": "surface_mount",
+                "envelope_mm": [10.0, 10.0, 2.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "pads": [{"number": "1", "at": [0.0, 0.0], "size": [1.0, 1.0], "terminal": "1"}],
+                "keepouts": [
+                    {"name": "degenerate", "outline": [[0.0, 0.0], [1.0, 0.0]]}
+                ],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_bad = session.respond(Caller::Operator, bad_keepout);
+        assert_eq!(r_bad["ok"], false, "degenerate keepout polygon must be refused: {r_bad}");
         Ok(())
     }
 }

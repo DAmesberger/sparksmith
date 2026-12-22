@@ -503,3 +503,276 @@ fn tabbed_flat_rows_part_populates_pin1_and_laser_dot_on_top_face() -> Fallible 
     );
     Ok(())
 }
+
+/// Helper building a part file with explicitly named bodies `(name, corner, size, look)`.
+fn named_part(boxes: &[(&str, [f64; 3], [f64; 3], &str)]) -> Vec<u8> {
+    crate::ensure_engine_commands();
+    let mut s = Session::default();
+    s.execute("file.new", &json!({"name": "part"})).unwrap();
+    for (name, corner, size, look) in boxes {
+        let made = s
+            .execute(
+                "solid.box",
+                &json!({
+                    "corner": corner,
+                    "length": size[0],
+                    "width": size[1],
+                    "height": size[2],
+                    "operation": "new",
+                    "name": name,
+                    "body_name": name,
+                }),
+            )
+            .unwrap();
+        let body = made["created_bodies"][0].clone();
+        s.execute(
+            "appearance.assign",
+            &json!({"bodies": [body], "name": look, "color": "#202020", "opacity": 1.0}),
+        )
+        .unwrap();
+    }
+    solidcraft_engine::io::write_design(&s.doc).unwrap()
+}
+
+/// C4 (`1087` TCRT5000, `1067` B3F-4000, `1120` MSD-4-A):
+/// Mechanical board-retention pegs, clips, bosses, posts and snap features
+/// extending below z = 0 must pass seating validation when a main body sits at
+/// z = 0, while floating bodies, ordinary bodies below z = 0, and clip-only
+/// parts with no seated body must still trigger blocking `part_file.seating`.
+#[test]
+fn c4_retention_features_below_seating_plane_pass_while_unseated_bodies_fail() -> Fallible {
+    // Positive reproducer: TCRT5000-style housing at z = 0 with plastic snap clips to z = -3 mm,
+    // locating peg to z = -1.5 mm, mounting boss to z = -2.0 mm, and alignment post / pin_loc.
+    let tcrt = named_part(&[
+        ("body", [-5.1, -2.9, 0.0], [10.2, 5.8, 7.0], "epoxy-mould"),
+        ("clip_left", [-0.5, -2.2, -3.0], [1.0, 0.8, 3.5], "epoxy-mould"),
+        ("clip_right", [-0.5, 1.4, -3.0], [1.0, 0.8, 3.5], "epoxy-mould"),
+        ("locating_peg", [-4.9, -2.7, -1.5], [0.9, 0.9, 2.0], "pa9t"),
+        ("mounting_boss", [3.0, -0.5, -2.0], [1.0, 1.0, 2.5], "pa9t"),
+        ("alignment_post", [-3.0, 1.0, -1.2], [0.8, 0.8, 1.5], "pa9t"),
+        ("pin_loc_1", [4.0, 1.5, -1.0], [0.8, 0.8, 1.5], "pa9t"),
+        ("snap_hook", [2.0, 1.5, -2.5], [0.8, 0.8, 3.0], "pa9t"),
+    ]);
+    let part = evaluate(&tcrt, &PartValues::new())?;
+    assert!(
+        !codes(&part).contains(&("part_file.seating", true)),
+        "seated body with below-board pegs/clips/bosses must not trigger part_file.seating: {:?}",
+        part.findings
+    );
+    assert!(!part.blocked(), "{:?}", part.findings);
+
+    // Negative control (a): floating main body at z = +0.5 mm STILL triggers blocking part_file.seating,
+    // even when a clip extends below z = 0.
+    let floating = named_part(&[
+        ("body", [-5.0, -3.0, 0.5], [10.0, 6.0, 5.0], "epoxy-mould"),
+        ("clip_1", [-0.5, -0.5, -3.0], [1.0, 1.0, 3.5], "epoxy-mould"),
+    ]);
+    let part = evaluate(&floating, &PartValues::new())?;
+    assert!(
+        codes(&part).contains(&("part_file.seating", true)),
+        "floating main body at z=+0.5 mm must still trigger blocking part_file.seating: {:?}",
+        part.findings
+    );
+
+    // Negative control (b): ordinary body named `body` extending to z = -3.0 mm STILL triggers blocking part_file.seating.
+    let sunk_body = named_part(&[("body", [-5.0, -3.0, -3.0], [10.0, 6.0, 8.0], "epoxy-mould")]);
+    let part = evaluate(&sunk_body, &PartValues::new())?;
+    assert!(
+        codes(&part).contains(&("part_file.seating", true)),
+        "ordinary body extending to z=-3.0 mm must still trigger blocking part_file.seating: {:?}",
+        part.findings
+    );
+
+    // Negative control (c): part with ONLY a `clip` below z = 0 and no seated body at z = 0 STILL triggers blocking part_file.seating.
+    let clip_only = named_part(&[("clip", [-0.5, -0.5, -3.0], [1.0, 1.0, 4.0], "epoxy-mould")]);
+    let part = evaluate(&clip_only, &PartValues::new())?;
+    assert!(
+        codes(&part).contains(&("part_file.seating", true)),
+        "clip-only part with no seated body must still trigger blocking part_file.seating: {:?}",
+        part.findings
+    );
+    Ok(())
+}
+
+/// Generates the three exposed-pad gull-wing `.solidcraft` part files from the
+/// existing base gull-wing part files and verifies each evaluates cleanly.
+#[test]
+#[ignore]
+fn generate_gull_wing_ep_part_files() -> Fallible {
+    crate::ensure_engine_commands();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generators/gull-wing/parts");
+    for (base, out_name) in [
+        ("gull-wing-two-sided", "gull-wing-two-sided-ep"),
+        ("gull-wing-two-sided-bevel", "gull-wing-two-sided-bevel-ep"),
+        ("gull-wing-four-sided", "gull-wing-four-sided-ep"),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{base}.solidcraft")))?;
+        let doc = solidcraft_engine::io::read_design(&bytes)?;
+        let mut s = Session::new(doc);
+        s.execute(
+            "parameters.import",
+            &json!({
+                "text": serde_json::to_string(&json!([
+                    {"name": "ep_body_length", "expression": "2.5 mm", "unit": "mm", "comment": "exposed thermal plate length (x)"},
+                    {"name": "ep_body_width", "expression": "2.0 mm", "unit": "mm", "comment": "exposed thermal plate width (y)"}
+                ]))?
+            }),
+        )?;
+        s.execute(
+            "solid.box",
+            &json!({
+                "corner": ["- ep_body_length / 2", "- ep_body_width / 2", "0 mm"],
+                "length": "ep_body_length",
+                "width": "ep_body_width",
+                "height": "standoff + lead_thickness / 2",
+                "operation": "cut",
+                "targets": ["body"],
+                "name": "exposed pad pocket"
+            }),
+        )?;
+        let made = s.execute(
+            "solid.box",
+            &json!({
+                "corner": ["- ep_body_length / 2", "- ep_body_width / 2", "0 mm"],
+                "length": "ep_body_length",
+                "width": "ep_body_width",
+                "height": "standoff + lead_thickness / 2",
+                "operation": "new",
+                "name": "exposed pad",
+                "body_name": "exposed pad"
+            }),
+        )?;
+        let ep_body = made["created_bodies"][0].clone();
+        s.execute(
+            "appearance.assign",
+            &json!({
+                "bodies": [ep_body],
+                "name": "tin-bright",
+                "color": "#d8dce0",
+                "opacity": 1.0
+            }),
+        )?;
+        let out_bytes = solidcraft_engine::io::write_design(&s.doc)?;
+        let evaluated = evaluate(&out_bytes, &PartValues::new())?;
+        assert!(
+            !evaluated.blocked(),
+            "{out_name} blocked at defaults: {:?}",
+            evaluated.findings
+        );
+        let ep = evaluated
+            .bodies
+            .iter()
+            .find(|b| b.name == "exposed pad")
+            .ok_or("missing exposed pad body")?;
+        assert_eq!(ep.material, Some(MaterialId::TinBright));
+        assert!(ep.bounds_mm[0][2].abs() <= 1e-6, "EP must sit on z = 0: {:?}", ep.bounds_mm);
+        if out_name == "gull-wing-two-sided-ep" {
+            let mut drv = PartValues::new();
+            for (k, nm) in [
+                ("leads", PartValue::Count(8)),
+                ("pitch", PartValue::Nm(650_000)),
+                ("body_length", PartValue::Nm(5_000_000)),
+                ("body_width", PartValue::Nm(4_400_000)),
+                ("body_height", PartValue::Nm(900_000)),
+                ("standoff", PartValue::Nm(100_000)),
+                ("span", PartValue::Nm(6_400_000)),
+                ("lead_width", PartValue::Nm(245_000)),
+                ("lead_thickness", PartValue::Nm(150_000)),
+                ("foot_length", PartValue::Nm(600_000)),
+                ("ep_body_length", PartValue::Nm(3_550_000)),
+                ("ep_body_width", PartValue::Nm(2_460_000)),
+            ] {
+                drv.insert(k.into(), nm);
+            }
+            let eval_drv = evaluate(&out_bytes, &drv)?;
+            assert!(
+                !eval_drv.blocked(),
+                "DRV8874PWPR evaluation blocked: {:?}",
+                eval_drv.findings
+            );
+            let ep_drv = eval_drv
+                .bodies
+                .iter()
+                .find(|b| b.name == "exposed pad")
+                .ok_or("missing DRV8874PWPR exposed pad body")?;
+            assert!(
+                (ep_drv.bounds_mm[1][0] - ep_drv.bounds_mm[0][0] - 3.55).abs() < 1e-3,
+                "DRV8874PWPR EP length: {:?}",
+                ep_drv.bounds_mm
+            );
+            assert!(
+                (ep_drv.bounds_mm[1][1] - ep_drv.bounds_mm[0][1] - 2.46).abs() < 1e-3,
+                "DRV8874PWPR EP width: {:?}",
+                ep_drv.bounds_mm
+            );
+        }
+        std::fs::write(dir.join(format!("{out_name}.solidcraft")), &out_bytes)?;
+    }
+    Ok(())
+}
+
+/// C1 (`0860` DRV8874PWPR HTSSOP PowerPAD): verifies all three shipped gull-wing
+/// exposed-pad `.solidcraft` part files evaluate cleanly at defaults and at
+/// DRV8874PWPR dimensions, with the underside metal plate on z = 0 bound to terminal 17.
+#[test]
+fn c1_gull_wing_ep_part_files_evaluate_cleanly_at_defaults_and_drv8874pwpr() -> Fallible {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../generators/gull-wing/parts");
+    for stem in [
+        "gull-wing-two-sided-ep",
+        "gull-wing-two-sided-bevel-ep",
+        "gull-wing-four-sided-ep",
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{stem}.solidcraft")))?;
+        let part = evaluate(&bytes, &PartValues::new())?;
+        assert!(!part.blocked(), "{stem} blocked: {:?}", part.findings);
+        let ep = part
+            .bodies
+            .iter()
+            .find(|b| b.name == "exposed pad")
+            .ok_or("missing exposed pad body")?;
+        assert_eq!(ep.material, Some(MaterialId::TinBright));
+        assert!(
+            ep.bounds_mm[0][2].abs() <= 1e-6,
+            "{stem} EP must sit on z = 0: {:?}",
+            ep.bounds_mm
+        );
+    }
+
+    let bytes = std::fs::read(dir.join("gull-wing-two-sided-ep.solidcraft"))?;
+    let mut drv = PartValues::new();
+    for (k, v) in [
+        ("leads", PartValue::Count(8)),
+        ("pitch", PartValue::Nm(650_000)),
+        ("body_length", PartValue::Nm(5_000_000)),
+        ("body_width", PartValue::Nm(4_400_000)),
+        ("body_height", PartValue::Nm(900_000)),
+        ("standoff", PartValue::Nm(100_000)),
+        ("span", PartValue::Nm(6_400_000)),
+        ("lead_width", PartValue::Nm(245_000)),
+        ("lead_thickness", PartValue::Nm(150_000)),
+        ("foot_length", PartValue::Nm(600_000)),
+        ("ep_body_length", PartValue::Nm(3_550_000)),
+        ("ep_body_width", PartValue::Nm(2_460_000)),
+    ] {
+        drv.insert(k.into(), v);
+    }
+    let part = evaluate(&bytes, &drv)?;
+    assert!(!part.blocked(), "DRV8874PWPR blocked: {:?}", part.findings);
+    let ep = part
+        .bodies
+        .iter()
+        .find(|b| b.name == "exposed pad")
+        .ok_or("missing DRV8874PWPR exposed pad body")?;
+    assert!((ep.bounds_mm[1][0] - ep.bounds_mm[0][0] - 3.55).abs() < 1e-3);
+    assert!((ep.bounds_mm[1][1] - ep.bounds_mm[0][1] - 2.46).abs() < 1e-3);
+    let bound = lead_bodies(&part, &[("17".into(), [0.0, 0.0])], true)?;
+    assert_eq!(
+        bound
+            .iter()
+            .find(|b| b.body == "exposed pad")
+            .map(|b| b.terminal.as_str()),
+        Some("17")
+    );
+    Ok(())
+}

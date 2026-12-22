@@ -5,12 +5,15 @@
 //! or `assign_by_number` through the same rule as `library.assign_terminals`.
 use super::footprint_drawings::add_standard_graphics;
 use super::footprint_edit::{self, AssignRule};
+use super::graphics::ShapeNm;
 use super::package_fit;
 use super::{
-    CornerMask, FootprintDefinition, Hole, HoleShape, MAX_PADS, MaskRule, ModelPlacement,
-    PackageDefinition, Pad, PadKind, PadShape, PadSide, PasteRule,
+    ApertureId, CHECK_CHORD_MM, CornerMask, FootprintDefinition, Hole, HoleShape, MAX_MASK_WINDOWS,
+    MAX_PADS, MaskRule, MaskWindow, ModelPlacement, PackageDefinition, Pad, PadKind, PadShape,
+    PadSide, PasteRule,
 };
 use crate::diagnostics::{Error, Finding, Result};
+use crate::geometry::{Shape, size_valid};
 use crate::ids::{DefinitionId, GraphicId, MAX_LABEL, PackageTerminalId, PadId};
 use crate::rules::ProjectRules;
 use crate::units::{self, Angle, Nm, PointNm};
@@ -19,6 +22,150 @@ use serde::{Deserialize, Serialize};
 
 /// Corner ratio of a `rounded` land (of the short side).
 const ROUNDED_RATIO: f64 = 0.25;
+
+/// One explicit rectangular solder-mask aperture window in pad-local mm.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MaskWindowSpec {
+    /// Aperture centre `[x_mm, y_mm]` in the pad frame.
+    pub at: [f64; 2],
+    /// Aperture size `[width_x_mm, height_y_mm]`.
+    pub size: [f64; 2],
+}
+
+/// Per-pad solder-mask mode or structured expansion rule.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PadMaskSpec {
+    /// Inherit footprint/board default mask expansion.
+    Inherit,
+    /// Covered by solder mask (no opening).
+    Tented,
+    /// Solder-mask-defined pad (requires negative `mask_expansion_mm` or explicit `mask_windows`).
+    Smd,
+    /// Non-solder-mask-defined pad (non-negative `mask_expansion_mm`, `mask_windows`, or inherited default).
+    Nsmd,
+    /// Direct expansion in nanometres (matching `MaskRule::Expansion`).
+    ExpansionNm(Nm),
+    /// Direct expansion in millimetres.
+    ExpansionMm(f64),
+}
+
+/// Validate and resolve per-pad solder-mask fields into a [`MaskRule`].
+pub fn resolve_pad_mask(
+    pad_label: &str,
+    shape: &PadShape,
+    mask: Option<&PadMaskSpec>,
+    mask_expansion_mm: Option<f64>,
+    mask_windows: Option<&[MaskWindowSpec]>,
+) -> Result<MaskRule> {
+    if mask_expansion_mm.is_some() && mask_windows.is_some() {
+        return Err(invalid(format!(
+            "pad {pad_label} cannot specify both mask_expansion_mm and mask_windows"
+        )));
+    }
+    let build_windows = |windows: &[MaskWindowSpec]| -> Result<MaskRule> {
+        if windows.is_empty() {
+            return Err(invalid(format!(
+                "pad {pad_label} mask_windows must not be empty; use mask: \"tented\" for no opening"
+            )));
+        }
+        if windows.len() > MAX_MASK_WINDOWS {
+            return Err(invalid(format!(
+                "pad {pad_label} has {} mask_windows (at most {MAX_MASK_WINDOWS} allowed)",
+                windows.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(windows.len());
+        for (idx, w) in windows.iter().enumerate() {
+            if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
+                return Err(invalid(format!(
+                    "pad {pad_label} mask window {} needs finite centre and positive finite size",
+                    idx + 1
+                )));
+            }
+            let half_x = w.size[0] / 2.0;
+            let half_y = w.size[1] / 2.0;
+            let win_shape = ShapeNm::from_mm_rounded(&Shape::rect(
+                [w.at[0] - half_x, w.at[1] - half_y],
+                [w.at[0] + half_x, w.at[1] + half_y],
+            ))?;
+            let ap_id = u32::try_from(idx + 1)
+                .map_err(|_| invalid("mask window index overflow".into()))?;
+            out.push(MaskWindow {
+                id: ApertureId(ap_id),
+                shape: win_shape,
+            });
+        }
+        Ok(MaskRule::Windows(out))
+    };
+    let build_expansion = |by_mm: f64| -> Result<MaskRule> {
+        if !by_mm.is_finite() {
+            return Err(invalid(format!(
+                "pad {pad_label} mask_expansion_mm must be finite"
+            )));
+        }
+        let by_nm = Nm::from_mm_f64_rounded(by_mm)?;
+        if by_nm < Nm::ZERO
+            && shape
+                .offset_pieces(by_nm.to_mm_f64(), CHECK_CHORD_MM)
+                .is_empty()
+        {
+            return Err(invalid(format!(
+                "pad {pad_label} negative mask_expansion_mm ({by_mm} mm) shrinks mask opening to empty (<= 0)"
+            )));
+        }
+        Ok(MaskRule::Expansion(by_nm))
+    };
+
+    match (mask, mask_expansion_mm, mask_windows) {
+        (None, None, None) => Ok(MaskRule::Inherit),
+        (None, Some(mm), None) => build_expansion(mm),
+        (None, None, Some(w)) => build_windows(w),
+        (Some(PadMaskSpec::Inherit), None, None) => Ok(MaskRule::Inherit),
+        (Some(PadMaskSpec::Inherit), _, _) => Err(invalid(format!(
+            "pad {pad_label} mask 'inherit' conflicts with mask_expansion_mm or mask_windows"
+        ))),
+        (Some(PadMaskSpec::Tented), None, None) => Ok(MaskRule::Tented),
+        (Some(PadMaskSpec::Tented), _, _) => Err(invalid(format!(
+            "pad {pad_label} mask 'tented' conflicts with mask_expansion_mm or mask_windows"
+        ))),
+        (Some(PadMaskSpec::Smd), Some(mm), None) => {
+            if !mm.is_finite() || mm >= 0.0 {
+                return Err(invalid(format!(
+                    "pad {pad_label} mask 'smd' requires a negative mask_expansion_mm"
+                )));
+            }
+            build_expansion(mm)
+        }
+        (Some(PadMaskSpec::Smd), None, Some(w)) => build_windows(w),
+        (Some(PadMaskSpec::Smd), None, None) => Err(invalid(format!(
+            "pad {pad_label} mask 'smd' requires a negative mask_expansion_mm or explicit mask_windows"
+        ))),
+        (Some(PadMaskSpec::Nsmd), None, None) => Ok(MaskRule::Inherit),
+        (Some(PadMaskSpec::Nsmd), Some(mm), None) => {
+            if !mm.is_finite() || mm < 0.0 {
+                return Err(invalid(format!(
+                    "pad {pad_label} mask 'nsmd' requires a non-negative mask_expansion_mm"
+                )));
+            }
+            build_expansion(mm)
+        }
+        (Some(PadMaskSpec::Nsmd), None, Some(w)) => build_windows(w),
+        (Some(PadMaskSpec::ExpansionNm(by_nm)), None, None) => {
+            build_expansion(by_nm.to_mm_f64())
+        }
+        (Some(PadMaskSpec::ExpansionMm(mm)), None, None) => build_expansion(*mm),
+        (Some(PadMaskSpec::ExpansionNm(_) | PadMaskSpec::ExpansionMm(_)), _, _) => {
+            Err(invalid(format!(
+                "pad {pad_label} structured mask expansion conflicts with mask_expansion_mm or mask_windows"
+            )))
+        }
+        (_, Some(_), Some(_)) => Err(invalid(format!(
+            "pad {pad_label} cannot specify both mask_expansion_mm and mask_windows"
+        ))),
+    }
+}
 
 /// A row's copper outline.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -70,6 +217,15 @@ pub struct PadRow {
     /// lands only.
     #[serde(default)]
     pub mechanical: bool,
+    /// Optional per-pad solder-mask mode (`inherit`, `tented`, `smd`, `nsmd`, or structured expansion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<PadMaskSpec>,
+    /// Optional per-pad solder-mask expansion in mm (positive for NSMD, negative for SMD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_expansion_mm: Option<f64>,
+    /// Optional explicit rectangular solder-mask aperture windows in pad-local mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_windows: Option<Vec<MaskWindowSpec>>,
 }
 
 /// One slot of the table: an oblong land around a milled slot.
@@ -227,6 +383,13 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         (None, true) => (PadKind::Mechanical, None),
         (None, false) => (PadKind::Smd, None),
     };
+    let mask = resolve_pad_mask(
+        &row.number,
+        &shape,
+        row.mask.as_ref(),
+        row.mask_expansion_mm,
+        row.mask_windows.as_deref(),
+    )?;
     let mut pad = Pad {
         id,
         kind,
@@ -237,7 +400,7 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         side: row.side,
         shape,
         hole,
-        mask: MaskRule::Inherit,
+        mask,
         paste: PasteRule::Inherit,
         fiducial_role: None,
         vias: Vec::new(),
