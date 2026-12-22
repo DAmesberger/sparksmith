@@ -686,11 +686,13 @@ impl Naming {
             for symbol in &file.symbols {
                 if let Some((true, pins)) = schematic.lib(file, symbol) {
                     for pin in pins {
-                        labels.push((
-                            schematic::pin_on_sheet(symbol, pin.at),
-                            Rank::Power,
-                            symbol.value.clone(),
-                        ));
+                        if schematic::power_symbol_pin_names_net(pin) {
+                            labels.push((
+                                schematic::pin_on_sheet(symbol, pin.at),
+                                Rank::Power,
+                                symbol.value.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -879,10 +881,12 @@ pub(crate) fn wire(
             let (reference, unit) = schematic.reference(sheet, symbol);
             if is_power {
                 for pin in pins {
-                    power.push((
-                        schematic::pin_on_sheet(symbol, pin.at),
-                        symbol.value.clone(),
-                    ));
+                    if schematic::power_symbol_pin_names_net(pin) {
+                        power.push((
+                            schematic::pin_on_sheet(symbol, pin.at),
+                            symbol.value.clone(),
+                        ));
+                    }
                 }
                 continue;
             }

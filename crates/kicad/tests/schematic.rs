@@ -1200,3 +1200,105 @@ fn local_label_before_hierarchical_label_keeps_hierarchical_rank_and_long_names_
     );
     Ok(())
 }
+
+#[test]
+fn pwr_flag_on_two_rails_keeps_imported_rails_distinct() -> Fallible<()> {
+    let pad = |number: &'static str, x: f64, net: (u32, &str)| {
+        Pad::smd(number, "rect", [x, 0.0, 0.0], [0.8, 0.6])
+            .with(&format!("(net {} \"{}\")", net.0, net.1))
+    };
+    let resistor = |reference: &str, x: f64, nets: [(u32, &str); 2]| {
+        Footprint::new(
+            reference,
+            [x, 10.0, 0.0],
+            false,
+            vec![pad("1", -1.0, nets[0]), pad("2", 1.0, nets[1])],
+        )
+    };
+    let board = Board {
+        copper: 2,
+        origin: None,
+        setup: "(pad_to_mask_clearance 0)".into(),
+        footprints: vec![
+            resistor("R1", 10.0, [(1, "+3V3"), (3, "GND")]),
+            resistor("R2", 20.0, [(2, "+5V"), (3, "GND")]),
+        ],
+        items: "  (net 1 \"+3V3\") (net 2 \"+5V\") (net 3 \"GND\")
+  (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))\n"
+            .into(),
+    };
+    let libs = r#"(symbol "Synthetic:R" (in_bom yes) (on_board yes)
+      (symbol "R_0_1" (rectangle (start -1 2.54) (end 1 -2.54)))
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))))
+    (symbol "power:+3V3" (power) (in_bom yes) (on_board yes)
+      (symbol "+3V3_0_1" (pin power_in line (at 0 0 270) (length 0) hide (name "+3V3") (number "1"))))
+    (symbol "power:+5V" (power) (in_bom yes) (on_board yes)
+      (symbol "+5V_0_1" (pin power_in line (at 0 0 270) (length 0) hide (name "+5V") (number "1"))))
+    (symbol "power:GND" (power) (in_bom yes) (on_board yes)
+      (symbol "GND_0_1" (pin power_in line (at 0 0 90) (length 0) hide (name "GND") (number "1"))))
+    (symbol "power:PWR_FLAG" (power) (in_bom yes) (on_board yes)
+      (symbol "PWR_FLAG_0_1" (pin power_out line (at 0 0 90) (length 0) (name "pwr") (number "1"))))"#;
+    let symbol = |lib: &str, reference: &str, value: &str, at: &str| {
+        format!(
+            "(symbol (lib_id \"{lib}\") (at {at}) (unit 1)
+               (property \"Reference\" \"{reference}\" (at 0 0 0))
+               (property \"Value\" \"{value}\" (at 0 0 0))
+               (instances (project \"synthetic\" (path \"/00000000-0000-4000-8000-000000000001\" (reference \"{reference}\") (unit 1)))))"
+        )
+    };
+    let sch = format!(
+        "(kicad_sch (version 20231120) (generator \"sparksmith_test\")
+  (uuid \"00000000-0000-4000-8000-000000000001\")
+  (paper \"A4\")
+  (lib_symbols {libs})
+  {r1} {r2} {p3v3} {flag1} {p5v} {flag2} {gnd1} {gnd2}
+  (wire (pts (xy 50 46.19) (xy 45 46.19)))
+  (wire (pts (xy 70 46.19) (xy 65 46.19)))
+)",
+        r1 = symbol("Synthetic:R", "R1", "10k", "50 50 0"),
+        r2 = symbol("Synthetic:R", "R2", "10k", "70 50 0"),
+        p3v3 = symbol("power:+3V3", "#PWR01", "+3V3", "50 46.19 0"),
+        flag1 = symbol("power:PWR_FLAG", "#FLG01", "PWR_FLAG", "45 46.19 0"),
+        p5v = symbol("power:+5V", "#PWR02", "+5V", "70 46.19 0"),
+        flag2 = symbol("power:PWR_FLAG", "#FLG02", "PWR_FLAG", "65 46.19 0"),
+        gnd1 = symbol("power:GND", "#PWR03", "GND", "50 53.81 0"),
+        gnd2 = symbol("power:GND", "#PWR04", "GND", "70 53.81 0"),
+    );
+    let mut files = BTreeMap::new();
+    files.insert("rails.kicad_sch".to_owned(), sch.into_bytes());
+    let imported = support::import_with_schematic(
+        board.text().as_bytes(),
+        None,
+        Some(("rails.kicad_sch", &files)),
+    )?;
+    let project = imported.engine.project();
+    let r1 = project.instance_by_designator("R1").ok_or("R1")?;
+    let r2 = project.instance_by_designator("R2").ok_or("R2")?;
+    let r1_net = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r1.id,
+            terminal: sparksmith_core::TerminalId(1),
+        })
+        .ok_or("R1.1 net")?
+        .id;
+    let r2_net = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r2.id,
+            terminal: sparksmith_core::TerminalId(1),
+        })
+        .ok_or("R2.1 net")?
+        .id;
+    assert_ne!(
+        r1_net, r2_net,
+        "+3V3 and +5V must stay distinct nets when both have PWR_FLAG"
+    );
+    assert_eq!(imported.report.counts.schematic_nets_merged, 0);
+    assert_eq!(imported.report.counts.schematic_nets_split, 0);
+    assert!(
+        !project.labels.iter().any(|l| l.name == "PWR_FLAG"),
+        "PWR_FLAG must not be placed as a net-naming power label"
+    );
+    Ok(())
+}

@@ -273,9 +273,10 @@ pub struct AutorouteBehavior {
     /// When true (the default), steer routing using floorplan hints as soft preferences.
     #[serde(default = "default_true")]
     pub prefer_floorplan: bool,
-    /// When true (the default), allow function-aware pin swaps on unlocked
+    /// When true, allow function-aware pin swaps on unlocked
     /// non-strapping pins with atomic schematic backpropagation.
-    #[serde(default = "default_true")]
+    /// Defaults to `false` (opt-in).
+    #[serde(default)]
     pub allow_pin_swap: bool,
 }
 
@@ -285,7 +286,7 @@ impl Default for AutorouteBehavior {
             rip_up_existing: false,
             refill_pours: true,
             prefer_floorplan: true,
-            allow_pin_swap: true,
+            allow_pin_swap: false,
         }
     }
 }
@@ -634,5 +635,19 @@ fn load_profile(id: &str) -> Result<RoutingProfile> {
             Ok(RoutingProfile::default())
         }
         Err(err) => Err(crate::Error::File(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutorouteBehavior;
+
+    #[test]
+    fn autoroute_behavior_defaults_allow_pin_swap_off() -> std::result::Result<(), serde_json::Error>
+    {
+        assert!(!AutorouteBehavior::default().allow_pin_swap);
+        let parsed: AutorouteBehavior = serde_json::from_str("{}")?;
+        assert!(!parsed.allow_pin_swap);
+        Ok(())
     }
 }

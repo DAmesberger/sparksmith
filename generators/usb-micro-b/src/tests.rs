@@ -12,7 +12,10 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 #[test]
 fn all_presets_generate_with_leads_on_lands() -> Result<(), Vec<Problem>> {
     let desc = description();
-    assert_eq!(desc.presets().len(), 3);
+    assert!(
+        desc.presets().is_empty(),
+        "usb-micro-b presets are temporarily withdrawn in v0.3.5"
+    );
     for preset in desc.presets() {
         let mut params = v1::Params::new();
         for p in desc.params() {

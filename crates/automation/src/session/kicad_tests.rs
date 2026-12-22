@@ -1247,7 +1247,20 @@ fn mechanical_mounting_pads_do_not_inflate_electrical_terminal_count() -> Fallib
         ..MatchParams::default()
     }))?;
     let four_rows = four["presets"].as_array().ok_or("presets")?;
-    for preset in ["wtb-sh-side-2", "wtb-sh-top-2"] {
+    for withdrawn in [
+        "wtb-sh-top-2",
+        "wtb-ph-top-2",
+        "usb-micro-b-hybrid",
+        "usb-micro-b-smd",
+        "usb-micro-b-deep",
+    ] {
+        assert!(
+            !four_rows.iter().any(|r| r["preset"] == withdrawn),
+            "withdrawn preset {withdrawn} must not appear in MatchGenerators"
+        );
+    }
+    {
+        let preset = "wtb-sh-side-2";
         let row = four_rows
             .iter()
             .find(|r| r["preset"] == preset)
@@ -1269,7 +1282,8 @@ fn mechanical_mounting_pads_do_not_inflate_electrical_terminal_count() -> Fallib
         ..MatchParams::default()
     }))?;
     let two_rows = two["presets"].as_array().ok_or("presets")?;
-    for preset in ["wtb-sh-side-2", "wtb-sh-top-2"] {
+    {
+        let preset = "wtb-sh-side-2";
         let row = two_rows
             .iter()
             .find(|r| r["preset"] == preset)

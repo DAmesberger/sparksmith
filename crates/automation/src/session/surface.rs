@@ -47,14 +47,12 @@ pub struct Schemas {
 const SHORT: usize = 16;
 
 /// The parameters' schema of `entry`: the request's own, or the variant's
-/// `params` for an operation or query.
+/// `params` for an operation or query (empty closed object for unit variants).
 fn input(entry: &Entry) -> &Value {
-    let schema = &entry.schema;
-    let params = &schema["properties"]["params"];
-    if entry.kind != "command" && params.is_object() {
-        resolve(params, entry.root)
+    if entry.kind != "command" {
+        resolve(&entry.params, entry.root)
     } else {
-        schema
+        &entry.schema
     }
 }
 

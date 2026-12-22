@@ -1566,7 +1566,7 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
 
     let snapshot = crate::fabrication::ProductionSnapshot::resolve(engine.project(), None)?;
     let mut opts = crate::fabrication::FabricationOptions::default();
-    opts.outputs.odb = true;
+    opts.outputs.odb = false;
     opts.outputs.drawings = false;
     let set = crate::fabrication::generate(&snapshot, &opts, &Default::default())?;
     let names: Vec<&str> = set.files.iter().map(|f| f.name.as_str()).collect();
@@ -1602,14 +1602,11 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
     assert!(find_text("-L2-L3-microvia.drl")?.contains("TF.FileFunction,Plated,2,3,Buried"));
     assert!(find_text("-L3-L5-buried.drl")?.contains("TF.FileFunction,Plated,3,5,Buried"));
 
-    // Verify ODB++ matrix START_NAME / END_NAME metadata for each drill layer.
-    let odb_bytes = &set
-        .files
-        .iter()
-        .find(|f| f.name.ends_with("-odb.tgz"))
-        .ok_or_else(|| Error::Invalid("missing odb.tgz".into()))?
-        .bytes;
-    let archive = sparksmith_fabcheck::odb::parse_tgz(odb_bytes)
+    // Verify internal ODB++ matrix START_NAME / END_NAME metadata for each drill layer.
+    let stem = crate::fabrication::base_name(snapshot.project(), &opts)?;
+    let odb_file =
+        crate::fabrication::odb::archive_file(snapshot.project(), &set.identity, &opts, &stem)?;
+    let archive = sparksmith_fabcheck::odb::parse_tgz(&odb_file.bytes)
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let matrix_layer = |name: &str| {
         archive

@@ -2,7 +2,7 @@
 {
   "covers": {
     "entry/board.edit": "61a6f30290e0b1f2",
-    "entry/board.start_sketch": "011f97f53f8e6cc2"
+    "entry/board.start_sketch": "2c692f52f8c0092b"
   },
   "id": "guide/board-shape",
   "keywords": [

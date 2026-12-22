@@ -49,7 +49,7 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 #[test]
 fn presets_all_generate_with_a_lead_per_signal_pad() -> Result<(), Vec<Problem>> {
     let description = description();
-    assert_eq!(description.presets().len(), 57);
+    assert_eq!(description.presets().len(), 28);
     for p in description.presets() {
         for scope in [Scope::Component, Scope::Package] {
             let g = WireToBoard::generate(&request(scope, &preset(&p.key)))?;
@@ -355,14 +355,9 @@ fn derive_and_make(mut values: v1::Params, name: &str) -> v1::Params {
     values
 }
 
-/// One preset of each series and entry (the presets of one differ only in
+/// One preset of each active series (the presets of one differ only in
 /// their contacts and the lengths that follow them).
-const FAMILIES: [&str; 4] = [
-    "wtb-sh-side-4",
-    "wtb-sh-top-4",
-    "wtb-ph-side-4",
-    "wtb-ph-top-4",
-];
+const FAMILIES: [&str; 2] = ["wtb-sh-side-4", "wtb-ph-side-4"];
 
 #[test]
 fn changing_the_contacts_derives_a_valid_header_from_every_preset() {
@@ -456,21 +451,6 @@ fn mounting_tabs_are_mechanical_and_mating_port_is_valid() -> Result<(), Vec<Pro
     );
     assert_eq!(
         ports::validate_ports(&side.package.ports, &comp.terminals),
-        Ok(())
-    );
-
-    // Top-entry 4-way: POS_Z mating port at cavity opening z = body_height.
-    let top = WireToBoard::generate(&request(Scope::Component, &preset("wtb-sh-top-4")))?;
-    let top_comp = top.component.as_ref().ok_or_else(Vec::new)?;
-    assert_eq!(top_comp.terminals.len(), 4);
-    let top_port = &top.package.ports[0];
-    assert_eq!(top_port.name, "mating");
-    assert_eq!(top_port.frame.origin_nm, [0, -1_775_000, 4_250_000]);
-    assert_eq!(top_port.frame.mating_axis_ppm, ports::POS_Z);
-    assert_eq!(top_port.frame.index_axis_ppm, ports::POS_X);
-    assert_eq!(top_port.contacts.len(), 4);
-    assert_eq!(
-        ports::validate_ports(&top.package.ports, &top_comp.terminals),
         Ok(())
     );
     Ok(())

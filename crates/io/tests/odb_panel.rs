@@ -4,7 +4,7 @@
 use sparksmith_core::fabrication::panel::{self, ResolvedPanel};
 use sparksmith_core::fabrication::panel_suggest::{DepanelPreference, PanelSuggestRequest};
 use sparksmith_core::fabrication::{
-    self, FabricationCommand, FabricationOptions, FileGroup, Outputs, ProductionSnapshot, readback,
+    self, FabricationCommand, FabricationOptions, Outputs, ProductionSnapshot, readback,
 };
 use sparksmith_core::model::panel::{DepanelMethod, PanelEdge, PanelLayout};
 use sparksmith_core::{Engine, Operation, Query, QueryResult};
@@ -23,30 +23,48 @@ fn load_esp32_file() -> Fallible<sparksmith_core::format::EditorFile> {
 fn esp32_odb_100_percent_readback_parity_and_sha256_determinism() -> Fallible {
     let project = load_esp32_file()?.project;
     let snapshot = ProductionSnapshot::resolve(&project, None)?;
-    let opts = FabricationOptions {
+    let base_opts = FabricationOptions {
         base_name: Some("esp32-s31-devboard".into()),
         creation_date: None,
         outputs: Outputs {
-            odb: true,
+            odb: false,
             ..Outputs::default()
         },
         ..FabricationOptions::default()
     };
+    let opts = FabricationOptions {
+        outputs: Outputs {
+            odb: true,
+            ..base_opts.outputs
+        },
+        ..base_opts.clone()
+    };
 
-    let set1 = fabrication::generate(&snapshot, &opts, &Default::default())?;
-    let set2 = fabrication::generate(&snapshot, &opts, &Default::default())?;
+    // Public ODB++ export is refused cleanly in v0.3.5.
+    let err = fabrication::generate(&snapshot, &opts, &Default::default())
+        .err()
+        .ok_or("expected ODB++ refusal in v0.3.5")?;
+    assert!(
+        err.to_string().contains("ODB++") && err.to_string().contains("temporarily disabled"),
+        "unexpected error: {err}"
+    );
+
+    let set1 = fabrication::generate(&snapshot, &base_opts, &Default::default())?;
     assert!(set1.files.len() <= fabrication::MAX_FILES);
 
-    let odb1 = set1
-        .files
-        .iter()
-        .find(|f| f.group == FileGroup::Odb)
-        .ok_or("missing ODB++ file in set1")?;
-    let odb2 = set2
-        .files
-        .iter()
-        .find(|f| f.group == FileGroup::Odb)
-        .ok_or("missing ODB++ file in set2")?;
+    // Internal ODB++ emitter determinism & readback parity remain verified directly.
+    let odb1 = fabrication::odb::archive_file(
+        snapshot.project(),
+        &set1.identity,
+        &opts,
+        "esp32-s31-devboard",
+    )?;
+    let odb2 = fabrication::odb::archive_file(
+        snapshot.project(),
+        &set1.identity,
+        &opts,
+        "esp32-s31-devboard",
+    )?;
     assert_eq!(odb1.name, "esp32-s31-devboard-odb.tgz");
     assert_eq!(
         odb_archive::sha256_hex(&odb1.bytes),
@@ -56,11 +74,12 @@ fn esp32_odb_100_percent_readback_parity_and_sha256_determinism() -> Fallible {
     assert_eq!(odb1.bytes, odb2.bytes);
 
     // Full readback parity across every Gerber, Excellon, CSV, Job AND ODB++ layer!
-    let pairs: Vec<(String, Vec<u8>)> = set1
+    let mut pairs: Vec<(String, Vec<u8>)> = set1
         .files
         .iter()
         .map(|f| (f.name.clone(), f.bytes.clone()))
         .collect();
+    pairs.push((odb1.name.clone(), odb1.bytes.clone()));
     let mismatches = readback::check(
         &readback::Set {
             snapshot: &snapshot,
@@ -238,28 +257,39 @@ fn esp32_panel_suggest_forbids_vscore_on_overhanging_usbc_edge_and_2x3_step_repe
     }
 
     let snapshot = ProductionSnapshot::resolve(engine.project(), None)?;
-    let opts = FabricationOptions {
+    let base_opts = FabricationOptions {
         base_name: Some("esp32-panel-2x3".into()),
         creation_date: None,
         outputs: Outputs {
-            odb: true,
+            odb: false,
             ..Outputs::default()
         },
         ..FabricationOptions::default()
     };
-    let set = fabrication::generate(&snapshot, &opts, engine.check_settings())?;
-    let odb_file = set
-        .files
-        .iter()
-        .find(|f| f.group == FileGroup::Odb)
-        .ok_or("missing panel odb.tgz")?;
+    let opts = FabricationOptions {
+        outputs: Outputs {
+            odb: true,
+            ..base_opts.outputs
+        },
+        ..base_opts.clone()
+    };
+    assert!(fabrication::generate(&snapshot, &opts, engine.check_settings()).is_err());
+
+    let set = fabrication::generate(&snapshot, &base_opts, engine.check_settings())?;
+    let odb_file = fabrication::odb::archive_file(
+        snapshot.project(),
+        &set.identity,
+        &opts,
+        "esp32-panel-2x3",
+    )?;
 
     // Check ODB++ Step-and-Repeat structure and full readback parity!
-    let pairs: Vec<(String, Vec<u8>)> = set
+    let mut pairs: Vec<(String, Vec<u8>)> = set
         .files
         .iter()
         .map(|f| (f.name.clone(), f.bytes.clone()))
         .collect();
+    pairs.push((odb_file.name.clone(), odb_file.bytes.clone()));
     let mismatches = readback::check(
         &readback::Set {
             snapshot: &snapshot,

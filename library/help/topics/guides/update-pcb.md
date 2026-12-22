@@ -2,7 +2,7 @@
 {
   "covers": {
     "entry/layout.place": "af6bf4de9da5fe9d",
-    "entry/layout.sync": "8c0ca73827fa1a28"
+    "entry/layout.sync": "2c692f52f8c0092b"
   },
   "id": "guide/update-pcb",
   "keywords": [

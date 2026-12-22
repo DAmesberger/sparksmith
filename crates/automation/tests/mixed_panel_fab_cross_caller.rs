@@ -537,11 +537,13 @@ fn parse_cpl_table(csv_text: &str) -> Fallible<BTreeMap<String, ParsedCplRow>> {
 
 /// Independently verify an ODB++ `.tgz` archive unpacks and carries matrix +
 /// all 4 copper layers + masks + plated drills.
+#[allow(dead_code)]
 fn verify_odb_tgz(caller: &str, tgz_bytes: &[u8]) -> Fallible<()> {
     let entries = odb::unpack_tgz(tgz_bytes)?;
     verify_odb_tree_entries(caller, &entries)
 }
 
+#[allow(dead_code)]
 fn verify_odb_tree_entries(caller: &str, entries: &BTreeMap<String, Vec<u8>>) -> Fallible<()> {
     let matrix_bytes = entries
         .iter()
@@ -566,6 +568,7 @@ fn verify_odb_tree_entries(caller: &str, entries: &BTreeMap<String, Vec<u8>>) ->
     Ok(())
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 struct AislerComponentRow {
     pos_x: f64,
@@ -1506,6 +1509,7 @@ fn assert_copper_layers_identical(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn verify_aisler_package(
     caller: &str,
     zip_bytes: &[u8],
@@ -1709,7 +1713,7 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
                 base_name: Some("main4l".into()),
                 creation_date: None,
                 outputs: Outputs {
-                    odb: true,
+                    odb: false,
                     ..Outputs::default()
                 },
                 ..Default::default()
@@ -1729,10 +1733,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             placement: PlacementConvention::default(),
         },
     )?;
-    verify_odb_tgz(
-        "Caller 1A (Desktop/Core export main ODB++)",
-        bytes_by_suffix(&c1_main_files, "-odb.tgz")?,
-    )?;
+    assert!(
+        !c1_main_files.keys().any(|k| k.ends_with("-odb.tgz")),
+        "ODB++ must not be emitted when disabled"
+    );
 
     // 1B. Selected `"sensor"` board -> ZIP export with custom PlacementConvention
     //     (`OutlineLowerLeft`, `ViewedFromBottom`, `mirror_bottom_x: true`).
@@ -1838,7 +1842,7 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
         &FabricationOptions {
             base_name: Some("asmcore".into()),
             outputs: Outputs {
-                odb: true,
+                odb: false,
                 ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
                     sparksmith_core::fabrication::ReleaseKind::MixedPanel,
                 )
@@ -1859,10 +1863,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
         true,
         true,
     )?;
-    verify_odb_tgz(
-        "Caller 2A (Core Assembly mixed_panel ODB++)",
-        bytes_by_suffix(&core_panel_files, "-odb.tgz")?,
-    )?;
+    assert!(
+        !core_panel_files.keys().any(|k| k.ends_with("-odb.tgz")),
+        "ODB++ must not be emitted on mixed panel when disabled"
+    );
 
     // 2B. Atomic staged mixed-panel publisher (`plan_mixed_panel` + `export_mixed_panel_staged`)
     //     for BOTH folder (+ ODB++) AND ZIP (+ explicit profile).
@@ -1898,7 +1902,7 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             profile: None,
             options: FabricationOptions {
                 outputs: Outputs {
-                    odb: true,
+                    odb: false,
                     ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
                         sparksmith_core::fabrication::ReleaseKind::MixedPanel,
                     )
@@ -1922,10 +1926,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
         true,
         true,
     )?;
-    verify_odb_tgz(
-        "Caller 2B (Staged Mixed Panel folder ODB++)",
-        bytes_by_suffix(&panel_dir_files, "-odb.tgz")?,
-    )?;
+    assert!(
+        !panel_dir_files.keys().any(|k| k.ends_with("-odb.tgz")),
+        "ODB++ must not be emitted in staged mixed panel when disabled"
+    );
 
     let panel_zip = tmp.path().join("caller2-mixed-panel.zip");
     let panel_zip_res = export_mixed_panel_staged(
@@ -2058,7 +2062,7 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
                 "zip": false,
                 "options": {
                     "base_name": "sessmain",
-                    "outputs": { "odb": true }
+                    "outputs": { "odb": false }
                 }
             }
         }),
@@ -2078,10 +2082,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             placement: PlacementConvention::default(),
         },
     )?;
-    verify_odb_tgz(
-        "Caller 3A (Session project.export_fabrication ODB++)",
-        bytes_by_suffix(&c3_main_files, "-odb.tgz")?,
-    )?;
+    assert!(
+        !c3_main_files.keys().any(|k| k.ends_with("-odb.tgz")),
+        "Session export_fabrication must not emit ODB++ when disabled"
+    );
 
     let c3_var_dir = tmp.path().join("caller3-session-variants-dir");
     let c3_var_dir_reply = session.respond(
@@ -2219,28 +2223,28 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
         );
     }
 
-    // 4C. AISLER on `main` AND `sensor` (Gerbers + drills + nested odb.zip + components.json).
-    let aisler_main =
-        build_verified_fab_zip(&selected_main.project, FabProviderId::Aisler, "ais4l-main")?;
-    assert_eq!(aisler_main.layer_count, 4);
-    verify_aisler_package(
-        "Caller 4C (Order Flow AISLER main)",
-        &aisler_main.zip_bytes,
-        false,
-        true,
-    )?;
-    let aisler_sensor = build_verified_fab_zip(
+    // 4C. AISLER is refused cleanly while ODB++ export is temporarily disabled in v0.3.5.
+    let aisler_main_err =
+        build_verified_fab_zip(&selected_main.project, FabProviderId::Aisler, "ais4l-main")
+            .err()
+            .ok_or("expected AISLER refusal on main while ODB++ is disabled")?;
+    assert!(
+        aisler_main_err.to_string().contains("ODB++")
+            && aisler_main_err.to_string().contains("temporarily disabled"),
+        "unexpected AISLER main error: {aisler_main_err}"
+    );
+    let aisler_sensor_err = build_verified_fab_zip(
         &selected_sensor.project,
         FabProviderId::Aisler,
         "ais4l-sensor",
-    )?;
-    assert_eq!(aisler_sensor.layer_count, 4);
-    verify_aisler_package(
-        "Caller 4D (Order Flow AISLER sensor)",
-        &aisler_sensor.zip_bytes,
-        true,
-        true,
-    )?;
+    )
+    .err()
+    .ok_or("expected AISLER refusal on sensor while ODB++ is disabled")?;
+    assert!(
+        aisler_sensor_err.to_string().contains("ODB++")
+            && aisler_sensor_err.to_string().contains("temporarily disabled"),
+        "unexpected AISLER sensor error: {aisler_sensor_err}"
+    );
 
     // 4E. OSH Park AND Public Hub Verified Fab ZIP (deterministic SHA-256).
     let osh_1 = build_verified_fab_zip(&selected_main.project, FabProviderId::OshPark, "osh4l")?;
@@ -2555,13 +2559,14 @@ fn four_layer_variant_only_change_preserves_copper_and_drills_across_all_callers
         true,
     )?;
 
-    let lite_aisler = build_verified_fab_zip(&lite_main, FabProviderId::Aisler, "vcheck")?;
-    verify_aisler_package(
-        "Variant-only Lite (Caller 4 AISLER)",
-        &lite_aisler.zip_bytes,
-        false,
-        false,
-    )?;
+    let lite_aisler_err = build_verified_fab_zip(&lite_main, FabProviderId::Aisler, "vcheck")
+        .err()
+        .ok_or("expected AISLER refusal on Lite while ODB++ is disabled")?;
+    assert!(
+        lite_aisler_err.to_string().contains("ODB++")
+            && lite_aisler_err.to_string().contains("temporarily disabled"),
+        "unexpected AISLER Lite error: {lite_aisler_err}"
+    );
 
     let lite_osh = build_verified_fab_zip(&lite_main, FabProviderId::OshPark, "vcheck")?;
     let lite_osh_files = read_zip_bytes(&lite_osh.zip_bytes)?;

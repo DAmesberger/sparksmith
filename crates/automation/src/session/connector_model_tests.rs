@@ -306,8 +306,9 @@ fn every_wave_b_preset_makes_a_part_passes_check_bodies() -> TestResult {
         return Err(format!("set_board_outline failed: {resize}").into());
     }
 
-    // Place all 12 Wave B presets on a clean 4x3 grid (rows = families).
-    let placements: [(&str, &str, [f64; 2]); 12] = [
+    // Place all 9 active Wave B presets on a clean 3x3 grid (rows = families;
+    // usb-micro-b presets are temporarily withdrawn in v0.3.5).
+    let placements: [(&str, &str, [f64; 2]); 9] = [
         // Row 1 (y = 18 mm): barrel-jack
         ("barrel-jack", "barrel-jack-pj102ah", [22.0, 18.0]),
         ("barrel-jack", "barrel-jack-pj063ah", [54.0, 18.0]),
@@ -316,11 +317,7 @@ fn every_wave_b_preset_makes_a_part_passes_check_bodies() -> TestResult {
         ("sma-coax", "sma-edge-launch-std", [22.0, 44.0]),
         ("sma-coax", "sma-edge-launch-wide", [54.0, 44.0]),
         ("sma-coax", "sma-vertical-tht", [86.0, 44.0]),
-        // Row 3 (y = 64 mm): usb-micro-b
-        ("usb-micro-b", "usb-micro-b-hybrid", [22.0, 64.0]),
-        ("usb-micro-b", "usb-micro-b-smd", [54.0, 64.0]),
-        ("usb-micro-b", "usb-micro-b-deep", [86.0, 64.0]),
-        // Row 4 (y = 80 mm or column 4): rj45 spaced nicely
+        // Row 3 / column 4: rj45 spaced nicely
         ("rj45", "rj45-shielded-8p8c", [118.0, 18.0]),
         ("rj45", "rj45-magjack-led", [118.0, 48.0]),
         ("rj45", "rj45-unshielded-8p8c", [118.0, 78.0]),

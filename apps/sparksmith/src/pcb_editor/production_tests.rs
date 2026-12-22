@@ -1841,7 +1841,7 @@ fn mixed_board_panelization_suggests_and_exports_merged_gerber_odb_and_cpl() -> 
     d.panel.mixed.add_board_from_path(extra_path)?;
     d.panel.mixed.extra_boards[0].count = "2".into();
     d.panel.mixed.prefer = MixedDepanelChoice::Auto;
-    d.options.outputs.odb = true;
+    d.options.outputs.odb = false;
 
     let plan = run_mixed_panel_suggest(&d, engine.project(), &engine.document().drafts)?;
     assert_eq!(plan.suggestion.distinct_boards, 2);
@@ -1874,10 +1874,10 @@ fn mixed_board_panelization_suggests_and_exports_merged_gerber_odb_and_cpl() -> 
         &engine.document().drafts
     ));
     let report = export_mixed_panel_to_dir(&d, &engine, &out_dir, "duo")?;
-    assert!(report.files.iter().any(|f| f.name == "duo-odb.tgz"));
+    assert!(!report.files.iter().any(|f| f.name == "duo-odb.tgz"));
     assert!(report.files.iter().any(|f| f.name == "duo-bom.csv"));
     assert!(report.files.iter().any(|f| f.name == "duo-panel-spec.json"));
-    assert!(out_dir.join("duo-odb.tgz").is_file());
+    assert!(out_dir.join("duo-bom.csv").is_file());
     Ok(())
 }
 

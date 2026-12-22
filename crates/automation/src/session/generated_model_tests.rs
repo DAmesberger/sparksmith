@@ -1040,7 +1040,6 @@ fn derived_dimensions_make_valid_parts_as_primary_values_change() -> TestResult 
     for pins in 2..=8 {
         cases.push(("wire-to-board", "wtb-sh-side-2", json!({ "pins": pins })));
         cases.push(("wire-to-board", "wtb-ph-side-2", json!({ "pins": pins })));
-        cases.push(("wire-to-board", "wtb-sh-top-2", json!({ "pins": pins })));
     }
     for positions in [10, 16, 24] {
         cases.push((

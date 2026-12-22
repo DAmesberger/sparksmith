@@ -2409,7 +2409,7 @@ mod tests {
                 profile: None,
                 options: FabricationOptions {
                     outputs: Outputs {
-                        odb: true,
+                        odb: false,
                         ..ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs()
                     },
                     ..FabricationOptions::default()
@@ -2434,7 +2434,7 @@ mod tests {
                     .any(|f| f.name == "combo-panel-spec.json")
             );
             assert!(
-                result
+                !result
                     .report
                     .files
                     .iter()
@@ -2887,7 +2887,7 @@ mod tests {
         let plan = plan_mixed_panel(&boards, &MixedPanelSuggestRequest::default())?;
         let mixed_opts = FabricationOptions {
             outputs: Outputs {
-                odb: true,
+                odb: false,
                 ..ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs()
             },
             ..FabricationOptions::default()
@@ -3070,51 +3070,18 @@ mod tests {
             assert_nothing(dir.path(), "altered mixed-panel BOM MPN")?;
         }
 
-        // (4) Shifted ODB++ `STEP-REPEAT` X offset in mixed-panel `odb.tgz`.
+        // (4) Mixed-panel ODB++ request is refused cleanly in v0.3.5 and writes nothing.
         {
             let dir = tempfile::tempdir()?;
-            let out = dir.path().join("mut-mixed-odb-sr");
-            seeded::seed(
-                &out,
-                Box::new(|files| {
-                    for file in files.iter_mut().filter(|f| f.name.ends_with("-odb.tgz")) {
-                        if let Ok(mut tree) =
-                            sparksmith_core::fabrication::odb::unpack_tgz(&file.bytes)
-                        {
-                            for (path, data) in &mut tree {
-                                if path.ends_with("/steps/panel/stephdr")
-                                    && let Ok(text) = String::from_utf8(data.clone())
-                                {
-                                    let mutated = seeded::first(
-                                        &text,
-                                        |l| l.trim_start().starts_with("X="),
-                                        |l| {
-                                            if let Some((prefix, val_s)) = l.split_once('=')
-                                                && let Ok(v) = val_s.trim().parse::<f64>()
-                                            {
-                                                Some(format!("{prefix}={:.6}", v + 2.5))
-                                            } else {
-                                                Some(l.to_owned())
-                                            }
-                                        },
-                                    );
-                                    *data = mutated.into_bytes();
-                                }
-                            }
-                            if let Ok(repacked) = sparksmith_core::fabrication::odb::pack_tgz(&tree)
-                            {
-                                file.bytes = repacked;
-                            }
-                        }
-                    }
-                }),
-            );
+            let out = dir.path().join("refused-mixed-odb");
+            let mut odb_opts = mixed_opts;
+            odb_opts.outputs.odb = true;
             let req = MixedPanelExportRequest {
                 output: out.clone(),
                 zip: false,
                 stem: "combo".into(),
                 profile: None,
-                options: mixed_opts,
+                options: odb_opts,
                 boards: &boards,
                 plan: &plan,
             };
@@ -3122,13 +3089,12 @@ mod tests {
                 ControlFlow::Continue(())
             })
             .err()
-            .ok_or_else(|| Error::Invalid("expected shifted ODB++ STEP-REPEAT refusal".into()))?;
-            assert_eq!(
-                err.diagnostic().rule.as_deref(),
-                Some(readback::MISMATCH),
-                "expected readback mismatch for shifted STEP-REPEAT, got: {err}"
+            .ok_or_else(|| Error::Invalid("expected ODB++ refusal in v0.3.5".into()))?;
+            assert!(
+                err.to_string().contains("ODB++") && err.to_string().contains("temporarily disabled"),
+                "unexpected ODB++ error: {err}"
             );
-            assert_nothing(dir.path(), "shifted mixed-panel ODB++ STEP-REPEAT")?;
+            assert_nothing(dir.path(), "refused mixed-panel ODB++")?;
         }
 
         // (5) Shifted regular IPC-2581 copper track endpoint with unchanged line count.

@@ -9,7 +9,7 @@ use crate::fabrication::mixed_panel::{
     self, MixedBoardInput, MixedPanelSuggestRequest, ResolvedMixedPanel,
 };
 use crate::fabrication::panel_suggest::DepanelPreference;
-use crate::fabrication::{FabricationOptions, FileGroup, Outputs};
+use crate::fabrication::{FabricationOptions, Outputs};
 use crate::model::Project;
 use crate::model::panel::{
     DepanelMethod, PanelBoardRef, PanelLayout, PanelSlot, PanelSpec, PerimeterRails, SlotArray,
@@ -321,7 +321,7 @@ fn mixed_board_gerber_multi_step_odb_and_unified_cpl_bom() -> Fallible<()> {
 
     let opts = FabricationOptions {
         outputs: Outputs {
-            odb: true,
+            odb: false,
             ..crate::fabrication::ReleaseCapabilities::for_kind(
                 crate::fabrication::ReleaseKind::MixedPanel,
             )
@@ -330,6 +330,16 @@ fn mixed_board_gerber_multi_step_odb_and_unified_cpl_bom() -> Fallible<()> {
         ..FabricationOptions::default()
     };
     let files = mixed_panel::generate_mixed_panel(&map, &resolved, &opts, "combo")?;
+
+    // Public ODB++ export on mixed panel is refused cleanly in v0.3.5.
+    let odb_opts = FabricationOptions {
+        outputs: Outputs {
+            odb: true,
+            ..opts.outputs
+        },
+        ..opts.clone()
+    };
+    assert!(mixed_panel::generate_mixed_panel(&map, &resolved, &odb_opts, "combo").is_err());
 
     // 1. Gerber X2 merged layers + profile + vscore/rout
     assert!(files.iter().any(|f| f.name == "combo-profile.gbr"));
@@ -383,11 +393,18 @@ fn mixed_board_gerber_multi_step_odb_and_unified_cpl_bom() -> Fallible<()> {
         "missing B2:R1 in BOM:\n{bom_text}"
     );
 
-    // 5. Native multi-step ODB++ v8.1 archive with distinct board steps + panel STEP-REPEAT!
-    let odb_file = files
-        .iter()
-        .find(|f| f.group == FileGroup::Odb)
-        .ok_or("missing combo-odb.tgz")?;
+    // 5. Internal multi-step ODB++ v8.1 emitter still constructs distinct board steps + panel STEP-REPEAT.
+    let stackup = mixed_panel::resolve_mixed_panel_stackup(
+        &map,
+        resolved.slots.iter().map(|s| s.board_id.as_str()),
+    )?;
+    let identity = crate::fabrication::Identity {
+        name: "combo".into(),
+        ..crate::fabrication::Identity::default()
+    };
+    let odb_file = crate::fabrication::odb::mixed_panel_archive_file(
+        &stackup, &map, &resolved, &identity, &odb_opts, "combo",
+    )?;
     let archive = odb::parse_tgz(&odb_file.bytes)?;
     assert_eq!(archive.info.version_major, 8);
     assert_eq!(archive.info.version_minor, 1);
@@ -652,7 +669,7 @@ fn panel_and_mixed_panel_excellon_preserve_via_spans_and_readback_rejects_collap
             drill: true,
             assembly: true,
             drawings: false,
-            odb: true,
+            odb: false,
             ipc2581: false,
         },
         ..FabricationOptions::default()
@@ -683,11 +700,19 @@ fn panel_and_mixed_panel_excellon_preserve_via_spans_and_readback_rejects_collap
     assert_eq!(excellon::parse(mixed_blind_text)?.hits.len(), 2);
     assert_eq!(excellon::parse(mixed_buried_text)?.hits.len(), 2);
 
-    // Mixed-panel ODB++ archive must also preserve span drill layers!
-    let mixed_odb = mixed_files
-        .iter()
-        .find(|f| f.group == FileGroup::Odb)
-        .ok_or("missing mixed_hdi-odb.tgz")?;
+    // Internal mixed-panel ODB++ emitter still preserves span drill layers.
+    let stackup = mixed_panel::resolve_mixed_panel_stackup(
+        &board_map,
+        suggestion.resolved.slots.iter().map(|s| s.board_id.as_str()),
+    )?;
+    let mixed_odb = crate::fabrication::odb::mixed_panel_archive_file(
+        &stackup,
+        &board_map,
+        &suggestion.resolved,
+        &identity,
+        &mixed_opts,
+        "mixed_hdi",
+    )?;
     let archive = odb::parse_tgz(&mixed_odb.bytes)?;
     assert!(
         archive

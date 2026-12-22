@@ -12,7 +12,7 @@ use super::panel::ResolvedPanel;
 use super::snapshot::Identity;
 use super::{FabFile, FabricationOptions, FileGroup, ProductionSnapshot};
 use crate::completeness;
-use crate::diagnostics::Result;
+use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::model::Project;
 use schemars::JsonSchema;
@@ -361,7 +361,7 @@ pub fn generate_bare_files_with_identity(
         files.extend(super::order::file(project, identity, stem));
     }
     if options.outputs.odb {
-        files.push(super::odb::archive_file(project, identity, options, stem)?);
+        return Err(Error::Invalid(super::ODB_DISABLED_MESSAGE.into()));
     }
     if options.outputs.ipc2581 {
         files.push(super::ipc2581::file(project, identity, options, stem)?);

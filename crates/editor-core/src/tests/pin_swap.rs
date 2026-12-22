@@ -1142,8 +1142,22 @@ fn autorouter_allow_pin_swap_untwists_mcu_header_routes_100_and_backpropagates()
 
     let profile = RoutingProfile::default();
 
-    let brief_on = AutorouteBrief::default();
-    assert!(brief_on.allow_pin_swap, "allow_pin_swap must default to true");
+    let brief_default = AutorouteBrief::default();
+    assert!(
+        !brief_default.allow_pin_swap,
+        "allow_pin_swap must default to false"
+    );
+    let brief_deser: AutorouteBrief = serde_json::from_str("{}")
+        .map_err(|e| Error::Invalid(format!("AutorouteBrief json: {e}")))?;
+    assert!(
+        !brief_deser.allow_pin_swap,
+        "deserialized AutorouteBrief must default allow_pin_swap to false"
+    );
+
+    let brief_on = AutorouteBrief {
+        allow_pin_swap: true,
+        ..Default::default()
+    };
     let plan = plan_autoroute(engine.project(), &brief_on, &profile)?;
     assert!(
         !plan.report.pin_swaps_applied.is_empty(),

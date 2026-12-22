@@ -2053,7 +2053,7 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
         &suggestion,
         &FabricationOptions {
             outputs: Outputs {
-                odb: true,
+                odb: false,
                 ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
                     sparksmith_core::fabrication::ReleaseKind::MixedPanel,
                 )
@@ -2063,8 +2063,28 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
         },
         "can-system",
     )?;
-    assert!(files.iter().any(|f| f.group == FileGroup::Odb));
+    assert!(!files.iter().any(|f| f.group == FileGroup::Odb));
     assert!(files.iter().any(|f| f.name == "can-system-pos-top.csv"));
+    // Requesting ODB++ on assembly panel is refused cleanly in v0.3.5.
+    assert!(
+        generate_assembly_panel(
+            &spec,
+            &projects,
+            &suggestion,
+            &FabricationOptions {
+                outputs: Outputs {
+                    odb: true,
+                    ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                        sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                    )
+                    .default_outputs()
+                },
+                ..FabricationOptions::default()
+            },
+            "can-system",
+        )
+        .is_err()
+    );
     Ok(())
 }
 

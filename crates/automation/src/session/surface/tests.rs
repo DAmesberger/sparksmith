@@ -658,3 +658,33 @@ fn unsupported_or_incomplete_reply_locks_are_refused() -> Fallible {
     assert_eq!(read_lock(text(&lock)?.as_bytes())?, lock);
     Ok(())
 }
+
+#[test]
+fn unit_variant_operations_record_empty_object_params() -> Fallible {
+    let lock = current();
+    let recorded = schemas();
+    for name in ["layout.sync", "board.start_sketch"] {
+        let entry = lock
+            .modules
+            .iter()
+            .flat_map(|m| &m.entries)
+            .find(|e| e.name == name)
+            .ok_or_else(|| format!("missing entry {name}"))?;
+        assert!(
+            entry.fields.is_empty(),
+            "{name} must record no fields, got {:?}",
+            entry.fields
+        );
+        assert!(
+            entry.required.is_empty(),
+            "{name} must record no required fields, got {:?}",
+            entry.required
+        );
+        assert_eq!(
+            recorded.entries.get(name),
+            Some(&json!({"type": "object", "additionalProperties": false})),
+            "{name} schema must be empty closed object"
+        );
+    }
+    Ok(())
+}
