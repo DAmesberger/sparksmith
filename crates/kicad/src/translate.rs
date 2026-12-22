@@ -303,7 +303,7 @@ fn pad_or_refusal(
     }
     .then(&place);
     let world_box = Bounds::of(ring.iter().map(|p| t.apply(*p))).unwrap_or(Bounds::point(center));
-    let grow = match pad.mask {
+    let grow = match &pad.mask {
         MaskRule::Expansion(e) => e.to_mm_f64(),
         _ => 0.0,
     };
@@ -1072,13 +1072,13 @@ pub fn take_openings(board: &Board, fp: &Footprint, pads: &mut [Pad]) -> usize {
             continue;
         };
         let took = match what {
-            "Mask" => match pad.mask {
+            "Mask" => match &pad.mask {
                 MaskRule::Tented => {
                     pad.mask = MaskRule::Expansion(by);
                     true
                 }
-                MaskRule::Expansion(e) => e == by,
-                MaskRule::Inherit => false,
+                MaskRule::Expansion(e) => *e == by,
+                MaskRule::Inherit | MaskRule::Windows(_) => false,
             },
             "Paste" => match &pad.paste {
                 PasteRule::None => {

@@ -459,6 +459,7 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 datum: _,
                 defaults: _,
                 keepouts: _,
+                unlanded_terminals: _,
             } = footprint;
             let (id, revision) = exact(map, DefinitionKind::Package, package.id, package.revision)?;
             *package = PackageRef::new(id, revision);

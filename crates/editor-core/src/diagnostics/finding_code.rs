@@ -230,6 +230,8 @@ declare_findings! {
     FootprintParamExpr => ("footprint.param_expr", Error, Some(Stage::Publish), "Parameter expressions"),
     FootprintParamName => ("footprint.param_name", Error, Some(Stage::Publish), "Param name"),
     FootprintParamReserved => ("footprint.param_reserved", Error, Some(Stage::Publish), "Param reserved"),
+    FootprintMaskOpeningEmpty => ("footprint.mask_opening_empty", Error, Some(Stage::Publish), "Empty solder mask opening"),
+    FootprintMaskWindowShape => ("footprint.mask_window_shape", Error, Some(Stage::Publish), "Mask window shape"),
     FootprintPasteWindow => ("footprint.paste_window", Error, Some(Stage::Publish), "Paste window"),
     FootprintPasteWindowOutsidePad => ("footprint.paste_window_outside_pad", Error, Some(Stage::Publish), "Paste window outside pad"),
     FootprintPasteWindowShape => ("footprint.paste_window_shape", Error, Some(Stage::Publish), "Paste window shape"),
@@ -622,6 +624,8 @@ impl FindingCode {
             | Self::FootprintParamExpr
             | Self::FootprintParamName
             | Self::FootprintParamReserved
+            | Self::FootprintMaskOpeningEmpty
+            | Self::FootprintMaskWindowShape
             | Self::FootprintPasteWindow
             | Self::FootprintPasteWindowOutsidePad
             | Self::FootprintPasteWindowShape

@@ -35,6 +35,8 @@ pub const MASK_EXPANSION_NM: Nm = match Nm::try_new(50_000) {
 pub const MAX_OUTLINE_SEGMENTS: usize = 512;
 /// Paste windows on one pad.
 pub const MAX_PASTE_WINDOWS: usize = 64;
+/// Solder-mask windows on one pad.
+pub const MAX_MASK_WINDOWS: usize = 64;
 /// Pad-owned vias on one pad.
 pub const MAX_PAD_VIAS: usize = 256;
 
@@ -65,6 +67,11 @@ pub struct FootprintDefinition {
     /// antenna's clearance), in the footprint frame. Never inferred.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepouts: Vec<FootprintKeepout>,
+    /// Package terminals that intentionally have no pad on this footprint
+    /// (e.g. a cropped TO-252 middle lead or upright TO-220 tab internally
+    /// tied to a landed terminal). Never inferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlanded_terminals: Vec<PackageTerminalId>,
 }
 
 /// Most keep-out regions of one footprint.
@@ -615,7 +622,7 @@ impl HoleShape {
 }
 
 /// The pad's solder-mask opening.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaskRule {
     /// [`PadDefaults::mask_expansion_nm`].
@@ -623,9 +630,21 @@ pub enum MaskRule {
     Inherit,
     /// Covered by mask: no opening.
     Tented,
-    /// The shape grown by this much (negative shrinks).
+    /// The shape grown by this much (negative shrinks for SMD pads).
     #[serde(rename = "expansion_nm")]
     Expansion(Nm),
+    /// Explicit solder-mask aperture windows (dimensioned or shared/gang
+    /// openings), at most [`MAX_MASK_WINDOWS`].
+    Windows(Vec<MaskWindow>),
+}
+
+/// One solder-mask aperture of a pad, in the pad frame.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MaskWindow {
+    /// Pad-local aperture identity, stable across re-evaluations.
+    pub id: ApertureId,
+    pub shape: ShapeNm,
 }
 
 /// The pad's solder-paste opening.
@@ -714,6 +733,18 @@ impl Pad {
             ..crate::geometry::Transform2::IDENTITY
         };
         let turn_point = |p: PointNm| PointNm::from_mm_f64_rounded(turn.apply(p.to_mm_f64()));
+        let mask_windows = match &self.mask {
+            MaskRule::Windows(windows) => windows
+                .iter()
+                .map(|w| {
+                    Ok(MaskWindow {
+                        id: w.id,
+                        shape: ShapeNm::from_mm_rounded(&w.shape.to_mm().transformed(&turn))?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
         let windows = match &self.paste {
             PasteRule::Windows(windows) => windows
                 .iter()
@@ -752,6 +783,9 @@ impl Pad {
         self.rotation_mdeg = canonical;
         self.hole = hole;
         self.vias = vias;
+        if let MaskRule::Windows(w) = &mut self.mask {
+            *w = mask_windows;
+        }
         if let PasteRule::Windows(w) = &mut self.paste {
             *w = windows;
         }
@@ -826,6 +860,10 @@ impl Pad {
 
     fn finite(&self) -> bool {
         self.shape.finite()
+            && match &self.mask {
+                MaskRule::Windows(w) => w.iter().all(|w| w.shape.valid()),
+                _ => true,
+            }
             && match &self.paste {
                 PasteRule::Windows(w) => w.iter().all(|w| w.shape.valid()),
                 _ => true,
@@ -837,6 +875,10 @@ impl Pad {
             && self.vias.len() <= MAX_PAD_VIAS
             && match &self.shape {
                 PadShape::Custom { outline } => outline.segments.len() <= MAX_OUTLINE_SEGMENTS,
+                _ => true,
+            }
+            && match &self.mask {
+                MaskRule::Windows(w) => w.len() <= MAX_MASK_WINDOWS,
                 _ => true,
             }
             && match &self.paste {
@@ -900,6 +942,7 @@ impl FootprintDefinition {
                 k.outline.segments.len() <= MAX_OUTLINE_SEGMENTS
                     && k.name.len() <= crate::ids::MAX_LABEL
             })
+            && self.unlanded_terminals.len() <= super::MAX_PACKAGE_TERMINALS
     }
 
     pub(super) fn geometry_finite(&self) -> bool {
@@ -997,7 +1040,36 @@ impl FootprintDefinition {
                 ));
             }
         }
+        let mut declared_unlanded = BTreeSet::new();
+        for &terminal in &self.unlanded_terminals {
+            if !terminals.contains(&terminal) {
+                out.push(issue(
+                    FindingCode::FootprintPadTerminalUnknown,
+                    format!(
+                        "Unlanded terminal {terminal} is not a terminal of the package."
+                    ),
+                    vec![this],
+                ));
+            } else if landed.contains(&terminal) {
+                let designation = package
+                    .definition
+                    .terminal(terminal)
+                    .map_or_else(|| terminal.to_string(), |t| t.designation.clone());
+                out.push(issue(
+                    FindingCode::FootprintPadTerminalUnknown,
+                    format!(
+                        "Package terminal ‘{designation}’ is declared unlanded but also has a pad."
+                    ),
+                    vec![this, object(self.package.id, terminal.0)],
+                ));
+            } else {
+                declared_unlanded.insert(terminal);
+            }
+        }
         for terminal in terminals.difference(&landed) {
+            if declared_unlanded.contains(terminal) {
+                continue;
+            }
             let designation = package
                 .definition
                 .terminal(*terminal)

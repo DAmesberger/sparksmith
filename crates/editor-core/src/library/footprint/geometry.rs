@@ -413,20 +413,44 @@ impl Pad {
     }
 
     /// How far the solder-mask opening grows past the land, or `None` when
-    /// the pad is tented.
+    /// the pad is tented or uses explicit mask windows.
     pub fn mask_expansion(&self, defaults: &PadDefaults) -> Option<f64> {
-        match self.mask {
+        match &self.mask {
             MaskRule::Inherit => Some(defaults.mask_expansion_mm()),
-            MaskRule::Tented => None,
+            MaskRule::Tented | MaskRule::Windows(_) => None,
             MaskRule::Expansion(e) => Some(e.to_mm_f64()),
         }
     }
 
-    /// The solder-mask opening in the footprint frame; `None` when tented
+    /// The solder-mask openings in the footprint frame. Empty when tented
     /// or shrunk to nothing.
+    pub fn mask_openings(&self, defaults: &PadDefaults, tol: f64) -> Vec<Shape> {
+        let frame = self.frame();
+        match &self.mask {
+            MaskRule::Inherit => self
+                .shape
+                .offset_pieces(defaults.mask_expansion_mm(), tol)
+                .into_iter()
+                .map(|p| p.outer.transformed(&frame))
+                .collect(),
+            MaskRule::Tented => Vec::new(),
+            MaskRule::Expansion(e) => self
+                .shape
+                .offset_pieces(e.to_mm_f64(), tol)
+                .into_iter()
+                .map(|p| p.outer.transformed(&frame))
+                .collect(),
+            MaskRule::Windows(windows) => windows
+                .iter()
+                .map(|w| w.shape.to_mm().transformed(&frame))
+                .collect(),
+        }
+    }
+
+    /// The primary solder-mask opening in the footprint frame; `None` when
+    /// tented or shrunk to nothing.
     pub fn mask_opening(&self, defaults: &PadDefaults, tol: f64) -> Option<Shape> {
-        let by = self.mask_expansion(defaults)?;
-        Some(self.shape.grown(by, tol)?.transformed(&self.frame()))
+        self.mask_openings(defaults, tol).into_iter().next()
     }
 
     /// The paste openings in the footprint frame. Inherited paste is none

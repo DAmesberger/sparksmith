@@ -620,11 +620,14 @@ fn local_pad(pad: Option<&Pad>) -> String {
         if let Some(hole) = &p.hole {
             out.push_str(&format!(", {}", hole_label(hole)));
         }
-        match p.mask {
+        match &p.mask {
             crate::library::MaskRule::Inherit => {}
             crate::library::MaskRule::Tented => out.push_str(", tented"),
             crate::library::MaskRule::Expansion(v) => {
                 out.push_str(&format!(", mask {} mm", v.to_mm_f64() + 0.0));
+            }
+            crate::library::MaskRule::Windows(w) => {
+                out.push_str(&format!(", mask {} windows", w.len()));
             }
         }
         if !matches!(p.paste, PasteRule::Inherit) {
@@ -763,6 +766,7 @@ fn paste_label(paste: &PasteRule) -> String {
 
 fn mask_label(mask: &crate::library::MaskRule) -> String {
     match mask {
+        crate::library::MaskRule::Windows(w) => format!("{} windows", w.len()),
         crate::library::MaskRule::Expansion(e) => format!("Expansion({:?})", e.to_mm_f64()),
         other => format!("{other:?}"),
     }

@@ -464,14 +464,35 @@ impl PlacedPad {
 
     /// How far the pad's solder mask opening grows past its land, mm:
     /// the pad's own expansion, else the board's (`board_expansion`, the
-    /// effective `mask_expansion` rule); `None` when the pad is tented. The
-    /// one reading the mask film (`fabrication::artwork`) and the checks
-    /// that need a pad's opening share.
+    /// effective `mask_expansion` rule); `None` when the pad is tented or
+    /// uses explicit mask windows.
     pub fn mask_expansion(&self, board_expansion: f64) -> Option<f64> {
-        match self.pad.mask {
+        match &self.pad.mask {
             crate::library::MaskRule::Inherit => Some(board_expansion),
-            crate::library::MaskRule::Tented => None,
+            crate::library::MaskRule::Tented | crate::library::MaskRule::Windows(_) => None,
             crate::library::MaskRule::Expansion(x) => Some(x.to_mm_f64()),
+        }
+    }
+
+    /// The pad's solder-mask opening pieces in the pad frame (matching
+    /// fabrication artwork, ODB++, IPC-2581, and legend/silkscreen checks).
+    /// Empty when tented or shrunk to nothing.
+    pub fn mask_pieces(&self, board_expansion: f64, tol: f64) -> Vec<crate::library::OffsetPiece> {
+        match &self.pad.mask {
+            crate::library::MaskRule::Inherit => {
+                self.pad.shape.offset_pieces(board_expansion, tol)
+            }
+            crate::library::MaskRule::Tented => Vec::new(),
+            crate::library::MaskRule::Expansion(x) => {
+                self.pad.shape.offset_pieces(x.to_mm_f64(), tol)
+            }
+            crate::library::MaskRule::Windows(windows) => windows
+                .iter()
+                .map(|w| crate::library::OffsetPiece {
+                    outer: w.shape.to_mm(),
+                    holes: Vec::new(),
+                })
+                .collect(),
         }
     }
 

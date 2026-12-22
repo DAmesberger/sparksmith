@@ -1128,6 +1128,88 @@ fn a_mask_opening_that_closes_round_a_cavity_keeps_the_mask_in_it() -> Fallible<
     Ok(())
 }
 
+/// C2: Gerber solder-mask layer emits shrunk SMD openings (`MaskRule::Expansion(-...)`)
+/// and explicit dimensioned/multi-aperture windows (`MaskRule::Windows(...)`).
+#[test]
+fn c2_gerber_mask_layer_emits_smd_negative_expansion_and_explicit_mask_windows() -> Fallible<()> {
+    use crate::library::MaskWindow;
+
+    let mut project = board()?;
+    // Pick a clean top-side rectangular SMD pad from the proof board, place two
+    // distinct mask rules on two pads of the board, and probe mask-top.gbr directly.
+    let mut smd_center = None;
+    let mut win_center = None;
+    let placed = crate::layout::placed_pads(&project);
+    let mut candidates = placed
+        .iter()
+        .filter(|p| p.layer == Layer::Top && matches!(p.pad.shape, PadShape::Rect { .. }));
+    let first = candidates.next().ok_or("first rect pad")?.clone();
+    let second = candidates
+        .find(|p| {
+            let a = first.center();
+            let b = p.center();
+            (a[0] - b[0]).hypot(a[1] - b[1]) > 2.0
+        })
+        .ok_or("second distant rect pad")?
+        .clone();
+
+    let first_fp = project
+        .instance(first.instance)
+        .and_then(|i| crate::instances::resolve(&project.library, i).ok()?.physical)
+        .map(|p| p.footprint.id)
+        .ok_or("first footprint id")?;
+    let second_fp = project
+        .instance(second.instance)
+        .and_then(|i| crate::instances::resolve(&project.library, i).ok()?.physical)
+        .map(|p| p.footprint.id)
+        .ok_or("second footprint id")?;
+
+    for fp in &mut project.library.footprints {
+        for pad in &mut fp.definition.pads {
+            if fp.id == first_fp && pad.id == first.pad.id {
+                pad.shape = PadShape::Rect {
+                    size: pt([1.0, 1.0]),
+                };
+                pad.rotation_mdeg = Default::default();
+                // SMD pad: -0.15 mm expansion -> 0.70 x 0.70 mm opening inside 1.0 x 1.0 mm copper.
+                pad.mask = MaskRule::Expansion(nm(-0.15));
+                smd_center = Some(first.center());
+            } else if fp.id == second_fp && pad.id == second.pad.id {
+                pad.shape = PadShape::Rect {
+                    size: pt([0.4, 0.4]),
+                };
+                pad.rotation_mdeg = Default::default();
+                // Explicit mask window: 0.60 x 0.60 mm centred on the 0.40 x 0.40 mm land (BME680 style).
+                pad.mask = MaskRule::Windows(vec![MaskWindow {
+                    id: ApertureId(1),
+                    shape: ShapeNm::Rect {
+                        a: pt([-0.30, -0.30]),
+                        b: pt([0.30, 0.30]),
+                        radius_nm: Nm::ZERO,
+                    },
+                }]);
+                win_center = Some(second.center());
+            }
+        }
+    }
+    let smd = smd_center.ok_or("smd pad modified")?;
+    let win = win_center.ok_or("win pad modified")?;
+
+    let files = written(&project)?;
+    let image = Image::read(file(&files, "mask-top.gbr")?)?;
+
+    // SMD opening is 0.70 x 0.70 mm (±0.35 mm): inside (±0.30) is dark, copper rim (±0.42) is clear (covered by mask!).
+    assert!(image.dark(smd), "SMD centre must be open");
+    assert!(image.dark([smd[0] + 0.30, smd[1]]), "inside 0.70 mm SMD opening must be open");
+    assert!(!image.dark([smd[0] + 0.42, smd[1]]), "outer copper rim of SMD pad must be covered by mask");
+
+    // Explicit mask window is 0.60 x 0.60 mm (±0.30 mm): ±0.26 mm (beyond 0.20 mm copper!) is open, ±0.35 mm is covered.
+    assert!(image.dark(win), "window centre must be open");
+    assert!(image.dark([win[0] + 0.26, win[1]]), "0.60 mm explicit window beyond 0.40 mm land must be open");
+    assert!(!image.dark([win[0] + 0.35, win[1]]), "outside 0.60 mm explicit window must be covered");
+    Ok(())
+}
+
 /// The review's probe: a cutout whose ends bulge inwards ends at x = 4 mm;
 /// as a slot of its arcs' centres it would reach x = 5 mm.
 #[test]

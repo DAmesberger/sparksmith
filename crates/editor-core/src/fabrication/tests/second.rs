@@ -471,13 +471,27 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
             let form = Form::of(&p.pad.shape);
             let through = matches!(p.pad.kind, PadKind::PlatedThrough | PadKind::NonPlatedHole);
             if through || p.layer == side {
-                let by = match p.pad.mask {
-                    MaskRule::Inherit => Some(rules.mask.expansion_nm.to_mm_f64()),
-                    MaskRule::Tented => None,
-                    MaskRule::Expansion(e) => Some(e.to_mm_f64()),
-                };
-                if let Some(by) = by {
-                    mask.push(offset(p, &form, by, "the mask opening"));
+                match &p.pad.mask {
+                    MaskRule::Inherit => {
+                        mask.push(offset(
+                            p,
+                            &form,
+                            rules.mask.expansion_nm.to_mm_f64(),
+                            "the mask opening",
+                        ));
+                    }
+                    MaskRule::Tented => {}
+                    MaskRule::Expansion(e) => {
+                        mask.push(offset(p, &form, e.to_mm_f64(), "the mask opening"));
+                    }
+                    MaskRule::Windows(windows) => {
+                        for w in windows {
+                            let area = window(&w.shape).ok_or("a mask window has no formula")?;
+                            let mut one = want(p, &form, 0.0, area, "a mask window");
+                            one.within = f64::INFINITY;
+                            mask.push(one);
+                        }
+                    }
                 }
             }
             if p.layer != side {

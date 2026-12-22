@@ -177,10 +177,16 @@ fn abi_pad(pad: &Pad, key: String, terminal: String) -> Result<v1::Pad, String> 
         plated: hole.plated,
         offset: (hole.offset != PointNm::ORIGIN).then(|| point(hole.offset)),
     });
-    let mask = match pad.mask {
+    let mask = match &pad.mask {
         MaskRule::Inherit => v1::Opening::Default,
         MaskRule::Tented => v1::Opening::None,
         MaskRule::Expansion(by) => v1::Opening::Expansion(by.get()),
+        MaskRule::Windows(windows) => v1::Opening::Windows(
+            windows
+                .iter()
+                .map(|w| window(&w.shape))
+                .collect::<Result<_, _>>()?,
+        ),
     };
     let paste = match &pad.paste {
         PasteRule::Inherit => v1::Opening::Default,

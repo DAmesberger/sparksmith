@@ -859,5 +859,10 @@ fn adopted_footprint(
         datum: generated.datum,
         defaults: generated.defaults,
         keepouts: generated.keepouts.clone(),
+        unlanded_terminals: generated
+            .unlanded_terminals
+            .iter()
+            .filter_map(|t| ids.iter().find(|(g, _)| g == t).map(|(_, n)| *n))
+            .collect(),
     })
 }

@@ -1705,14 +1705,11 @@ fn render_mask_layer(board: &OdbBoard<'_>, side: Layer) -> Result<String> {
         if !on {
             continue;
         }
-        let Some(by) = pad.mask_expansion(e) else {
-            continue;
-        };
-        let exact = match &pad.pad.shape {
-            PadShape::Custom { outline } if by == 0.0 => Some(outline),
+        let exact = match (&pad.pad.shape, pad.mask_expansion(e)) {
+            (PadShape::Custom { outline }, Some(0.0)) => Some(outline),
             _ => None,
         };
-        for piece in pad.pad.shape.offset_pieces(by, CHECK_CHORD_MM) {
+        for piece in pad.mask_pieces(e, CHECK_CHORD_MM) {
             emit_odb_opening(&mut w, &piece, exact, &pad.pad_transform());
         }
     }

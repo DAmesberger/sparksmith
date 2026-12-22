@@ -1916,6 +1916,7 @@ fn build_multi_pin_definitions(
         pads,
         graphics: Vec::new(),
         keepouts: Vec::new(),
+        unlanded_terminals: Vec::new(),
         bridges: Vec::new(),
         polarity: None,
         datum: Default::default(),

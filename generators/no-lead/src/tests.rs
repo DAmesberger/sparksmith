@@ -1057,3 +1057,70 @@ fn thermal_via_guidance_is_retained_in_notes_and_validated() -> Result<(), Vec<P
     assert!(no_ep.is_err());
     Ok(())
 }
+
+/// C2 (`0227` ESP32-S3 0.4 mm pitch / 0.2 mm terminal):
+/// Setting `mask_web = 0` enables a fine-pitch gang-mask opening so the
+/// generator does not add `2 * board_mask_expansion_nm` to the required copper
+/// gap, while still enforcing minimum copper clearance and refusing touching
+/// explicit `land_width`.
+#[test]
+fn c2_fine_pitch_gang_mask_allows_zero_mask_web_and_refuses_shorting_copper()
+-> Result<(), Vec<Problem>> {
+    // ESP32-S3 QFN-56 7x7 0.4 mm pitch, 0.2 mm terminal width, 4.0 x 4.0 mm EP.
+    let esp32_base = vec![
+        text("sides", "four"),
+        kv("terminals", 14),
+        kv("terminals_short", 14),
+        kv("pitch", 400_000),
+        kv("body_length", 7_000_000),
+        kv("body_width", 7_000_000),
+        kv("body_height", 850_000),
+        kv("terminal_length", 400_000),
+        kv("terminal_width", 200_000),
+        flag("exposed_pad", true),
+        kv("pad_length", 4_000_000),
+        kv("pad_width", 4_000_000),
+    ];
+
+    // With gang mask (`mask_web = 0`), even large board mask expansion (0.11 mm)
+    // succeeds because mask openings merge intentionally across the fine-pitch row.
+    let mut gang = esp32_base.clone();
+    gang.push(kv("mask_web", 0));
+    gang.push(kv("board_mask_expansion_nm", 110_000));
+    let g = sdk::generate::<NoLead>(&request(Scope::Package, &gang))?;
+    assert_eq!(g.footprint.pads.len(), 57);
+    let PadShape::Rect { size } = g.footprint.pads[0].shape else {
+        return Err(Vec::new());
+    };
+    assert_eq!(size[0], 250_000, "land width should be terminal + 0.05 mm");
+    assert!(
+        400_000 - size[0] >= 100_000,
+        "copper gap must remain at least 0.10 mm"
+    );
+
+    // Explicit verified land_width (0.22 mm) also works at 0.4 mm pitch with default mask_web.
+    let mut explicit_w = esp32_base.clone();
+    explicit_w.push(kv("land_width", 220_000));
+    explicit_w.push(kv("board_mask_expansion_nm", 50_800));
+    let g_exp = sdk::generate::<NoLead>(&request(Scope::Package, &explicit_w))?;
+    assert_eq!(g_exp.footprint.pads.len(), 57);
+
+    // Negative control 1: with `mask_web = 0`, terminals too wide to leave minimum
+    // 0.10 mm copper gap (0.35 mm at 0.40 mm pitch -> 0.05 mm gap) are still refused.
+    let mut short_copper = esp32_base.clone();
+    short_copper.push(kv("mask_web", 0));
+    short_copper.push(kv("terminal_width", 350_000));
+    assert!(
+        sdk::generate::<NoLead>(&request(Scope::Package, &short_copper)).is_err(),
+        "copper gap < 0.10 mm must still be refused under gang mask"
+    );
+
+    // Negative control 2: explicit `land_width >= pitch` is refused to prevent shorting.
+    let mut touch_land = esp32_base;
+    touch_land.push(kv("land_width", 400_000));
+    assert!(
+        sdk::generate::<NoLead>(&request(Scope::Package, &touch_land)).is_err(),
+        "explicit land_width >= pitch must be refused"
+    );
+    Ok(())
+}

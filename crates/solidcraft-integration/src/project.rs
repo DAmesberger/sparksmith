@@ -2436,10 +2436,24 @@ fn pad_lands(pad: &PlacedPad<'_>, pick: u64, lands: &mut Vec<Land>) -> Result<Op
         .filter(|l| pad.placed.on_copper(*l))
         .collect();
     let shape = pad_outline::shape_contour(&local.shape, 0.0);
-    let mask = pad
-        .placed
-        .mask_expansion(pad.mask_expansion)
-        .and_then(|by| pad_outline::shape_contour(&local.shape, by));
+    let masks: Vec<pad_outline::Contour> = match &local.mask {
+        sparksmith_core::library::MaskRule::Windows(windows) => windows
+            .iter()
+            .filter_map(|w| {
+                let ring = w.shape.to_mm().flatten(pad_outline::FLATTEN_TOLERANCE_MM);
+                (ring.len() >= 3)
+                    .then(|| sparksmith_core::library::Outline::from_polygon_mm(&ring).ok())
+                    .flatten()
+                    .map(pad_outline::Contour::Outline)
+            })
+            .collect(),
+        _ => pad
+            .placed
+            .mask_expansion(pad.mask_expansion)
+            .and_then(|by| pad_outline::shape_contour(&local.shape, by))
+            .into_iter()
+            .collect(),
+    };
     let drills: Vec<Vec<Point>> = pad
         .drills()
         .iter()
@@ -2454,10 +2468,10 @@ fn pad_lands(pad: &PlacedPad<'_>, pick: u64, lands: &mut Vec<Land>) -> Result<Op
     for layer in opening_layers {
         let has_copper = layers.contains(&layer);
         let mut openings = drills.clone();
-        if (has_copper || copper == PadCopper::None)
-            && let Some(mask) = &mask
-        {
-            openings.push(flat(&pad.board(mask))?);
+        if has_copper || copper == PadCopper::None {
+            for mask in &masks {
+                openings.push(flat(&pad.board(mask))?);
+            }
         }
         let (copper_outline, bore) = match (&shape, has_copper) {
             (Some(shape), true) => (

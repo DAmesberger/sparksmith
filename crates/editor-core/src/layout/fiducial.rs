@@ -93,11 +93,9 @@ pub fn placed_fiducials(project: &Project) -> Vec<PlacedFiducial> {
             .filter(|ring| ring.len() >= 3 && polygon_contains(ring, at))
             .collect();
         let kept_out = !clear.is_empty();
-        if !kept_out && let Some(by) = pad.mask_expansion(board_mask) {
+        if !kept_out {
             clear.extend(
-                pad.pad
-                    .shape
-                    .offset_pieces(by, CHORD_MM)
+                pad.mask_pieces(board_mask, CHORD_MM)
                     .into_iter()
                     .map(|p| p.outer.transformed(&frame).flatten(CHORD_MM)),
             );
