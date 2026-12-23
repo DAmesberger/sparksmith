@@ -8168,9 +8168,10 @@ mod tests {
         let panel_files = state.export_mixed_panel(&out_dir)?;
         assert!(!panel_files.is_empty());
         assert!(
-            out_dir
+            !out_dir
                 .join("sensor-rig-mixed-panel/sensor-rig-odb.tgz")
-                .is_file()
+                .exists(),
+            "ODB++ export is temporarily disabled by default in v0.3.5"
         );
         assert!(
             out_dir

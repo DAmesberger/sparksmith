@@ -1723,14 +1723,6 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 return ask(state, "pin-ep-cite", Phase::PinCite);
             }
             let blind = !crate::searchable(text);
-            let lacks_table = blind || page_lacks_usable_pin_table(state, text);
-            if lacks_table && state.host_vision {
-                state.note = why;
-                state.pin_image_pages = needed_pages;
-                state.pin_images.clear();
-                state.pin_page_image_read = false;
-                return ask(state, "pin-page-image", Phase::PinText);
-            }
             if blind {
                 state.pin_page_blind = true;
                 state.pin_page_diagram = false;
@@ -1743,6 +1735,13 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                     ),
                 );
                 return check_errata_and_advance(state, text);
+            }
+            if page_lacks_usable_pin_table(state, text) && state.host_vision {
+                state.note = why;
+                state.pin_image_pages = needed_pages;
+                state.pin_images.clear();
+                state.pin_page_image_read = false;
+                return ask(state, "pin-page-image", Phase::PinText);
             }
             if is_diagram_only(state, text) {
                 state.pin_page_blind = false;
@@ -3635,13 +3634,13 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 )),
                 candidates: vec![
                     Candidate {
-                        value: "revise_pages".into(),
-                        title: "Revise the pin-table page range".into(),
+                        value: "give_up".into(),
+                        title: "Leave the pins unread".into(),
                         evidence: Vec::new(),
                     },
                     Candidate {
-                        value: "give_up".into(),
-                        title: "Leave the pins unread".into(),
+                        value: "revise_pages".into(),
+                        title: "Revise the pin-table page range".into(),
                         evidence: Vec::new(),
                     },
                 ],

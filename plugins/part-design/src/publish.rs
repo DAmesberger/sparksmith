@@ -1633,28 +1633,17 @@ fn page_has_ordering_scheme(page: &PageTokens) -> bool {
     if !has_context {
         return false;
     }
-    if has_table {
-        return true;
-    }
     let mut cues: Vec<&str> = Vec::new();
+    let mut has_scheme_cue = false;
     for w in &page.words {
         let s = w.as_str();
-        if matches!(
+        let is_scheme_cue = matches!(
             s,
             "scheme"
                 | "option"
                 | "options"
-                | "package"
-                | "pin"
-                | "pins"
                 | "temperature"
                 | "temp"
-                | "packing"
-                | "packaging"
-                | "tape"
-                | "reel"
-                | "tube"
-                | "tray"
                 | "voltage"
                 | "flash"
                 | "memory"
@@ -1666,15 +1655,24 @@ fn page_has_ordering_scheme(page: &PageTokens) -> bool {
                 | "suffix"
                 | "prefix"
                 | "combine"
-                | "marking"
                 | "grade"
                 | "example"
                 | "legend"
                 | "code"
-        ) && !cues.contains(&s)
+        );
+        if (is_scheme_cue
+            || matches!(
+                s,
+                "package" | "pin" | "pins" | "packing" | "packaging" | "tape" | "reel" | "tube"
+                    | "tray" | "marking"
+            ))
+            && !cues.contains(&s)
         {
+            if is_scheme_cue {
+                has_scheme_cue = true;
+            }
             cues.push(s);
-            if cues.len() >= 2 {
+            if has_scheme_cue && cues.len() >= 2 {
                 return true;
             }
         }
@@ -1897,6 +1895,11 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
     if page_has_ordering_scheme(page_tok) {
         return EarlyOrderingCheck::Admissible;
     }
+    // A cited ordering/packaging table page (which may list sibling orderables
+    // or continue onto `page + 1`, fetched by `pub-read`) is admissible.
+    if page_has_ordering_table_continuation(&raw) {
+        return EarlyOrderingCheck::Admissible;
+    }
     EarlyOrderingCheck::Inadmissible {
         page,
         reason: format!(
@@ -1904,6 +1907,19 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
             state.part, page, state.pages.document
         ),
     }
+}
+
+fn page_has_ordering_table_continuation(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "orderable part",
+        "ordering information",
+        "packaging information",
+        "order code",
+        "orderable device",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// Surface the early ordering-page admissibility card right after `read`,
@@ -5477,8 +5493,20 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
             let mut requests = vec![Request::Record {
                 decisions: vec![revised],
             }];
+            state.early_ordering_invalid = 0;
             requests.extend(ask(state, "read", Phase::Reading));
             return requests;
+        }
+        state.early_ordering_invalid = state.early_ordering_invalid.saturating_add(1);
+        if state.early_ordering_invalid >= 2 {
+            state.asking = None;
+            return unpublished(
+                state,
+                &format!(
+                    "stopped early: neither \"{}\" nor an ordering scheme was found on page {}",
+                    state.part, state.pages.ordering
+                ),
+            );
         }
         return ask(state, "pub-ordering-early", Phase::Reading);
     }
@@ -5511,6 +5539,11 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
             state.custom_mpn_actor = by.into();
             return ask(state, "pub-verify-mpn", Phase::PartNumber);
         }
+        state.early_ordering_invalid = state.early_ordering_invalid.saturating_add(1);
+        if state.early_ordering_invalid >= 2 {
+            state.asking = None;
+            return unpublished(state, "no valid choice was submitted");
+        }
         let phase = match what {
             "pub-number" => Phase::PartNumber,
             "pub-maker" => Phase::Manufacturer,
@@ -5526,9 +5559,18 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
             .iter()
             .all(|e| e.location == ORDERING_SCHEME_LOCATION)
     {
+        state.early_ordering_invalid = state.early_ordering_invalid.saturating_add(1);
+        if state.early_ordering_invalid >= 2 {
+            state.asking = None;
+            return unpublished(
+                state,
+                "composed order code requires verified scheme.segments",
+            );
+        }
         state.note = "Composed order codes require `scheme.segments` citing each printed segment quote on the ordering page.".into();
         return ask(state, "pub-number", Phase::PartNumber);
     }
+    state.early_ordering_invalid = 0;
     // The folder: recorded once the write answers, with what it wrote; or
     // now, kept in this project.
     if what == "pub-folder" {

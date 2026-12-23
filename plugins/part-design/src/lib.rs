@@ -758,6 +758,12 @@ pub struct State {
     /// True once the `pins` model step was answered with `pin_images` in context.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pin_page_image_read: bool,
+    /// Consecutive invalid answers on `pages/revise`, bounding retries.
+    #[serde(default)]
+    pub page_revise_invalid: u8,
+    /// Consecutive invalid answers on `pages/ordering-admissibility`, bounding retries.
+    #[serde(default)]
+    pub early_ordering_invalid: u8,
     /// Whether the host supports vision / rendered page images.
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_vision: bool,
@@ -3158,6 +3164,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_images: Vec::new(),
                 pin_image_pages: Vec::new(),
                 pin_page_image_read: false,
+                page_revise_invalid: 0,
+                early_ordering_invalid: 0,
                 host_vision: host.vision,
                 number_page_blind: false,
                 pin_edit: String::new(),
@@ -5638,6 +5646,12 @@ fn handle_pages_revise(
         parse_page_range(parsed.value.trim())
     };
     let Some((first, last)) = range else {
+        state.page_revise_invalid = state.page_revise_invalid.saturating_add(1);
+        if parsed.value.trim().eq_ignore_ascii_case("revise_pages")
+            || state.page_revise_invalid >= 2
+        {
+            return pins::give_up_after_revise(state);
+        }
         state.note =
             "Give a valid page range such as \"18-20\" (or fields pin_table/pin_table_last), or choose \"give_up\".".into();
         return ask(state, "pages-revise", Phase::Pins);
@@ -5649,6 +5663,10 @@ fn handle_pages_revise(
         .or_else(|| state.sheets.first())
         .map_or(0, |s| s.pages);
     if first == 0 || last < first || (max_page > 0 && last > max_page) {
+        state.page_revise_invalid = state.page_revise_invalid.saturating_add(1);
+        if state.page_revise_invalid >= 2 {
+            return pins::give_up_after_revise(state);
+        }
         state.note = format!(
             "Page range {first}-{last} is outside {} (pages 1 to {max_page}).",
             state.pages.document
@@ -5656,11 +5674,16 @@ fn handle_pages_revise(
         return ask(state, "pages-revise", Phase::Pins);
     }
     if last - first + 1 > MAX_PIN_TABLE_PAGES {
+        state.page_revise_invalid = state.page_revise_invalid.saturating_add(1);
+        if state.page_revise_invalid >= 2 {
+            return pins::give_up_after_revise(state);
+        }
         state.note = format!(
             "The revised pin table runs from page {first} to {last}, more than {MAX_PIN_TABLE_PAGES} pages."
         );
         return ask(state, "pages-revise", Phase::Pins);
     }
+    state.page_revise_invalid = 0;
     state.pages.pin_table = first;
     state.pages.pin_table_last = if last > first { last } else { 0 };
     state.page_revisions = state.page_revisions.saturating_add(1);
