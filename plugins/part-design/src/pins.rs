@@ -1914,6 +1914,9 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
     let check = not_on_page(state, text);
     match check {
         None => {
+            if let Some(why) = footnote_refusal(state, text) {
+                return refused(state, why);
+            }
             state.pin_page_blind = false;
             state.pin_page_diagram = false;
             state.pin_page_image_read = false;
@@ -2412,6 +2415,158 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Refuse submitted pin names or function labels that retain a datasheet
+/// footnote marker (Unicode superscript digit or confirmed parenthesized
+/// footnote number like `PC14-OSC32_IN(5)`), while preserving punctuated pin
+/// names (`QH'`, `PD[3]`, `Coll.`, `D1(0)`) and real indexed pins (`D(1)`).
+pub fn footnote_refusal(state: &State, text: &str) -> Option<String> {
+    let mut cached_words: Option<Vec<String>> = None;
+    let mut cached_norm: Option<String> = None;
+    for row in &state.chunk_rows {
+        let raw_name = row.name.trim();
+        if let Some(ft) = crate::modes::split_trailing_footnote(raw_name)
+            && is_confirmed_footnote(text, &mut cached_words, &mut cached_norm, &ft)
+        {
+            return Some(format!(
+                "Pin {} name \"{raw_name}\" includes a datasheet footnote marker; give the clean pin name \"{}\" without the footnote mark.",
+                row.number, ft.clean
+            ));
+        }
+        for label in &row.labels {
+            let raw_label = label.trim();
+            if let Some(ft) = crate::modes::split_trailing_footnote(raw_label)
+                && is_confirmed_footnote(text, &mut cached_words, &mut cached_norm, &ft)
+            {
+                return Some(format!(
+                    "Pin {}, function \"{raw_label}\" includes a datasheet footnote marker; give the clean function label \"{}\" without the footnote mark.",
+                    row.number, ft.clean
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn is_confirmed_footnote(
+    text: &str,
+    cached_words: &mut Option<Vec<String>>,
+    cached_norm: &mut Option<String>,
+    ft: &crate::modes::TrailingFootnote<'_>,
+) -> bool {
+    if ft.is_superscript || ft.nums.len() > 1 {
+        return true;
+    }
+    ft.nums
+        .first()
+        .is_some_and(|&num| page_confirms_footnote(text, cached_words, cached_norm, ft.clean, num))
+}
+
+fn has_exact_indexed_token(norm_text: &str, clean_low: &str, idx: u32) -> bool {
+    let needle = format!("{clean_low}({idx})");
+    norm_text.split(crate::modes::is_word_separator).any(|tok| {
+        let trimmed = tok.trim_matches(|c: char| crate::modes::is_edge_punct(c) && c != ')');
+        trimmed.eq_ignore_ascii_case(&needle)
+    })
+}
+
+fn line_has_two_alpha_words(rest: &str) -> bool {
+    let mut alpha_words = 0usize;
+    for tok in rest.split_whitespace() {
+        let letters = tok.bytes().filter(u8::is_ascii_alphabetic).count();
+        if letters >= 2 {
+            alpha_words += 1;
+            if alpha_words >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn page_has_footnote_definition(text: &str, num: u32) -> bool {
+    let num_s = num.to_string();
+    let dotted = format!("{num_s}.");
+    let paren = format!("({num_s})");
+    let note_prefix = format!("note {num_s}");
+    let fn_prefix = format!("footnote {num_s}");
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix(&dotted)
+            && rest.starts_with(char::is_whitespace)
+            && line_has_two_alpha_words(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = line.strip_prefix(&paren)
+            && rest.starts_with(char::is_whitespace)
+            && line_has_two_alpha_words(rest)
+        {
+            return true;
+        }
+        let low = line.to_ascii_lowercase();
+        for prefix in [&note_prefix, &fn_prefix] {
+            if let Some(rest) = low.strip_prefix(prefix)
+                && rest.starts_with(['.', ':', ')', ' ', '\t'])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn page_confirms_footnote(
+    text: &str,
+    cached_words: &mut Option<Vec<String>>,
+    cached_norm: &mut Option<String>,
+    clean: &str,
+    num: u32,
+) -> bool {
+    let norm = cached_norm
+        .get_or_insert_with(|| crate::modes::normalize_page_for_pin_match(text))
+        .as_str();
+    let clean_low = clean.to_ascii_lowercase();
+    // Guard: an adjacent indexed sibling like `D(0)` or `D(2)` beside `D(1)`
+    // indicates a real indexed bus/channel pin name, not a footnote mark.
+    if has_exact_indexed_token(norm, &clean_low, num.saturating_sub(1))
+        || has_exact_indexed_token(norm, &clean_low, num.saturating_add(1))
+    {
+        return false;
+    }
+    // 1. Clean name printed without the footnote mark on the pin-table page(s).
+    let clean_words = crate::modes::words(clean);
+    if !clean_words.is_empty() {
+        let words = cached_words.get_or_insert_with(|| crate::modes::words(text));
+        if words
+            .windows(clean_words.len())
+            .any(|win| win == clean_words.as_slice())
+        {
+            return true;
+        }
+    }
+    // 2. Pin-table page(s) carry a footnote definition for `num`.
+    if page_has_footnote_definition(text, num) {
+        return true;
+    }
+    // 3. Same `({num})` footnote mark appears on another distinct identifier
+    //    on the page (covers multi-page tables where `pin-cite-chunk` reads
+    //    only the chunk's page and not the table's final footnote page).
+    for tok in norm.split(crate::modes::is_word_separator) {
+        let trimmed = tok.trim_matches(|c: char| crate::modes::is_edge_punct(c) && c != ')');
+        if let Some(other) = crate::modes::split_trailing_footnote(trimmed)
+            && !other.is_superscript
+            && other.nums.contains(&num)
+            && !other.clean.eq_ignore_ascii_case(clean)
+        {
+            let other_low = other.clean.to_ascii_lowercase();
+            if !has_exact_indexed_token(norm, &other_low, 0) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Each row of the chunk as decisions: `pin/<n>`, its name and printed
@@ -3172,10 +3327,12 @@ fn chunk_edit(
             ));
         }
         let raw_name = row.name.trim();
-        let clean_name = crate::modes::strip_trailing_footnote(raw_name);
-        if !clean_name.is_empty() && clean_name != raw_name {
+        if let Some(ft) = crate::modes::split_trailing_footnote(raw_name)
+            && ft.is_superscript
+        {
             return Err(format!(
-                "Pin {number} name \"{raw_name}\" includes a datasheet footnote marker; give the clean pin name \"{clean_name}\" without the footnote mark."
+                "Pin {number} name \"{raw_name}\" includes a datasheet footnote marker; give the clean pin name \"{}\" without the footnote mark.",
+                ft.clean
             ));
         }
         if let Some(page) = row.page {
@@ -3209,10 +3366,12 @@ fn chunk_edit(
         };
         for function in &row.functions {
             let raw_label = function.label.trim();
-            let clean_label = crate::modes::strip_trailing_footnote(raw_label);
-            if !clean_label.is_empty() && clean_label != raw_label {
+            if let Some(ft) = crate::modes::split_trailing_footnote(raw_label)
+                && ft.is_superscript
+            {
                 return Err(format!(
-                    "Pin {number}, function \"{raw_label}\" includes a datasheet footnote marker; give the clean function label \"{clean_label}\" without the footnote mark."
+                    "Pin {number}, function \"{raw_label}\" includes a datasheet footnote marker; give the clean function label \"{}\" without the footnote mark.",
+                    ft.clean
                 ));
             }
             let direction = function.direction.trim();
@@ -7758,7 +7917,14 @@ mod nc_tests {
         st.terminals = 48;
         st.pages.document = "stm32f103.pdf".into();
         st.pages.pin_table = 28;
-        // 1. Submitting `PC14-OSC32_IN(5)` with the footnote mark MUST be refused with guidance.
+        st.pages.pin_table_last = 33;
+        // Real STM32F103 (`0068`) pin-table text: p. 28 carries `(5)` on PC13/PC14/PC15
+        // and p. 33 carries `5. PC13, PC14 and PC15 are supplied through the power switch...`
+        let p28_only = "=== page 28 ===\nPin  Pin name  Type(1)\n2  PC13-TAMPER-\nRTC(5)  I/O\n3  PC14-OSC32_IN(5)  I/O\n4  PC15-OSC32_OUT(5)  I/O\n";
+        let p28_to_33 = format!(
+            "{p28_only}=== page 29 ===\n10  PA0-WKUP  I/O  USART2_CTS(9)\n=== page 33 ===\n5. PC13, PC14 and PC15 are supplied through the power switch.\n9. This alternate function can be remapped by software to some other port pins.\n"
+        );
+        // 1. Submitting `PC14-OSC32_IN(5)` MUST be refused both with full p. 28..33 AND chunk-only p. 28.
         let bad_chunk = r#"{
             "peripherals": [],
             "pins": [{
@@ -7769,29 +7935,68 @@ mod nc_tests {
                 "functions": [{"label": "PC14-OSC32_IN", "direction": "bidirectional", "signal": "digital"}]
             }]
         }"#;
-        let err = edit_params(&st, bad_chunk)
-            .err()
-            .ok_or("pin name with trailing footnote (5) must be refused")?;
+        let edited_bad = edit_params(&st, bad_chunk)?;
+        st.chunk_rows = edited_bad.seen;
+        assert_eq!(not_on_page(&st, &p28_to_33), None);
+        let err = footnote_refusal(&st, &p28_to_33)
+            .ok_or("pin name with trailing footnote (5) must be refused on full pin table")?;
         assert!(
             err.contains("footnote") && err.contains("PC14-OSC32_IN"),
             "refusal should guide author to clean PC14-OSC32_IN: {err}"
         );
-        // 2. Submitting footnote mark on a function label MUST also be refused.
+        let chunk_err = footnote_refusal(&st, p28_only)
+            .ok_or("pin name with shared trailing footnote (5) must be refused on chunk-only p. 28")?;
+        assert!(chunk_err.contains("footnote") && chunk_err.contains("PC14-OSC32_IN"), "{chunk_err}");
+
+        // 2. Submitting footnote mark on a function label (`USART2_CTS(9)`) MUST also be refused.
         let bad_fn = r#"{
             "peripherals": [],
             "pins": [{
-                "number": "3",
-                "name": "PC14-OSC32_IN",
+                "number": "10",
+                "name": "PA0-WKUP",
                 "type": "I/O",
-                "page": 28,
-                "functions": [{"label": "PC14-OSC32_IN(5)", "direction": "bidirectional", "signal": "digital"}]
+                "page": 29,
+                "functions": [{"label": "USART2_CTS(9)", "direction": "input", "signal": "digital"}]
             }]
         }"#;
-        let fn_err = edit_params(&st, bad_fn)
+        let edited_bad_fn = edit_params(&st, bad_fn)?;
+        st.chunk_rows = edited_bad_fn.seen;
+        let fn_err = footnote_refusal(&st, &p28_to_33)
+            .ok_or("function label with trailing footnote (9) must be refused")?;
+        assert!(fn_err.contains("footnote") && fn_err.contains("USART2_CTS"), "{fn_err}");
+
+        // 3. Unicode superscript (`VDD¹`) and multi-number (`VDD(1,2)`) footnotes MUST be refused.
+        let bad_sup = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "1",
+                "name": "VDD¹",
+                "type": "S",
+                "page": 28,
+                "functions": [{"label": "VDD", "direction": "power_input", "signal": "power"}]
+            }]
+        }"#;
+        let sup_err = edit_params(&st, bad_sup)
             .err()
-            .ok_or("function label with trailing footnote (5) must be refused")?;
-        assert!(fn_err.contains("footnote") && fn_err.contains("PC14-OSC32_IN"), "{fn_err}");
-        // 3. Clean `PC14-OSC32_IN` parses cleanly AND matches page text printing `PC14-OSC32_IN(5)`.
+            .ok_or("superscript footnote VDD¹ must be refused")?;
+        assert!(sup_err.contains("footnote") && sup_err.contains("VDD"), "{sup_err}");
+        let bad_multi = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "1",
+                "name": "VDD(1,2)",
+                "type": "S",
+                "page": 28,
+                "functions": [{"label": "VDD", "direction": "power_input", "signal": "power"}]
+            }]
+        }"#;
+        let edited_multi = edit_params(&st, bad_multi)?;
+        st.chunk_rows = edited_multi.seen;
+        let multi_err = footnote_refusal(&st, "=== page 28 ===\n1  VDD(1,2)  S\n")
+            .ok_or("multi-number footnote VDD(1,2) must be refused")?;
+        assert!(multi_err.contains("footnote") && multi_err.contains("VDD"), "{multi_err}");
+
+        // 4. Clean `PC14-OSC32_IN` parses cleanly, matches printed `PC14-OSC32_IN(5)`, and has no footnote refusal.
         let ok_chunk = r#"{
             "peripherals": [],
             "pins": [{
@@ -7804,8 +8009,129 @@ mod nc_tests {
         }"#;
         let edited = edit_params(&st, ok_chunk)?;
         st.chunk_rows = edited.seen;
-        let p28 = "=== page 28 ===\nPin  Name  Type\n3  PC14-OSC32_IN(5)  I/O\n";
-        assert_eq!(not_on_page(&st, p28), None, "clean PC14-OSC32_IN must match printed PC14-OSC32_IN(5)");
+        assert_eq!(not_on_page(&st, &p28_to_33), None, "clean PC14-OSC32_IN must match printed PC14-OSC32_IN(5)");
+        assert_eq!(footnote_refusal(&st, &p28_to_33), None);
+        Ok(())
+    }
+
+    #[test]
+    fn rc4_real_pin_names_json_never_refused_and_indexed_d1_preserved() -> Result<(), Box<dyn std::error::Error>> {
+        const REAL_PIN_NAMES_JSON: &str = include_str!("fixtures/real-pin-names.json");
+        let real_names: BTreeMap<String, String> =
+            codec::read(REAL_PIN_NAMES_JSON.as_bytes(), 128 * 1024)
+                .map_err(|e| format!("failed to parse real-pin-names.json: {e:?}"))?;
+        assert!(
+            real_names.len() >= 250,
+            "expected full real-pin-names.json fixture, got {}",
+            real_names.len()
+        );
+
+        #[derive(Serialize)]
+        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+        struct TestFn<'a> {
+            label: &'a str,
+            direction: &'static str,
+            signal: &'static str,
+        }
+        #[derive(Serialize)]
+        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+        struct TestPin<'a> {
+            number: &'static str,
+            name: &'a str,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            page: u32,
+            functions: Vec<TestFn<'a>>,
+        }
+        #[derive(Serialize)]
+        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+        struct TestChunk<'a> {
+            peripherals: Vec<&'static str>,
+            pins: Vec<TestPin<'a>>,
+        }
+
+        let mut st = crate::tests::started("TestChip")?;
+        st.code = "SOIC-8".into();
+        st.terminals = 8;
+        st.pages.document = "test.pdf".into();
+        st.pages.pin_table = 2;
+        st.pages.pin_table_last = 2;
+        st.type_map.insert("I/O".into(), vec!["bidirectional".into()]);
+
+        // Every real punctuated pin name / function label in real-pin-names.json
+        // (plus the 10 rc3-reported examples and true-overbar names) MUST NOT be flagged as a footnote.
+        let extra = [
+            "QH'",
+            "PD[3]",
+            "SO/SIO[1]",
+            "P0.14/TRACEDATA[3]",
+            "ASO[0]",
+            "Coll.",
+            "~{Q}H",
+            "~{SLEEP}",
+            "~{ENABLE}",
+            "~{SRCLR}",
+        ];
+        for name in real_names.keys().map(String::as_str).chain(extra) {
+            assert_eq!(
+                crate::modes::split_trailing_footnote(name),
+                None,
+                "real pin name {name:?} must never be split as a footnote"
+            );
+            let chunk = crate::json(&TestChunk {
+                peripherals: Vec::new(),
+                pins: vec![TestPin {
+                    number: "1",
+                    name,
+                    kind: "I/O",
+                    page: 2,
+                    functions: vec![TestFn {
+                        label: name,
+                        direction: "bidirectional",
+                        signal: "digital",
+                    }],
+                }],
+            });
+            let edited = edit_params(&st, &chunk)
+                .map_err(|why| format!("edit_params refused real pin name {name:?}: {why}"))?;
+            st.chunk_rows = edited.seen;
+            let page = format!("=== page 2 ===\nPin  Name  Type\n1  {name}  I/O\n");
+            assert_eq!(
+                footnote_refusal(&st, &page),
+                None,
+                "footnote_refusal must not refuse real pin name {name:?}"
+            );
+        }
+
+        // Real indexed pin name `D(1)` (with sibling `D(0)`/`D(2)`, or standalone without
+        // footnote 1 / bare `D`) MUST be preserved; when footnote `1.` or bare `D` confirms
+        // `(1)` is a footnote, it MUST be refused.
+        let d1_chunk = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "2",
+                "name": "D(1)",
+                "type": "I/O",
+                "page": 2,
+                "functions": [{"label": "D(1)", "direction": "bidirectional", "signal": "digital"}]
+            }]
+        }"#;
+        let edited_d1 = edit_params(&st, d1_chunk)?;
+        st.chunk_rows = edited_d1.seen;
+        let bus_page = "=== page 2 ===\n1  D(0)  I/O\n2  D(1)  I/O\n3  D(2)  I/O\n1. Pull unused inputs low.\n";
+        assert_eq!(footnote_refusal(&st, bus_page), None, "indexed bus D(0)/D(1)/D(2) must not be refused");
+        let solo_d1_page = "=== page 2 ===\n2  D(1)  I/O\n";
+        assert_eq!(footnote_refusal(&st, solo_d1_page), None, "unconfirmed D(1) without footnote or bare D must not be refused");
+        let fn_d1_page = "=== page 2 ===\n2  D(1)  I/O\n1. Connect through external pull-up resistor.\n";
+        assert!(
+            footnote_refusal(&st, fn_d1_page).is_some(),
+            "D(1) on a page with footnote 1. and no D(0)/D(2) sibling must be refused"
+        );
+        let clean_d_page = "=== page 2 ===\n2  D(1)  I/O\nDescription: D is the serial data line.\n";
+        assert!(
+            footnote_refusal(&st, clean_d_page).is_some(),
+            "D(1) on a page that also prints bare D must be refused"
+        );
         Ok(())
     }
 }

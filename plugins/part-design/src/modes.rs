@@ -820,7 +820,7 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 /// Whether `c` separates words in table cells or CJK/fullwidth text.
-fn is_word_separator(c: char) -> bool {
+pub(crate) fn is_word_separator(c: char) -> bool {
     c.is_whitespace()
         || c == '/'
         || matches!(
@@ -836,7 +836,7 @@ fn is_word_separator(c: char) -> bool {
 /// Whether `c` is edge punctuation or a quotation mark (ASCII or typographic
 /// Unicode quotes such as `“U”` / `‘K’` / `«U»`) that bounds a cell or quoted
 /// code and should be trimmed from token ends.
-fn is_edge_punct(c: char) -> bool {
+pub(crate) fn is_edge_punct(c: char) -> bool {
     matches!(
         c,
         ',' | ';'
@@ -901,10 +901,105 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 /// Whether `c` is a Unicode superscript digit (`⁰`..`⁹`) used for datasheet
 /// footnote markers (e.g. `VDD¹`, `RESET¹²`).
 fn is_superscript_digit(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00B9}' | '\u{00B2}' | '\u{00B3}' | '\u{2070}' | '\u{2074}'..='\u{2079}'
-    )
+    superscript_digit_value(c).is_some()
+}
+
+fn superscript_digit_value(c: char) -> Option<u32> {
+    match c {
+        '\u{2070}' => Some(0),
+        '\u{00B9}' => Some(1),
+        '\u{00B2}' => Some(2),
+        '\u{00B3}' => Some(3),
+        '\u{2074}' => Some(4),
+        '\u{2075}' => Some(5),
+        '\u{2076}' => Some(6),
+        '\u{2077}' => Some(7),
+        '\u{2078}' => Some(8),
+        '\u{2079}' => Some(9),
+        _ => None,
+    }
+}
+
+/// Trailing datasheet footnote marker split from a pin name or function label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrailingFootnote<'a> {
+    /// Identifier with only the trailing footnote marker(s) removed.
+    pub clean: &'a str,
+    /// Footnote number(s) removed (`1..=99`).
+    pub nums: Vec<u32>,
+    /// Whether any Unicode superscript digit was removed.
+    pub is_superscript: bool,
+}
+
+/// Detect a literal trailing datasheet footnote marker on a submitted pin name
+/// or function label without stripping ordinary trailing punctuation (`'`, `]`,
+/// `.`, `+`, `-`, `#`, `}`, etc.).
+///
+/// Returns `Some` only when one or more trailing Unicode superscript digits
+/// (`¹`..`⁹`, `⁰`) or trailing parenthesized 1..=2 digit footnote numbers
+/// `(1)`..`(99)` / `(1,2)` are actually removed from the very end of `raw`.
+pub(crate) fn split_trailing_footnote(raw: &str) -> Option<TrailingFootnote<'_>> {
+    let mut s = raw;
+    let mut nums = Vec::new();
+    let mut is_superscript = false;
+    loop {
+        // 1. Trailing Unicode superscript digits (e.g. `VREF¹`, `VDD¹²`).
+        let stripped_sup = s.trim_end_matches(is_superscript_digit);
+        if stripped_sup.len() < s.len() && !stripped_sup.is_empty() {
+            let sup_tail = &s[stripped_sup.len()..];
+            let mut val: u32 = 0;
+            let mut digits = 0usize;
+            for ch in sup_tail.chars() {
+                if let Some(d) = superscript_digit_value(ch) {
+                    val = val.saturating_mul(10).saturating_add(d);
+                    digits += 1;
+                }
+            }
+            if (1..=2).contains(&digits) && (1..=99).contains(&val) {
+                nums.push(val);
+            }
+            is_superscript = true;
+            s = stripped_sup;
+            continue;
+        }
+        // 2. Trailing parenthesized 1..=2 digit footnote(s), e.g. `VDD(1)`, `PC14-OSC32_IN(5)`, `VDD(1,2)`.
+        if let Some(before_close) = s.strip_suffix(')')
+            && let Some(open_idx) = before_close.rfind('(')
+        {
+            let prefix = &before_close[..open_idx];
+            let inside = &before_close[open_idx + 1..];
+            let mut parsed = Vec::new();
+            let valid_nums = !inside.is_empty()
+                && inside.split(',').all(|part| {
+                    let p = part.trim();
+                    if (1..=2).contains(&p.len())
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = p.parse::<u32>()
+                        && (1..=99).contains(&n)
+                    {
+                        parsed.push(n);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            let prefix_ok = !prefix.is_empty()
+                && prefix.chars().next_back().is_some_and(|c| {
+                    c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '#' | ')')
+                });
+            if valid_nums && prefix_ok {
+                nums.extend(parsed);
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    (s.len() < raw.len() && !s.is_empty()).then_some(TrailingFootnote {
+        clean: s,
+        nums,
+        is_superscript,
+    })
 }
 
 /// Whether `c` is an overbar / macron character used by PDF text layers to
