@@ -6,7 +6,7 @@ Find the pages that hold:
 - the pin table of this part, not another variant's (the pin numbers with their names and functions): its first page, and its last page when it runs on over the next pages (a table continued from one page to the next), so that every row is read,
 - the mechanical drawing of the package,
 - the recommended land pattern, when the datasheet has one,
-- the ordering table (the orderable part numbers with their packages), when it has one.
+- the ordering table (the orderable part numbers with their packages), when it has one; when the ordering table is in another of the datasheets, also give that datasheet's exact title in `ordering_document`,
 - each function table that prints a type for each function of a pin (an IO MUX table, and a low-power IO MUX table when there is one), when the pin table prints only one type per pin; one may be in another of the datasheets (a chip's datasheet beside its module's).
 - up to three pages with the recommended operating conditions and electrical characteristics for this exact ordering code, excluding absolute maximum ratings,
 - the page with a typical application schematic or reference circuit for this device, when present,

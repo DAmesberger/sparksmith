@@ -18,7 +18,7 @@ Each item has:
 - `location`: optional section or table heading (e.g. `"§5.3"`, `"Electrical Characteristics"`).
 - `label`: printed parameter name on that line.
 - `value`: exact number(s) and unit together, preserving sign (`±`, `+`, `-`), range (`3–30 V`, `-40 to +85 °C`), SI prefix and case (e.g. `"3.3 V"`, `"600 mA"`, `"±200 mA"`, `"3–30 V"`, `"0–70 °C"`, `"0.7 MHz"`, `"0.3 V/µs"`).
-- `conditions`: list of operating or test conditions printed on that row (e.g. `["VIN = 4.3 V", "IOUT = 10 mA"]`, `["TA = 25 °C"]`), or `[]` when none apply.
+- `conditions`: list of operating, test, or scope qualifiers printed on that row (e.g. `["VIN = 4.3 V", "IOUT = 10 mA"]`, `["TA = 25 °C"]`, `["VDDA"]`, `["per I/O pin"]`, `["total VDD"]`), or `[]` when none apply. When a datasheet specifies ratings for multiple supply rails (such as `VDD`, `VDDA`, `VDDIO`, `VBAT`, `VBB`) or distinguishes per-pin from total package limits (`per I/O pin` vs `total VDD`), always include the printed rail or scope qualifier in `conditions` so each distinct rating is preserved without conflict.
 - `quote`: verbatim contiguous passage from that page containing the label, value (and column unit for table rows) and any conditions, up to 256 bytes.
 
 Example items for a fictional part:

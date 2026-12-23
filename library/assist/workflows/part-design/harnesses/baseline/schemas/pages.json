@@ -7,6 +7,7 @@
     "drawing": {"type": "integer", "help": "The page of the package's mechanical drawing"},
     "land_pattern": {"type": "integer", "help": "The page of the recommended land pattern", "optional": true},
     "ordering": {"type": "integer", "help": "The page of the ordering table", "optional": true},
+    "ordering_document": {"type": "text", "help": "The datasheet's title holding the ordering table, when it is another datasheet than document", "optional": true},
     "function_tables": {"type": "list", "help": "Each function table that prints a type for each function of a pin (an IO MUX table, a low-power IO MUX table), when the pin table prints one type per pin: page, and document when it is another datasheet than document", "optional": true},
     "ratings": {"type": "list", "help": "Up to three page numbers with operating ratings for the exact order code", "optional": true},
     "reference_circuit": {"type": "integer", "help": "Page with the recommended application circuit for this device, when present", "optional": true},

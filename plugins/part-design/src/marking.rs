@@ -142,6 +142,10 @@ pub struct Marking {
     /// Reason carried across `"mark-clear"` before finishing unmarked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clear_why: String,
+    /// Optional marking finish (`laser_etch`, `laser_etch_metal`, `ink_white`,
+    /// `printed_label`, `engraved`) forwarded to `library.set_marking`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
     pub missing: Vec<String>,
     /// `marked`, `unmarked`, or empty before the step ends.
     pub status: String,
@@ -251,6 +255,7 @@ pub fn start(state: &mut State) -> Vec<Request> {
     marking.attempt = 1;
     marking.note.clear();
     marking.headings.clear();
+    marking.finish = None;
     if state.root_id == 0 {
         return finish(state, "unmarked", "no part was made to mark.");
     }
@@ -267,7 +272,7 @@ fn after_draft(state: &mut State) -> Vec<Request> {
         if state.marking.order_table {
             return page_found(
                 state,
-                state.pages.document.clone(),
+                state.pages.ordering_doc().to_string(),
                 state.pages.ordering,
                 "rule:order-table",
             );
@@ -501,6 +506,8 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Input<'a> {
                 items: Vec<Item<'a>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                finish: Option<&'a str>,
             }
             let item = match &marking.artwork {
                 Some(artwork) => Item::Artwork {
@@ -530,7 +537,10 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                 json(&Set {
                     expected_revision: state.revision,
                     draft: state.component_draft,
-                    marking: Input { items: vec![item] },
+                    marking: Input {
+                        items: vec![item],
+                        finish: marking.finish.as_deref().filter(|f| !f.is_empty()),
+                    },
                 }),
                 &[],
             )
@@ -657,56 +667,97 @@ fn detect_line_separators(page: &str, lines: &[Line]) -> Vec<Vec<String>> {
 
 /// Detect compact SOT/small-package legend diagrams (e.g. 0009 AO3400A p. 1:
 /// `PN - Part number code`, `W - Year and week code`, `A - Assembly location code`,
-/// diagram line `P N W AL`) where a fixed device code substitutes for a legend
-/// alias (`PN`/`XX`) beside 1-character placeholder letters printed in a single
-/// compact row without spaces between fields.
+/// diagram line `P N W AL`; or 2745 `[placeholder("A"), text("J")]` -> `AJ`) where
+/// a fixed text part appears at any position alongside 1-character uppercase
+/// placeholder letters printed in a single compact row without spaces between fields.
 fn legend_diagram_is_compact(page: &str, line: &Line) -> bool {
-    let Some(first) = line.parts.first() else {
+    if line.parts.len() < 2 {
+        return false;
+    }
+    let mut fixed_idx: Option<usize> = None;
+    for (idx, part) in line.parts.iter().enumerate() {
+        match part.kind.as_str() {
+            "text" | "part_number" => {
+                if fixed_idx.is_some() {
+                    return false;
+                }
+                fixed_idx = Some(idx);
+            }
+            "placeholder" => {
+                let t = part.text.trim();
+                if t.len() != 1 || !t.bytes().all(|b| b.is_ascii_uppercase()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Some(text_idx) = fixed_idx else {
         return false;
     };
-    if first.kind != "text" || line.parts.len() < 2 {
-        return false;
-    }
-    let placeholders: Vec<&str> = line.parts[1..]
-        .iter()
-        .filter(|p| p.kind == "placeholder")
-        .map(|p| p.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if placeholders.len() != line.parts.len() - 1
-        || !placeholders.iter().all(|p| p.len() == 1 && p.bytes().all(|b| b.is_ascii_uppercase()))
-    {
-        return false;
-    }
-    let mut part_code_alias: Option<String> = None;
+    let mut part_code_aliases: Vec<String> = Vec::new();
+    let mut has_any_legend = false;
     for raw in page.lines() {
         let low = raw.to_ascii_lowercase();
-        if !(low.contains("part number code")
-            || low.contains("device code")
-            || low.contains("product code"))
-        {
-            continue;
-        }
         let mut toks = raw.split_whitespace();
         let Some(alias) = toks.next() else { continue };
         let Some(sep) = toks.next() else { continue };
-        if matches!(sep, "-" | "=" | ":" | "\u{2013}" | "\u{2014}")
-            && (2..=4).contains(&alias.len())
-            && alias.bytes().all(|b| b.is_ascii_uppercase())
+        if !matches!(sep, "-" | "=" | ":" | "\u{2013}" | "\u{2014}") {
+            continue;
+        }
+        if low.contains("part number code")
+            || low.contains("device code")
+            || low.contains("product code")
+            || low.contains("marking code")
+            || low.contains("type code")
         {
-            part_code_alias = Some(alias.to_ascii_uppercase());
-            break;
+            has_any_legend = true;
+            if (1..=4).contains(&alias.len())
+                && alias.bytes().all(|b| b.is_ascii_uppercase())
+                && !part_code_aliases.iter().any(|a| a == alias)
+            {
+                part_code_aliases.push(alias.to_ascii_uppercase());
+            }
+        } else if low.contains("date code")
+            || low.contains("lot code")
+            || low.contains("year")
+            || low.contains("week")
+            || low.contains("month")
+            || low.contains("assembly")
+            || low.contains("traceability")
+        {
+            has_any_legend = true;
         }
     }
-    let Some(alias) = part_code_alias else {
-        return false;
-    };
-    // Look for a short uppercase-only diagram line whose stripped letters begin
-    // with `alias` followed by all the placeholder letters in order (e.g. `P N W AL` -> `PNWAL`).
-    let mut expected_seq = alias;
-    for p in &placeholders {
-        expected_seq.push_str(p);
+    // Also allow matching the literal fixed text token itself (e.g. `"J"` in `[A, J]`)
+    // when the page prints a marking legend and a compact uppercase diagram row (`A J`).
+    let fixed_text = line.parts[text_idx].text.trim();
+    if has_any_legend
+        && (1..=4).contains(&fixed_text.len())
+        && fixed_text.bytes().all(|b| b.is_ascii_uppercase())
+        && !part_code_aliases.iter().any(|a| a == fixed_text)
+    {
+        part_code_aliases.push(fixed_text.to_ascii_uppercase());
     }
+    if part_code_aliases.is_empty() {
+        return false;
+    }
+    let expected_seqs: Vec<String> = part_code_aliases
+        .into_iter()
+        .map(|alias| {
+            let mut seq = String::new();
+            for (idx, part) in line.parts.iter().enumerate() {
+                if idx == text_idx {
+                    seq.push_str(&alias);
+                } else {
+                    seq.push_str(part.text.trim());
+                }
+            }
+            seq
+        })
+        .collect();
+    // Look for a short uppercase-only diagram line whose stripped letters begin
+    // with one of the expected sequences (e.g. `P N W AL` -> `PNWAL`, or `A J` -> `AJ`).
     page.lines().any(|raw| {
         let toks: Vec<&str> = raw.split_whitespace().collect();
         if toks.is_empty() || toks.len() > 8 {
@@ -719,7 +770,7 @@ fn legend_diagram_is_compact(page: &str, line: &Line) -> bool {
             return false;
         }
         let compact: String = toks.concat();
-        compact.starts_with(&expected_seq)
+        expected_seqs.iter().any(|seq| compact.starts_with(seq))
     })
 }
 
@@ -850,13 +901,31 @@ pub fn on_page(text: &str, quote: &str) -> bool {
 }
 
 /// The parts the page does not print, each as the model gave it.
+/// Before failing individual parts of a multi-part line, checks whether the
+/// joined line (`separator.unwrap_or("")`) is printed on `text` as a whole word
+/// (e.g. `A2YWWL`, `%%U-34A04B`, `XXXYW`, `AJ`).
 pub fn not_printed(text: &str, lines: &[Line]) -> Vec<String> {
-    lines
-        .iter()
-        .flat_map(|line| &line.parts)
-        .filter(|part| !on_page(text, &part.text))
-        .map(|part| format!("\"{}\"", part.text.trim()))
-        .collect()
+    let mut missing = Vec::new();
+    for line in lines {
+        if line.parts.len() > 1 {
+            let sep = line.separator.as_deref().unwrap_or("");
+            let joined: String = line
+                .parts
+                .iter()
+                .map(|p| p.text.trim())
+                .collect::<Vec<_>>()
+                .join(sep);
+            if !joined.is_empty() && on_page(text, &joined) {
+                continue;
+            }
+        }
+        for part in &line.parts {
+            if !on_page(text, &part.text) {
+                missing.push(format!("\"{}\"", part.text.trim()));
+            }
+        }
+    }
+    missing
 }
 
 /// Prefer a marking column on the actual orderable row to a heading
@@ -1397,6 +1466,7 @@ fn page_found(state: &mut State, document: String, page: u32, by: &str) -> Vec<R
     marking.image.clear();
     marking.image_read = false;
     marking.from_image = false;
+    marking.finish = None;
     ask(state, "mark-read", Phase::Marking)
 }
 
@@ -1978,6 +2048,8 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Read {
                 lines: Vec<Line>,
+                #[serde(default)]
+                finish: Option<String>,
             }
             let Some(read) = answers
                 .first()
@@ -1988,7 +2060,36 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
             if let Some(why) = shape(&state.part, &read.lines) {
                 return refused(state, why);
             }
+            let finish = match read
+                .finish
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                None => None,
+                Some(raw) => {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "laser_etch"
+                            | "laser_etch_metal"
+                            | "ink_white"
+                            | "printed_label"
+                            | "engraved"
+                    ) {
+                        Some(lower)
+                    } else {
+                        return refused(
+                            state,
+                            format!(
+                                "finish \"{raw}\" is not valid; give laser_etch, laser_etch_metal, ink_white, printed_label, or engraved (or omit finish)."
+                            ),
+                        );
+                    }
+                }
+            };
             state.marking.lines = read.lines;
+            state.marking.finish = finish;
             if !state.marking.image.is_empty() {
                 state.marking.image_read = true;
             }
@@ -2879,6 +2980,133 @@ mod tests {
         assert!(
             reqs_p0.iter().any(params_is_clear),
             "answering page 0 (no marking page) must call library.set_marking(null): {reqs_p0:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f8c_f13d_f13a_joined_lines_any_position_compact_legend_and_finish_forwarding()
+    -> Result<(), String> {
+        // 1. F8c: joined whole-word lines (A2YWWL, %%U-34A04B, XXXYW, AJ) pass not_printed
+        //    even when individual sub-parts are not standalone words on the page.
+        let joined_page = "=== page 12 ===\nPackage Marking\nA2YWWL\n%%U-34A04B\nXXXYW\nAJ\n";
+        let lines = vec![
+            Line {
+                parts: vec![
+                    Part { text: "A2".into(), kind: "text".into(), name: String::new() },
+                    Part { text: "YWW".into(), kind: "placeholder".into(), name: "date".into() },
+                    Part { text: "L".into(), kind: "placeholder".into(), name: "lot".into() },
+                ],
+                separator: None,
+            },
+            Line {
+                parts: vec![
+                    Part { text: "%%U".into(), kind: "placeholder".into(), name: "lot".into() },
+                    Part { text: "34A04B".into(), kind: "text".into(), name: String::new() },
+                ],
+                separator: Some("-".into()),
+            },
+            Line {
+                parts: vec![
+                    Part { text: "XXX".into(), kind: "text".into(), name: String::new() },
+                    Part { text: "YW".into(), kind: "placeholder".into(), name: "date".into() },
+                ],
+                separator: Some("".into()),
+            },
+            Line {
+                parts: vec![
+                    Part { text: "A".into(), kind: "placeholder".into(), name: "date".into() },
+                    Part { text: "J".into(), kind: "text".into(), name: String::new() },
+                ],
+                separator: None,
+            },
+        ];
+        assert!(
+            not_printed(joined_page, &lines).is_empty(),
+            "whole-word joined lines must pass not_printed: {:?}",
+            not_printed(joined_page, &lines)
+        );
+        // Negative control: fabricated joined token ZZ9Q must still fail!
+        let bad_lines = vec![Line {
+            parts: vec![
+                Part { text: "ZZ".into(), kind: "text".into(), name: String::new() },
+                Part { text: "9Q".into(), kind: "text".into(), name: String::new() },
+            ],
+            separator: None,
+        }];
+        assert_eq!(
+            not_printed(joined_page, &bad_lines),
+            vec!["\"ZZ\"", "\"9Q\""],
+            "unprinted split token ZZ9Q must remain refused"
+        );
+
+        // 2. F13d: legend_diagram_is_compact works with fixed text at any position (e.g. [placeholder("A"), text("J")]).
+        let diagram_p = "=== page 1 ===\nMARKING DIAGRAM\nA = Date code\nJ = Device code\nA J\n";
+        let line_aj = Line {
+            parts: vec![
+                Part { text: "A".into(), kind: "placeholder".into(), name: "date".into() },
+                Part { text: "J".into(), kind: "text".into(), name: String::new() },
+            ],
+            separator: None,
+        };
+        assert!(
+            legend_diagram_is_compact(diagram_p, &line_aj),
+            "[placeholder(A), text(J)] on compact legend diagram must detect compact separator"
+        );
+        assert_eq!(
+            detect_line_separators(diagram_p, core::slice::from_ref(&line_aj)),
+            vec![vec![String::new()]]
+        );
+
+        // 3. F13a: finish ("printed_label") is validated and forwarded in library.set_marking,
+        //    invalid finish is refused, and omitted finish is omitted from JSON.
+        let mut st = crate::tests::started("Omron G6K-2F-Y-DC5")?;
+        st.root_id = 1;
+        st.component_draft = 42;
+        st.revision = 7;
+        st.marking.attempts = 3;
+        st.marking.attempt = 1;
+        st.marking.document = "g6k.pdf".into();
+        st.marking.page = 5;
+        st.marking.text = "blob:p5".into();
+        st.open.clear();
+
+        // Invalid finish refused before mark-cite.
+        let reqs_bad = modelled(
+            &mut st,
+            "mark-lines",
+            &[r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"sparkle_paint"}"#.into()],
+            String::new(),
+        );
+        assert!(
+            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
+            "unknown finish must be refused: {reqs_bad:?}"
+        );
+        assert!(st.marking.note.contains("printed_label"));
+
+        // Valid finish "printed_label" forwarded to library.set_marking.
+        let _ = modelled(
+            &mut st,
+            "mark-lines",
+            &[r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"printed_label"}"#.into()],
+            String::new(),
+        );
+        assert_eq!(st.marking.finish.as_deref(), Some("printed_label"));
+        let reqs_ok = replied(
+            &mut st,
+            "mark-cite",
+            0,
+            String::new(),
+            r#"{"/text":"=== page 5 ===\nMarking: G6K printed adhesive label\n"}"#,
+            None,
+        );
+        assert!(
+            reqs_ok.iter().any(|r| matches!(
+                r,
+                Request::Call { entry, params, .. }
+                    if entry == "library.set_marking" && params.contains(r#""finish":"printed_label""#)
+            )),
+            "mark-set must forward finish to library.set_marking: {reqs_ok:?}"
         );
         Ok(())
     }

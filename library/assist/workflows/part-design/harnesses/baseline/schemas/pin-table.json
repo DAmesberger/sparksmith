@@ -3,7 +3,7 @@
   "fields": {
     "pins": {
       "type": "list",
-      "help": "One object per printed row with number, name, type, class, optional page, polarity (active_low|active_high), clock_edge (rising|falling|both), note, gpio {port,index}, options {pull,speed,initial_level,schmitt}, functions [{label,direction,signal,drive, optional output_enable {control,polarity}, peripheral,role,mux,mux_table,type,page,voltage_min_mv,voltage_max_mv,current_max_ua,current_kind (capability|limit),max_rate_khz,min_edge_ps,electrical_source {page,table},electrical_conditions [string],electrical_facts [{parameter,value,page,location,quote,conditions}]}]. Use printed labels and type codes, integer limits, one bidirectional function for a signal that goes both ways."
+      "help": "One object per printed row with number, name, type, class, optional page, optional unnamed (true only when the datasheet prints no name or function for a terminal, with a factual note and empty name/type), polarity (active_low|active_high), clock_edge (rising|falling|both), note, gpio {port,index}, options {pull,speed,initial_level,schmitt}, functions [{label,direction,signal,drive, optional output_enable {control,polarity}, peripheral,role,mux,mux_table,type,page,voltage_min_mv,voltage_max_mv,current_max_ua,current_kind (capability|limit),max_rate_khz,min_edge_ps,electrical_source {page,table},electrical_conditions [string],electrical_facts [{parameter,value,page,location,quote,conditions}]}]. Use printed labels and type codes, integer limits, one bidirectional function for a signal that goes both ways."
     },
     "peripherals": {
       "type": "list",

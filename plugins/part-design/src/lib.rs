@@ -409,6 +409,9 @@ pub struct Pages {
     pub drawing: u32,
     pub land_pattern: u32,
     pub ordering: u32,
+    /// The datasheet holding `ordering` when it is another datasheet than `document`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ordering_document: String,
     /// The function tables that print each function's own type (an IO MUX
     /// table, a low-power one), when the pin table prints one type a pin;
     /// each a page of a document given.
@@ -528,6 +531,23 @@ impl Pages {
             .find(|t| t.page == page)
             .or_else(|| self.function_tables.first())
     }
+
+    /// The document that holds the ordering table (`ordering_document` when
+    /// set to another datasheet, otherwise `document`).
+    pub fn ordering_doc(&self) -> &str {
+        if self.ordering_document.is_empty() {
+            &self.document
+        } else {
+            &self.ordering_document
+        }
+    }
+
+    /// Whether `ordering` lives in a different datasheet than `document`.
+    pub fn has_separate_ordering_doc(&self) -> bool {
+        self.ordering > 0
+            && !self.ordering_document.is_empty()
+            && self.ordering_document != self.document
+    }
 }
 
 /// A generator and its preset that carries the package's code.
@@ -581,6 +601,10 @@ pub struct State {
     /// Total fitting (or near-fit) presets across all pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub choices_total: u32,
+    /// Whether `library.match_generators` matched by explicit package/part
+    /// name rather than generic terminal/pitch/form criteria alone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub choices_named: bool,
     /// Held reply handle of `library.match_generators`, for reading further
     /// pages when the person asks for more presets.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -848,6 +872,9 @@ pub struct State {
     /// package's count, the pin table has ended.
     #[serde(default)]
     pub numbered: u32,
+    /// Committed exposed-pad / thermal-tab terminal count observed in pin rows.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ep_terminals: u32,
     /// The attempts on the chunk being read (from 1).
     #[serde(default)]
     pub chunk_attempt: u32,
@@ -1250,7 +1277,12 @@ fn drawing_pages(pages: &Pages) -> String {
 }
 
 fn pages_to_read(pages: &Pages) -> String {
-    let mut list: Vec<u32> = [pages.drawing, pages.ordering, pages.land_pattern]
+    let ordering = if pages.has_separate_ordering_doc() {
+        0
+    } else {
+        pages.ordering
+    };
+    let mut list: Vec<u32> = [pages.drawing, ordering, pages.land_pattern]
         .into_iter()
         .filter(|page| *page > 0)
         .collect();
@@ -1421,6 +1453,14 @@ fn request_for(state: &State, entry: &Open) -> Request {
             ]),
             &["/text"],
         ),
+        "read-ordering" => call(
+            "assist.document_text",
+            text_map(&[
+                ("document", state.pages.ordering_doc().to_string()),
+                ("pages", state.pages.ordering.to_string()),
+            ]),
+            &["/text"],
+        ),
         "package" => Request::Model {
             id: entry.id,
             prompt: "package".into(),
@@ -1462,6 +1502,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 pitch: Option<&'a str>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 mounting: Option<&'a str>,
+                #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+                params: &'a BTreeMap<String, String>,
             }
             call(
                 "library.match_generators",
@@ -1471,6 +1513,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     terminals: (state.terminals > 0).then_some(state.terminals),
                     pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
                     mounting: (!state.mounting.is_empty()).then_some(state.mounting.as_str()),
+                    params: &state.form_constraints,
                 }),
                 &[
                     "/presets/0/why",
@@ -1756,7 +1799,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
             // leave `recommended` empty so neither interactive nor unattended
             // (`--accept-recommended`) runs can silently choose an unverified preset.
             // Otherwise recommend the drawing for near fits, or the first exact fit.
-            recommended: if hybrid_mounting_unconfirmed(state) {
+            recommended: if hybrid_mounting_unconfirmed(state)
+                || (!state.choices_named && state.near.is_empty() && state.choices.len() > 1)
+            {
                 String::new()
             } else if state.near.is_empty() {
                 state
@@ -1782,10 +1827,78 @@ fn hybrid_mounting_unconfirmed(state: &State) -> bool {
                 .any(|c| forms::is_hybrid_mounting_generator(&c.generator)))
 }
 
-/// The part number: the last word of the part's name ("Texas Instruments
-/// TPS22990DMLR").
+/// The part number: the full trailing digit-bearing span of the part's name
+/// (all whitespace tokens from the first digit-bearing token onward, or the
+/// last token when none contains a digit), so space-containing codes such as
+/// `"BZV55B5V1 L0G"` and `"G5V-1 DC5"` are preserved whole.
 fn part_number(part: &str) -> &str {
-    part.split_whitespace().last().unwrap_or_default()
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && trimmed[i..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        let start = i;
+        while i < bytes.len()
+            && trimmed[i..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        if trimmed[start..i].bytes().any(|b| b.is_ascii_digit()) {
+            return &trimmed[start..];
+        }
+    }
+    trimmed.split_whitespace().last().unwrap_or_default()
+}
+
+/// Whether a pin-table row denotes an exposed thermal pad / tab terminal.
+pub(crate) fn is_ep_pin_row(row: &pins::Seen) -> bool {
+    let is_ep_token = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "ep" | "epad"
+                | "exp"
+                | "dap"
+                | "pad"
+                | "tab"
+                | "thermal"
+                | "thermal_pad"
+                | "exposed_pad"
+                | "gnd_ep"
+                | "ep_gnd"
+                | "slug"
+                | "0"
+        ) || (low.starts_with("ep")
+            && low.len() > 2
+            && low[2..].bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+    };
+    let mentions_ep = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        is_ep_token(&low)
+            || low.contains("exposed pad")
+            || low.contains("thermal pad")
+            || low.contains("die attach")
+            || low.contains("center pad")
+            || low.contains("heat sink")
+            || low.contains("heatsink")
+            || low.contains("epad")
+    };
+    is_ep_token(&row.number)
+        || mentions_ep(&row.name)
+        || row.labels.iter().any(|l| mentions_ep(l))
 }
 
 fn ask(state: &mut State, what: &str, phase: Phase) -> Vec<Request> {
@@ -2137,6 +2250,11 @@ fn written(text: &str, code: &str) -> bool {
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
+
+/// Minimum non-marker characters on a cited drawing page before a vision-capable
+/// host treats an unprinted package code as picture-only (`Status::Unverified`)
+/// rather than hard-failing.
+pub(crate) const SPARSE_PAGE_CHARS: usize = 300;
 
 /// Non-whitespace characters in `text` outside `=== page N ===` markers.
 pub(crate) fn non_marker_chars(text: &str) -> usize {
@@ -3111,6 +3229,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pitch: String::new(),
                 choices: Vec::new(),
                 choices_total: 0,
+                choices_named: false,
                 match_handle: String::new(),
                 near: Vec::new(),
                 form: String::new(),
@@ -3195,6 +3314,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
                 numbered: 0,
+                ep_terminals: 0,
                 chunk_attempt: 0,
                 table_asks: 0,
                 gave_up: String::new(),
@@ -3822,6 +3942,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     // A row too large for one edit: its other functions next,
                     // read again from the answer.
                     if state.pin_more == 0 {
+                        let ep_in_chunk = state
+                            .chunk_rows
+                            .iter()
+                            .filter(|r| is_ep_pin_row(r))
+                            .count() as u32;
+                        state.ep_terminals = state.ep_terminals.saturating_add(ep_in_chunk);
                         pins::written(&mut state)
                     } else {
                         state.pin_more_sent = 1;
@@ -3857,6 +3983,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     pins::note_renamed(&mut state, &view);
                     state.pin_more_sent = state.pin_more_sent.saturating_add(1);
                     if state.pin_more_sent > state.pin_more {
+                        let ep_in_chunk = state
+                            .chunk_rows
+                            .iter()
+                            .filter(|r| is_ep_pin_row(r))
+                            .count() as u32;
+                        state.ep_terminals = state.ep_terminals.saturating_add(ep_in_chunk);
                         pins::written(&mut state)
                     } else {
                         ask(&mut state, "pin-reread", Phase::PinEdit)
@@ -4325,6 +4457,32 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("read", None) => {
                     state.text = handle;
+                    if state.pages.has_separate_ordering_doc() {
+                        ask(&mut state, "read-ordering", Phase::Reading)
+                    } else {
+                        if !cut && state.pages.ordering > 0 && !view.is_empty() {
+                            #[derive(Default, Deserialize)]
+                            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                            struct Text {
+                                #[serde(rename = "/text", default)]
+                                text: String,
+                            }
+                            if let Ok(read_text) = crate::decoded::<Text>(&view, "the engine's reply")
+                                && let publish::EarlyOrderingCheck::Inadmissible { page, reason } =
+                                    publish::check_early_ordering_admissibility(&state, &read_text.text)
+                            {
+                                let reqs =
+                                    publish::start_early_ordering_check(&mut state, page, reason);
+                                state.open.sort_by_key(|o| o.id);
+                                return Ok((state, reqs));
+                            }
+                        }
+                        state.attempt = 1;
+                        state.note.clear();
+                        ask(&mut state, "package", Phase::Package)
+                    }
+                }
+                ("read-ordering", None) => {
                     if !cut && state.pages.ordering > 0 && !view.is_empty() {
                         #[derive(Default, Deserialize)]
                         #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -4332,14 +4490,19 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             #[serde(rename = "/text", default)]
                             text: String,
                         }
-                        if let Ok(read_text) = crate::decoded::<Text>(&view, "the engine's reply")
-                            && let publish::EarlyOrderingCheck::Inadmissible { page, reason } =
+                        if let Ok(read_text) = crate::decoded::<Text>(&view, "the engine's reply") {
+                            state.marking.order_table = rules::sections(&read_text.text)
+                                .get(&state.pages.ordering)
+                                .and_then(|page| marking::order_row(page, part_number(&state.part)))
+                                .is_some();
+                            if let publish::EarlyOrderingCheck::Inadmissible { page, reason } =
                                 publish::check_early_ordering_admissibility(&state, &read_text.text)
-                        {
-                            let reqs =
-                                publish::start_early_ordering_check(&mut state, page, reason);
-                            state.open.sort_by_key(|o| o.id);
-                            return Ok((state, reqs));
+                            {
+                                let reqs =
+                                    publish::start_early_ordering_check(&mut state, page, reason);
+                                state.open.sort_by_key(|o| o.id);
+                                return Ok((state, reqs));
+                            }
                         }
                     }
                     state.attempt = 1;
@@ -4354,16 +4517,31 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         text: String,
                     }
                     let text: Text = crate::decoded(&view, "the engine's reply")?;
-                    state.marking.order_table = !cut
-                        && state.pages.ordering > 0
-                        && rules::sections(&text.text)
-                            .get(&state.pages.ordering)
-                            .and_then(|page| marking::order_row(page, part_number(&state.part)))
-                            .is_some();
+                    let sections = rules::sections(&text.text);
+                    if !state.pages.has_separate_ordering_doc() {
+                        state.marking.order_table = !cut
+                            && state.pages.ordering > 0
+                            && sections
+                                .get(&state.pages.ordering)
+                                .and_then(|page| marking::order_row(page, part_number(&state.part)))
+                                .is_some();
+                    }
                     let found = written(&text.text, &state.code);
-                    // Text too long for one look, or pages that are
-                    // drawings without text, cannot bear the code out.
-                    let blind = cut || !searchable(&text.text);
+                    // Text too long for one look, drawings without text, or a
+                    // sparse drawing page on a vision-capable host cannot bear
+                    // a picture-only package code out by text search alone.
+                    let sparse_for_vision = state.host_vision && {
+                        let drawing_sparse = state.pages.drawing > 0
+                            && sections
+                                .get(&state.pages.drawing)
+                                .is_none_or(|p| non_marker_chars(p) < SPARSE_PAGE_CHARS);
+                        let any_cited_sparse = !sections.is_empty()
+                            && sections
+                                .values()
+                                .any(|p| non_marker_chars(p) < SPARSE_PAGE_CHARS);
+                        drawing_sparse || any_cited_sparse
+                    };
+                    let blind = cut || !searchable(&text.text) || sparse_for_vision;
                     if !found && !blind {
                         // The code is not on the pages it was read from.
                         let limit = state.attempts_code;
@@ -4500,6 +4678,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         && matched.near_generators.len() == matched.near_misses.len();
                     let allowed = state.form_generators.as_deref();
                     let named_match = forms::is_named_match(&matched.first_why);
+                    state.choices_named = named_match;
                     // Keep only the current page of CHOICES_SHOWN presets in
                     // state; further pages are read from `match_handle` on
                     // demand, so state stays bounded regardless of catalog size.
@@ -4925,6 +5104,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(default)]
                         ordering: Option<u32>,
                         #[serde(default)]
+                        ordering_document: Option<String>,
+                        #[serde(default)]
                         function_tables: Vec<FunctionTableIn>,
                         #[serde(default)]
                         modes: Vec<u32>,
@@ -4951,6 +5132,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 _ => found.document,
                             };
                             let document_name = document.clone();
+                            let ordering = found.ordering.unwrap_or(0);
+                            let ordering_document = found
+                                .ordering_document
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|doc| {
+                                    ordering > 0 && !doc.is_empty() && *doc != document_name
+                                })
+                                .map(ToString::to_string)
+                                .unwrap_or_default();
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
@@ -4968,7 +5159,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     .unwrap_or(0),
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
-                                ordering: found.ordering.unwrap_or(0),
+                                ordering,
+                                ordering_document,
                                 function_tables: found
                                     .function_tables
                                     .iter()
@@ -5011,7 +5203,15 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     ("pin_table_last", pages.pin_table_last, false),
                                     ("drawing", pages.drawing, true),
                                     ("land_pattern", pages.land_pattern, false),
-                                    ("ordering", pages.ordering, false),
+                                    (
+                                        "ordering",
+                                        if pages.has_separate_ordering_doc() {
+                                            0
+                                        } else {
+                                            pages.ordering
+                                        },
+                                        false,
+                                    ),
                                     ("reference_circuit", pages.reference_circuit, false),
                                 ]
                                 .into_iter()
@@ -5030,6 +5230,30 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     )
                                 }),
                             };
+                            // Validate ordering page against `ordering_document` when separate.
+                            let problem = problem.or_else(|| {
+                                if !pages.has_separate_ordering_doc() {
+                                    return None;
+                                }
+                                let ord_doc = pages.ordering_doc();
+                                let ord_count = state
+                                    .sheets
+                                    .iter()
+                                    .find(|sheet| sheet.title == ord_doc)
+                                    .map(|sheet| sheet.pages);
+                                match ord_count {
+                                    None => Some(format!(
+                                        "The ordering table's document \"{ord_doc}\" is not one of the documents given."
+                                    )),
+                                    Some(c) if pages.ordering == 0 || pages.ordering > c => {
+                                        Some(format!(
+                                            "ordering is page {}; {ord_doc} has pages 1 to {c}.",
+                                            pages.ordering
+                                        ))
+                                    }
+                                    Some(_) => None,
+                                }
+                            });
                             // The pin table's pages run forward, and not past
                             // what one read takes.
                             let problem = problem.or_else(|| {
@@ -7530,6 +7754,265 @@ mod tests {
         assert!(
             neg_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
             "negative keepout must re-ask package-values: {neg_reqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f12_part_number_preserves_space_containing_digit_bearing_codes() {
+        assert_eq!(
+            part_number("Taiwan Semiconductor BZV55B5V1 L0G"),
+            "BZV55B5V1 L0G"
+        );
+        assert_eq!(part_number("Omron G5V-1 DC5"), "G5V-1 DC5");
+        assert_eq!(
+            part_number("Texas Instruments TPS22990DMLR"),
+            "TPS22990DMLR"
+        );
+        assert_eq!(part_number("Vendor NoDigits"), "NoDigits");
+        assert_eq!(part_number(""), "");
+    }
+
+    #[test]
+    fn f14_pages_validates_separate_ordering_document_and_issues_read_ordering()
+    -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            refusal: None,
+            revision: None,
+        };
+        let mut st = started("Acme AC9001TR")?;
+        st.attempts_pages = 3;
+        st.attempt = 1;
+        st.sheets = vec![
+            Sheet {
+                title: "main.pdf".into(),
+                pages: 10,
+            },
+            Sheet {
+                title: "ordering.pdf".into(),
+                pages: 3,
+            },
+        ];
+        st.open.clear();
+        let entry = open(&mut st, "pages", 0);
+        // Out-of-range ordering page in `ordering.pdf` (page 5 > 3) must be refused!
+        let bad_ans = r#"{"document":"main.pdf","pin_table":2,"drawing":8,"ordering":5,"ordering_document":"ordering.pdf"}"#;
+        let (st_bad, bad_reqs) = step(
+            Some(st.clone()),
+            Event::Model {
+                id: entry.id,
+                answers: vec![bad_ans.into()],
+                handles: Vec::new(),
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert_eq!(st_bad.phase, Phase::Pages);
+        assert!(bad_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "find-pages")));
+
+        // Valid separate `ordering_document` succeeds, omits `ordering` from `pages_to_read`,
+        // and issues `read-ordering` after `read`!
+        let ok_ans = r#"{"document":"main.pdf","pin_table":2,"drawing":8,"ordering":2,"ordering_document":"ordering.pdf"}"#;
+        let (st_ok, ok_reqs) = step(
+            Some(st),
+            Event::Model {
+                id: entry.id,
+                answers: vec![ok_ans.into()],
+                handles: Vec::new(),
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert!(st_ok.pages.has_separate_ordering_doc());
+        assert_eq!(st_ok.pages.ordering_doc(), "ordering.pdf");
+        assert_eq!(pages_to_read(&st_ok.pages), "8");
+        let read_id = ok_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text" && params.contains("main.pdf") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected read call on main.pdf: {ok_reqs:?}"))?;
+        let (st_ro, ro_reqs) = step(
+            Some(st_ok),
+            reply_ok(read_id, r#"{"/text":"=== page 8 ===\nSOT-23 mechanical drawing"}"#),
+        )?;
+        let ro_id = ro_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text"
+                        && params.contains("ordering.pdf")
+                        && params.contains("\"pages\":\"2\"") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected read-ordering call on ordering.pdf p.2: {ro_reqs:?}"))?;
+        let (st_pkg, pkg_reqs) = step(
+            Some(st_ro),
+            reply_ok(
+                ro_id,
+                r#"{"/text":"=== page 2 ===\nOrdering Information\nOrder code Package\nAC9001TR SOT-23\n"}"#,
+            ),
+        )?;
+        assert_eq!(st_pkg.phase, Phase::Package);
+        assert!(pkg_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
+
+        // Normalizing `ordering_document == document` clears `ordering_document`.
+        let mut st_same = started("Acme AC9001TR")?;
+        st_same.sheets = vec![Sheet {
+            title: "main.pdf".into(),
+            pages: 10,
+        }];
+        st_same.open.clear();
+        let same_entry = open(&mut st_same, "pages", 0);
+        let same_ans = r#"{"document":"main.pdf","pin_table":2,"drawing":8,"ordering":9,"ordering_document":"main.pdf"}"#;
+        let (st_same_ok, _) = step(
+            Some(st_same),
+            Event::Model {
+                id: same_entry.id,
+                answers: vec![same_ans.into()],
+                handles: Vec::new(),
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert!(!st_same_ok.pages.has_separate_ordering_doc());
+        assert!(st_same_ok.pages.ordering_document.is_empty());
+        assert_eq!(pages_to_read(&st_same_ok.pages), "8, 9");
+        Ok(())
+    }
+
+    #[test]
+    fn f15_picture_only_sparse_drawing_accepts_unverified_with_host_vision() -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            refusal: None,
+            revision: None,
+        };
+        let sparse_drawing =
+            "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
+        assert!(non_marker_chars(sparse_drawing) >= 40);
+        assert!(non_marker_chars(sparse_drawing) < SPARSE_PAGE_CHARS);
+
+        // 1. With `host_vision = true`: picture-only code `SOT883` settles as Status::Unverified
+        //    with `written-on-page: false` instead of hard-failing!
+        let mut st_vis = started("Nexperia BAT54K")?;
+        st_vis.host_vision = true;
+        st_vis.pages = Pages {
+            document: "bat54.pdf".into(),
+            pin_table: 2,
+            drawing: 5,
+            ..Pages::default()
+        };
+        st_vis.code = "SOT883".into();
+        st_vis.terminals = 2;
+        st_vis.attempts_code = 3;
+        st_vis.attempt = 1;
+        st_vis.open.clear();
+        let v_entry = open(&mut st_vis, "verify", 0);
+        let view = json(&BTreeMap::from([("/text", sparse_drawing)]));
+        let (st_after, reqs) = step(Some(st_vis), reply_ok(v_entry.id, &view))?;
+        assert_eq!(st_after.phase, Phase::Matching);
+        let recorded = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected recorded package/code decision: {reqs:?}"))?;
+        assert_eq!(recorded.id, "package/code");
+        assert_eq!(recorded.status, Status::Unverified);
+        assert!(recorded.answer.as_ref().is_some_and(|a| {
+            a.verified
+                .iter()
+                .any(|c| c.by == "written-on-page" && !c.ok)
+        }));
+
+        // 2. Negative control: with `host_vision = false`, unprinted code still hard-fails!
+        let mut st_novis = started("Nexperia BAT54K")?;
+        st_novis.host_vision = false;
+        st_novis.pages = Pages {
+            document: "bat54.pdf".into(),
+            pin_table: 2,
+            drawing: 5,
+            ..Pages::default()
+        };
+        st_novis.code = "SOT883".into();
+        st_novis.attempts_code = 3;
+        st_novis.attempt = 1;
+        st_novis.open.clear();
+        let nv_entry = open(&mut st_novis, "verify", 0);
+        let (st_nv_after, nv_reqs) = step(Some(st_novis), reply_ok(nv_entry.id, &view))?;
+        assert_eq!(st_nv_after.phase, Phase::Package);
+        assert!(nv_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
+        Ok(())
+    }
+
+    #[test]
+    fn lqfp48_forwards_form_constraints_as_match_params_and_clears_unnamed_multi_recommended()
+    -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            refusal: None,
+            revision: None,
+        };
+        let mut st = started("STMicroelectronics STM32F072CBT6")?;
+        st.code = "LQFP48".into();
+        st.terminals = 48;
+        st.pitch = "0.5mm".into();
+        st.form = "qfp".into();
+        st.mounting = "surface_mount".into();
+        st.form_constraints.insert("sides".into(), "four".into());
+        st.form_generators = Some(vec!["gull-wing".into()]);
+        st.open.clear();
+        let m_reqs = ask(&mut st, "match", Phase::Matching);
+        let Some(Request::Call { id: m_id, entry, params, .. }) = m_reqs.first() else {
+            return Err(format!("expected library.match_generators call: {m_reqs:?}"));
+        };
+        assert_eq!(entry, "library.match_generators");
+        assert!(
+            params.contains("\"params\":{\"sides\":\"four\"}"),
+            "match call must forward form_constraints as params: {params}"
+        );
+
+        // Unnamed multi-choice match leaves `recommended` empty instead of picking choices[0].
+        let multi_unnamed = r#"{
+            "/presets/0/why": "terminal count and pitch match",
+            "/presets/*/fits": [true, true],
+            "/presets/*/generator": ["gull-wing", "gull-wing"],
+            "/presets/*/preset": ["LQFP-48-7x7", "LQFP-48-10x10"],
+            "/near/*/generator": [],
+            "/near/*/preset": [],
+            "/near/*/misses": []
+        }"#;
+        let (st_choose, choose_reqs) = step(Some(st), reply_ok(*m_id, multi_unnamed))?;
+        assert!(!st_choose.choices_named);
+        let Some(Request::Decide { recommended, decision, .. }) = choose_reqs.first() else {
+            return Err(format!("expected choose Decide: {choose_reqs:?}"));
+        };
+        assert!(
+            recommended.is_empty(),
+            "unnamed multi-choice match must leave recommended empty: {recommended:?} ({decision:?})"
         );
         Ok(())
     }

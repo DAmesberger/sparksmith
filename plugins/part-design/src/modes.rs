@@ -962,6 +962,19 @@ pub(crate) fn split_trailing_footnote(raw: &str) -> Option<TrailingFootnote<'_>>
             s = stripped_sup;
             continue;
         }
+        // 1b. Trailing unambiguous footnote star/dagger symbols (leaving ASCII `*`
+        // alone so active-low `CS*` and real-pin-names `NC*` are never refused).
+        let stripped_sym = s.trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '\u{2217}' | '\u{204E}' | '\u{2731}' | '\u{F02A}' | '\u{2020}' | '\u{2021}'
+            )
+        });
+        if stripped_sym.len() < s.len() && !stripped_sym.is_empty() {
+            is_superscript = true;
+            s = stripped_sym;
+            continue;
+        }
         // 2. Trailing parenthesized 1..=2 digit footnote(s), e.g. `VDD(1)`, `PC14-OSC32_IN(5)`, `VDD(1,2)`.
         if let Some(before_close) = s.strip_suffix(')')
             && let Some(open_idx) = before_close.rfind('(')
@@ -1014,6 +1027,18 @@ pub(crate) fn is_overbar_char(c: char) -> bool {
 pub(crate) fn strip_trailing_footnote(raw: &str) -> &str {
     let mut s = raw.trim_end_matches(|c: char| is_edge_punct(c) && c != ')');
     loop {
+        // 0. Trailing footnote star/dagger marks (page-side only; exact word
+        //    match runs first so literal `CS*` still matches `CS*`).
+        let stripped_star = s.trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '*' | '\u{2217}' | '\u{204E}' | '\u{2731}' | '\u{F02A}' | '\u{2020}' | '\u{2021}'
+            )
+        });
+        if stripped_star.len() < s.len() && !stripped_star.is_empty() {
+            s = stripped_star;
+            continue;
+        }
         // 1. Trailing Unicode superscript digits (e.g. `VREF¹`, `VDD¹²`).
         let stripped_sup = s.trim_end_matches(is_superscript_digit);
         if stripped_sup.len() < s.len() && !stripped_sup.is_empty() {
@@ -1052,33 +1077,34 @@ pub(crate) fn strip_trailing_footnote(raw: &str) -> &str {
 /// 2. Collapse spaced macron/overline single-letter runs (`¯R¯ ¯E¯ ¯S¯ ¯E¯ ¯T¯` -> `RESET`).
 /// 3. Strip standalone/combining overbar characters (`\u{0304}`, `\u{0305}`, `\u{00AF}`, `\u{203E}`).
 pub(crate) fn normalize_page_for_pin_match(text: &str) -> String {
-    // Pass 1: unwrap `-\n` / `-\r\n` between identifier characters (preserving the hyphen).
+    // Pass 1: unwrap `-\n` / `-\r\n` and `_\n` / `_\r\n` between identifier
+    // characters (preserving the hyphen or underscore).
     let mut unwrapped = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '-' {
+        if ch == '-' || ch == '_' {
             let mut look = chars.clone();
-            let mut saw_nl = false;
+            let mut nl_count = 0usize;
             while let Some(&next_c) = look.peek() {
-                if next_c == '\n' || next_c == '\r' {
-                    saw_nl = true;
+                if next_c == '\n' {
+                    nl_count += 1;
                     look.next();
-                } else if saw_nl && (next_c == ' ' || next_c == '\t') {
+                } else if next_c == '\r' || (nl_count == 1 && (next_c == ' ' || next_c == '\t')) {
                     look.next();
                 } else {
                     break;
                 }
             }
-            if saw_nl
+            if nl_count == 1
                 && unwrapped
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 && look
                     .peek()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             {
-                unwrapped.push('-');
+                unwrapped.push(ch);
                 chars = look;
                 continue;
             }
@@ -2111,5 +2137,30 @@ mod tests {
         assert_eq!(st.modes.rows[0].page, 49);
         assert_eq!(st.modes.rows[31].page, 55);
         Ok(())
+    }
+
+    #[test]
+    fn f3_footnote_stars_daggers_and_underscore_cell_wraps() {
+        // Page-side footnote stars/daggers match clean pin names, while exact CS* still matches.
+        let page = "1 NC\u{F02A} No connect\n2 NC\u{2217} No connect\n3 VDD\u{2020} Supply\n4 VSS\u{2021} Ground\n5 CS* Chip select\n6 OSC32_\nOUT Clock\n7 PC13_\r\nTAMPER Tamper\n";
+        assert!(stated(page, "NC"));
+        assert!(stated(page, "VDD"));
+        assert!(stated(page, "VSS"));
+        assert!(stated(page, "CS*"));
+        assert!(stated(page, "CS"));
+        assert!(stated(page, "OSC32_OUT"));
+        assert!(stated(page, "PC13_TAMPER"));
+
+        // split_trailing_footnote splits unambiguous symbols as superscript, but leaves ASCII `*` alone.
+        for sym in ['\u{2217}', '\u{204E}', '\u{2731}', '\u{F02A}', '\u{2020}', '\u{2021}'] {
+            let tok = format!("NC{sym}");
+            let split = split_trailing_footnote(&tok);
+            assert!(
+                split.as_ref().is_some_and(|f| f.clean == "NC" && f.is_superscript),
+                "symbol {sym:?} must split as superscript footnote: {split:?}"
+            );
+        }
+        assert_eq!(split_trailing_footnote("CS*"), None);
+        assert_eq!(split_trailing_footnote("NC*"), None);
     }
 }

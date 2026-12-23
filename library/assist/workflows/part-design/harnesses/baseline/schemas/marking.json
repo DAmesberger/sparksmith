@@ -4,6 +4,11 @@
     "lines": {
       "type": "list",
       "help": "One object per line, in order: parts (a list, each with text exactly as printed, kind part_number, placeholder or text, and name for a placeholder) and optional separator (\"\" when parts are printed contiguously with no space, \" \" when space-separated, or literal punctuation such as \"-\" or \"/\"; omit to infer from the page)"
+    },
+    "finish": {
+      "type": "text",
+      "optional": true,
+      "help": "Optional marking finish when specified or evident from the package: \"laser_etch\" (default on moulded epoxy), \"laser_etch_metal\" (laser mark on a metal shield can), \"ink_white\" (white ink/silkscreen), \"printed_label\" (printed adhesive label on a module or relay), or \"engraved\"."
     }
   }
 }

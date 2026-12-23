@@ -175,10 +175,11 @@ fn last_page(state: &State) -> u32 {
     if state.pages.ordering == 0 {
         return first;
     }
+    let doc = state.pages.ordering_doc();
     state
         .sheets
         .iter()
-        .find(|s| s.title == state.pages.document)
+        .find(|s| s.title == doc)
         .map_or(first, |s| s.pages)
         .max(first)
 }
@@ -289,6 +290,10 @@ const PACKAGE_MISMATCH_LOCATION: &str =
 const FALLBACK_REVIEW_LOCATION: &str = "page text outside ordering table (confirm identity)";
 const ORDERING_SCHEME_LOCATION: &str =
     "ordering scheme on page (submit scheme segments to verify composed code)";
+const PARTIAL_CODE_LOCATION: &str =
+    "partial match on page (other digit-bearing tokens unmatched; confirm identity)";
+const UNPRINTED_NUMBER_LOCATION: &str =
+    "part number not found verbatim (submit printed code, scheme segments, or stop)";
 
 fn is_review_only_location(location: &str) -> bool {
     matches!(
@@ -300,6 +305,8 @@ fn is_review_only_location(location: &str) -> bool {
             | PACKAGE_MISMATCH_LOCATION
             | FALLBACK_REVIEW_LOCATION
             | ORDERING_SCHEME_LOCATION
+            | PARTIAL_CODE_LOCATION
+            | UNPRINTED_NUMBER_LOCATION
     ) || location.contains("visual review")
 }
 
@@ -438,13 +445,44 @@ fn col_of(schema: &OrderingSchema, kind: ColKind) -> Option<usize> {
     schema.cols.iter().position(|c| *c == kind)
 }
 
-/// Strip trailing footnote superscript digits, dots, and line-wrap slashes
-/// from an alphabetic header word (e.g. `"number2"` -> `"number"`,
-/// `"flash3"` -> `"flash"`, `"temp.5"` -> `"temp"`, `"finish/"` -> `"finish"`,
-/// `"rating/"` -> `"rating"`).
+/// Strip trailing parenthesized footnote markers `(1)`, `(1)(2)`, `(1,2)`
+/// (including trailing unclosed `(1` / `(1)(2` after outer `)` trimming),
+/// footnote superscript digits, dots, and line-wrap slashes from an alphabetic
+/// header word (e.g. `"code(1)(2)"` -> `"code"`, `"number2"` -> `"number"`,
+/// `"flash3"` -> `"flash"`, `"temp.5"` -> `"temp"`, `"finish/"` -> `"finish"`).
+fn strip_trailing_header_footnotes(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        if let Some(open) = s.rfind('(') {
+            let tail = &s[open + 1..];
+            let inner = tail.strip_suffix(')').unwrap_or(tail);
+            if !inner.is_empty()
+                && inner.len() <= 8
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-' | b' '))
+                && inner.bytes().any(|b| b.is_ascii_digit())
+            {
+                s = &s[..open];
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
 fn header_word(w: &str) -> String {
-    let trimmed = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '/');
-    if trimmed.len() >= 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '/') {
+    let without_fn = strip_trailing_header_footnotes(w);
+    let trimmed = without_fn.trim_end_matches(|c: char| {
+        c.is_ascii_digit() || c == '.' || c == '/' || is_trailing_footnote_mark(c)
+    });
+    if trimmed.len() >= 2
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '/')
+    {
         trimmed.to_string()
     } else {
         w.to_string()
@@ -490,9 +528,26 @@ fn is_prose_header_line(words: &[String]) -> bool {
 
 /// Consume column-header tokens left-to-right from `tokens`, appending typed
 /// [`ColKind`] entries and returning how many header phrases matched.
+/// Unrecognized non-punctuation header tokens before or between recognized
+/// columns record a [`ColKind::Other`] slot so `identity_col` never shifts
+/// left onto an earlier column (e.g. `PART  ORDERING CODE`).
 fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
+    let has_explicit_ordering_id = tokens.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("ordering" | "order", "code" | "number" | "no" | "part" | "id")
+                | ("orderable", "part" | "device" | "code" | "number")
+        )
+    });
     let mut i = 0usize;
     let mut matched = 0usize;
+    let mut pending_unrecognized = false;
+    let flush_unrecognized = |pending: &mut bool, out: &mut Vec<ColKind>| {
+        if *pending {
+            out.push(ColKind::Other);
+            *pending = false;
+        }
+    };
     while i < tokens.len() {
         let t0 = tokens[i].as_str();
         if matches!(t0, "|" | "/" | "-" | "–" | "—" | "°c" | "c" | "mm") || is_pure_digits(t0) {
@@ -506,12 +561,14 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
             (t0, t1, t2),
             ("orderable" | "sales" | "ordering" | "manufacturer" | "device", "part", "number" | "no" | "code")
         ) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Identity);
             matched += 1;
             i += 3;
             continue;
         }
         if matches!((t0, t1, t2), ("top", "side", "marking" | "mark" | "marks")) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Marking);
             matched += 1;
             i += 3;
@@ -526,6 +583,7 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
                 | ("device", "code" | "name" | "number" | "id")
                 | ("commercial", "code" | "part")
         ) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Identity);
             matched += 1;
             i += 2;
@@ -533,19 +591,18 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
         }
         if matches!(
             (t0, t1),
-            ("part" | "device" | "package" | "top" | "top-side" | "laser" | "chip" | "unit" | "product", "marking" | "mark" | "marks")
+            ("part" | "device" | "package" | "top" | "top-side" | "laser" | "chip" | "unit" | "product" | "type", "marking" | "mark" | "marks")
                 | ("marking", "id" | "code" | "text" | "info" | "information" | "symbol")
                 | ("mark", "code" | "id")
         ) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Marking);
             matched += 1;
             i += 2;
             continue;
         }
-        if matches!(
-            (t0, t1),
-            ("pin" | "lead", "count")
-        ) {
+        if matches!((t0, t1), ("pin" | "lead", "count")) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Pins);
             matched += 1;
             i += 2;
@@ -564,7 +621,9 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
                 | ("packing" | "packaging", "type" | "mode" | "method" | "qty" | "quantity")
                 | ("output" | "supply", "voltage")
                 | ("eco", "plan")
+                | ("circuit", "configuration")
         ) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Other);
             matched += 1;
             i += 2;
@@ -575,6 +634,7 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
             ("package", "type" | "code" | "name" | "style" | "outline" | "case" | "drawing" | "designator")
                 | ("case", "type" | "code" | "style" | "outline")
         ) {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Package);
             matched += 1;
             i += 2;
@@ -582,71 +642,95 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
         }
         // 1-word column headers.
         if matches!(t0, "mpn" | "spn" | "p/n" | "pn" | "orderable") {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Identity);
             matched += 1;
             i += 1;
             continue;
         }
         if matches!(t0, "marking" | "markings") {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Marking);
             matched += 1;
             i += 1;
             continue;
         }
         if matches!(t0, "package" | "footprint" | "outline") {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Package);
             matched += 1;
             i += 1;
             continue;
         }
         if t0 == "pins" {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Pins);
             matched += 1;
             i += 1;
             continue;
         }
-        if matches!(
-            t0,
-            "density"
-                | "weight"
-                | "qty"
-                | "quantity"
-                | "packing"
-                | "packaging"
-                | "carrier"
-                | "delivery"
-                | "status"
-                | "rohs"
-                | "msl"
-                | "flash"
-                | "psram"
-                | "sram"
-                | "memory"
-                | "condition"
-                | "range"
-                | "size"
-                | "voltage"
-                | "current"
-                | "frequency"
-                | "grade"
-                | "temp"
-                | "temperature"
-                | "description"
-                | "comments"
-                | "notes"
-        ) {
+        if (t0 == "part" && has_explicit_ordering_id)
+            || matches!(
+                t0,
+                "density"
+                    | "weight"
+                    | "qty"
+                    | "quantity"
+                    | "packing"
+                    | "packaging"
+                    | "carrier"
+                    | "delivery"
+                    | "status"
+                    | "rohs"
+                    | "msl"
+                    | "flash"
+                    | "psram"
+                    | "sram"
+                    | "memory"
+                    | "condition"
+                    | "range"
+                    | "size"
+                    | "voltage"
+                    | "current"
+                    | "frequency"
+                    | "grade"
+                    | "temp"
+                    | "temperature"
+                    | "description"
+                    | "comments"
+                    | "notes"
+                    | "configuration"
+                    | "remarks"
+                    | "remark"
+            )
+        {
+            flush_unrecognized(&mut pending_unrecognized, out);
             out.push(ColKind::Other);
             matched += 1;
             i += 1;
             continue;
         }
-        // Unrecognized leading series/family code token in a header (e.g. `W25Q128JV-IQ` before `DENSITY PRODUCT NUMBER TOP SIDE MARKING`).
-        if out.is_empty() && class(t0) == 'c' {
-            out.push(ColKind::Other);
+        // Record unrecognized non-punctuation header tokens before/between
+        // recognized columns as a `ColKind::Other` slot (never silently
+        // discarding them and shifting `identity_col` left to 0).
+        if t0.chars().any(char::is_alphanumeric) {
+            pending_unrecognized = true;
         }
         i += 1;
     }
     matched
+}
+
+/// Whether `raw` is a `KEY: VALUE` field/prose line (e.g.
+/// `MARKING: FULL PART NUMBER`), where a colon `:` appears with non-empty
+/// words on both sides.
+fn is_key_value_field_line(raw: &str) -> bool {
+    let Some(pos) = raw.find(':') else {
+        return false;
+    };
+    let lhs = raw[..pos].trim();
+    let rhs = raw[pos + 1..].trim();
+    !lhs.is_empty() && !rhs.is_empty()
 }
 
 /// Try to parse a single header line (or multi-line wrapped header block
@@ -654,7 +738,11 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
 /// the last line consumed by the header.
 fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(OrderingSchema, usize)> {
     let first = &lines[start];
-    if first.words.len() < 2 || first.words.len() > 36 || is_prose_header_line(&first.words) {
+    if first.words.len() < 2
+        || first.words.len() > 36
+        || is_prose_header_line(&first.words)
+        || is_key_value_field_line(&first.raw)
+    {
         return None;
     }
     // Data rows starting with status keywords or numeric measurements are never headers.
@@ -666,6 +754,10 @@ fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(Orderin
         return None;
     }
     let norm0: Vec<String> = first.words.iter().map(|w| header_word(w)).collect();
+    // Reject prose/field modifier words like `MARKING FULL PART NUMBER`.
+    if norm0.iter().any(|w| w == "full") {
+        return None;
+    }
     let mut cols = Vec::new();
     let m0 = scan_header_columns(&norm0, &mut cols);
     if m0 < 2 {
@@ -687,6 +779,7 @@ fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(Orderin
             if line.words.is_empty()
                 || line.words.len() > 24
                 || is_prose_header_line(&line.words)
+                || is_key_value_field_line(&line.raw)
                 || line
                     .words
                     .iter()
@@ -718,10 +811,11 @@ fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(Orderin
     Some((OrderingSchema { cols, identity_col }, end))
 }
 
-/// Whether a line terminates an active ordering table (footnote prose, section
-/// heading, or "Continued" trailer). Never terminates on a data row containing
-/// `|` separators, status keywords (`Active`/`Obsolete`/`NRND`/`Production`),
-/// or a leading alphanumeric part code (e.g. TI's `N/A for Pkg Type` rows).
+/// Whether a line terminates an active ordering table (footnote prose, major
+/// non-ordering section heading, or "Continued" trailer). Never terminates on
+/// a data row containing `|` separators, status keywords
+/// (`Active`/`Obsolete`/`NRND`/`Production`), or a leading alphanumeric part
+/// code (e.g. TI's `N/A for Pkg Type` rows).
 fn ends_ordering_table(line: &PageLine) -> bool {
     if line.words.is_empty() {
         return false;
@@ -738,6 +832,38 @@ fn ends_ordering_table(line: &PageLine) -> bool {
         })
     {
         return false;
+    }
+    // Major non-ordering section headings immediately end any active ordering table.
+    let is_section_heading = line.words.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("maximum", "ratings" | "rating")
+                | ("absolute", "maximum")
+                | ("electrical", "characteristics" | "specifications" | "parameters" | "data")
+                | (
+                    "thermal",
+                    "characteristics" | "resistance" | "data" | "information" | "ratings" | "properties"
+                )
+                | (
+                    "mechanical",
+                    "data" | "outline" | "dimensions" | "drawings" | "drawing" | "specifications" | "information"
+                )
+                | (
+                    "pin",
+                    "configuration" | "configurations" | "assignment" | "assignments" | "description" | "descriptions" | "functions" | "out"
+                )
+                | ("functional", "description" | "diagram" | "overview")
+                | ("typical", "characteristics" | "performance" | "application")
+                | ("package", "dimensions" | "mechanical")
+        )
+    }) || (line.words.len() <= 4
+        && line
+            .words
+            .iter()
+            .any(|w| matches!(w.as_str(), "thermal" | "mechanical"))
+        && !line.words.iter().any(|w| class(w) == 'c'));
+    if is_section_heading {
+        return true;
     }
     // Genuine prose sentence or footnote (e.g. "1. The marking code can be rotated...").
     let prose_words = line.words.iter().filter(|w| class(w) == 'w').count();
@@ -864,6 +990,29 @@ fn row_chunks(line: &PageLine) -> Vec<RowChunk> {
         else if is_packing_token(w) {
             while end < words.len()
                 && (matches!(words[end].as_str(), "&" | "and") || is_packing_token(&words[end]))
+            {
+                end += 1;
+            }
+        }
+        // 5. Order-code alternatives joined by `"or"` (e.g. `BAT41-TR or BAT41-TAP`),
+        //    or a space-separated short suffix in the same multi-cell column
+        //    (e.g. `LIS2DW12 TR` when columns are separated by 2+ spaces/tabs).
+        else if has_digit(w) {
+            while end + 1 < words.len()
+                && words[end] == "or"
+                && has_digit(&words[end + 1])
+            {
+                end += 2;
+            }
+            if end == start + 1
+                && line.cells.len() >= 2
+                && end < words.len()
+                && line.word_cell.get(start) == line.word_cell.get(end)
+                && (1..=3).contains(&words[end].len())
+                && words[end].bytes().all(|b| b.is_ascii_alphabetic())
+                && !is_packing_token(&words[end])
+                && !is_measurement_unit(&words[end])
+                && package_family(&words[end]).is_none()
             {
                 end += 1;
             }
@@ -1072,6 +1221,9 @@ pub(crate) fn package_family(text: &str) -> Option<&'static str> {
             || t.starts_with("vqfn")
             || t.starts_with("wqfn")
             || t.starts_with("uqfn")
+            || t.starts_with("ufqfpn")
+            || t.starts_with("vfqfpn")
+            || t.starts_with("qfpn")
             || t.starts_with("dfn")
         {
             return Some("qfn");
@@ -1293,17 +1445,88 @@ fn line_carried_package_update(
     }
 }
 
+/// Exposed-pad / thermal-tab terminal count for `state`, inspecting:
+/// (a) committed pin rows (`state.ep_terminals` and active `state.chunk_rows`),
+/// (b) non-zero `ep_width`/`ep_length` (or no-lead `pad_width`/`pad_length`) in
+///     `state.read_params` / `state.preset_lengths`,
+/// (c) package family/form fallback (`sot223`/`sot89`/`to252`/`to263`/`to220`,
+///     or odd-terminal `qfn`/`dfn`/`son`/`quad-no-lead`/`dual-no-lead`).
+fn ep_terminal_count(state: &State) -> u32 {
+    let chunk_ep = state
+        .chunk_rows
+        .iter()
+        .filter(|r| crate::is_ep_pin_row(r))
+        .count() as u32;
+    let pin_ep = state.ep_terminals.max(chunk_ep);
+    if pin_ep > 0 {
+        return pin_ep;
+    }
+    let has_pos_param = |key: &str| {
+        matches!(
+            state.read_params.get(key),
+            Some(crate::lengths::Param::Whole(v)) if *v > 0
+        ) || state.preset_lengths.get(key).is_some_and(|&v| v > 0)
+    };
+    if has_pos_param("ep_width") || has_pos_param("ep_length") {
+        return 1;
+    }
+    let fam = drafted_package_family(state);
+    let form = state.form.to_ascii_lowercase();
+    let is_no_lead = matches!(fam, Some("qfn" | "son" | "lga"))
+        || state.generator == "no-lead"
+        || form.contains("no-lead")
+        || form.contains("qfn")
+        || form.contains("dfn")
+        || form.contains("son");
+    if is_no_lead && (has_pos_param("pad_width") || has_pos_param("pad_length")) {
+        return 1;
+    }
+    if matches!(fam, Some("sot223" | "sot89" | "to252" | "to263" | "to220"))
+        || matches!(
+            form.as_str(),
+            "sot223"
+                | "sot-223"
+                | "sot89"
+                | "sot-89"
+                | "to252"
+                | "to-252"
+                | "to263"
+                | "to-263"
+                | "to220"
+                | "to-220"
+        )
+    {
+        return 1;
+    }
+    if is_no_lead && state.terminals > 1 && state.terminals % 2 == 1 {
+        return 1;
+    }
+    0
+}
+
+/// Whether a datasheet's lead count `row_pins` is compatible with the drafted
+/// terminal count `state.terminals` (exact match, or `row_pins + ep == terminals`
+/// when the package includes exposed pad(s) / tab(s)).
+fn pin_count_compatible(state: &State, row_pins: u32) -> bool {
+    if state.terminals == 0 || row_pins == state.terminals {
+        return true;
+    }
+    let ep = ep_terminal_count(state);
+    ep > 0 && state.terminals > ep && row_pins + ep == state.terminals
+}
+
 /// Format a structured package/pin-count conflict description when an ordering
 /// table row conflicts with the already-drafted package (`state.code`/`state.preset`
 /// and `state.terminals`). Returns `None` when compatible or indeterminate.
 fn package_conflict_detail(
+    state: &State,
     drafted_pkg: Option<&'static str>,
-    drafted_pins: Option<u32>,
     row_pkg: Option<&'static str>,
     row_pins: Option<u32>,
 ) -> Option<String> {
+    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
     let pkg_bad = drafted_pkg.is_some_and(|want| row_pkg.is_some_and(|got| got != want));
-    let pins_bad = drafted_pins.is_some_and(|want| row_pins.is_some_and(|got| got != want));
+    let pins_bad = row_pins.is_some_and(|got| !pin_count_compatible(state, got));
     if !pkg_bad && !pins_bad {
         return None;
     }
@@ -1400,11 +1623,18 @@ fn classify_in_ordering_row(
         }
         // Detect adjacent sibling order-code sub-columns (e.g. Diodes Inc
         // `Part Number` split into `RoHS Compliant` / `RoHS Compliant and Green`:
-        // `AP3012KTR-E1  AP3012KTR-G1  E6B  G6B ...`).
+        // `AP3012KTR-E1  AP3012KTR-G1  E6B  G6B ...`) ONLY when the row actually
+        // has more chunks than the header has columns (so a normal 3-column
+        // `Part Number | Marking | Package` row like `2N3906 2N3905 TO-92`
+        // never mistakes the Marking column for a sibling Identity sub-column).
         let first_id = chunk_identity_value(line, chunks[0]);
         let mut extra_id_cols = 0usize;
-        if let Some(ref first_code) = first_id {
-            while 1 + extra_id_cols < chunks.len() {
+        if chunks.len() > schema.cols.len()
+            && let Some(ref first_code) = first_id
+        {
+            while 1 + extra_id_cols < chunks.len()
+                && chunks.len() > schema.cols.len() + extra_id_cols
+            {
                 let Some(next_code) = chunk_identity_value(line, chunks[1 + extra_id_cols]) else {
                     break;
                 };
@@ -1530,6 +1760,42 @@ fn classify_in_ordering_row(
             }
         }
         ColKind::Marking => {
+            let orderable = chunks
+                .get(id_chunk_idx)
+                .and_then(|ch| chunk_identity_value(line, *ch));
+            // Refuse bogus marking resolutions where the matched token
+            // (e.g. `BAT41-TR`) has the resolved "orderable" (`BAT41`) as a
+            // strict prefix followed by `-` / packaging suffix.
+            if let Some(ref ord) = orderable {
+                let m = normalize_hyphens(span_text.trim()).to_ascii_uppercase();
+                let o = normalize_hyphens(ord.trim()).to_ascii_uppercase();
+                if m.len() > o.len() && m.starts_with(&o) {
+                    let tail = &m[o.len()..];
+                    if tail.starts_with('-')
+                        || tail.starts_with('/')
+                        || tail.starts_with(' ')
+                        || matches!(
+                            tail,
+                            "TR" | "TAP"
+                                | "T1"
+                                | "T1G"
+                                | "T3"
+                                | "T3G"
+                                | "T5G"
+                                | "R"
+                                | "RL"
+                                | "RG"
+                                | "G1"
+                                | "E1"
+                                | "F"
+                                | "P"
+                                | "L0G"
+                        )
+                    {
+                        return RowColumnMatch::OtherNonIdentity;
+                    }
+                }
+            }
             let (row_package, row_pins) =
                 extract_row_package_info(line, &chunks, Some(schema), id_chunk_idx, Some(c_idx));
             let obsolete = line
@@ -1537,9 +1803,7 @@ fn classify_in_ordering_row(
                 .iter()
                 .any(|w| matches!(w.as_str(), "obsolete" | "nrnd" | "eol"));
             RowColumnMatch::Marking {
-                orderable: chunks
-                    .get(id_chunk_idx)
-                    .and_then(|ch| chunk_identity_value(line, *ch)),
+                orderable,
                 row_package,
                 row_pins,
                 obsolete,
@@ -1590,10 +1854,23 @@ fn page_has_ordering_heading_extended(words: &[String]) -> bool {
                     | "matrix"
                     | "details"
                     | "part"
+                    | "grid"
+                    | "legend"
+                    | "structure"
             ) | (
                 "order",
-                "scheme" | "key" | "entry" | "entries" | "option" | "options" | "format"
-            ) | ("product", "identification" | "nomenclature")
+                "scheme"
+                    | "key"
+                    | "entry"
+                    | "entries"
+                    | "option"
+                    | "options"
+                    | "format"
+                    | "grid"
+                    | "table"
+                    | "guide"
+            ) | ("part", "identification")
+                | ("product", "identification" | "nomenclature" | "number" | "name")
                 | ("device", "nomenclature" | "ordering")
         )
     });
@@ -1624,25 +1901,74 @@ fn page_has_ordering_heading_extended(words: &[String]) -> bool {
     })
 }
 
+/// Whether `rhs` bleeds into a sibling code assignment row after `'\n'` or `'/'`
+/// (e.g. `"20\nK = 32"` or `"20 / K = 32"`).
+fn rhs_has_sibling_code_assignment(rhs: &str) -> bool {
+    for piece in rhs.split(['\n', '/']).skip(1) {
+        let p = piece.trim();
+        let Some(pos) = p.find('=').or_else(|| p.find(':')) else {
+            continue;
+        };
+        let lhs = p[..pos].trim();
+        if (1..=6).contains(&lhs.len())
+            && !lhs.contains(char::is_whitespace)
+            && lhs
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            && lhs.bytes().any(|b| b.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a scheme assignment RHS is a clean numeric value/dimension/range
+/// (e.g. `"20"`, `"48"`, `".120 [3.05]"`, `"02-40"`, `"3.3"`).
+fn rhs_is_numeric_meaning(rhs: &str) -> bool {
+    let norm = normalize_hyphens(rhs.trim());
+    if norm.is_empty() || norm.len() > 32 || !has_digit(&norm) {
+        return false;
+    }
+    if norm.contains('=') || norm.contains(':') {
+        return false;
+    }
+    norm.chars().all(|c| {
+        c.is_ascii_digit()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '-' | '+' | '/' | '[' | ']' | '(' | ')' | ',' | '~' | '°' | '±' | '"' | '\'' | '″' | '%'
+            )
+    })
+}
+
 /// Whether a raw page line looks like an ordering-scheme code-and-meaning row
 /// (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `G: Richtek Green Policy Compliant`,
-/// `C = 48 pins`, `STM32 = ARM-based 32-bit microcontroller`), excluding
-/// ordinary prose headings/bullets like `Package: SOT23` or `Weight: 0.008 g`.
+/// `C = 48 pins`, `F = 20`, `C = 48`, `STM32 = ARM-based 32-bit microcontroller`),
+/// excluding ordinary prose headings/bullets like `Package: SOT23` or `Weight: 0.008 g`.
 fn is_code_meaning_line(line: &str) -> bool {
     let norm = normalize_hyphens(line);
     let trimmed = norm.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let sep_pos = trimmed
-        .find('=')
-        .or_else(|| trimmed.find(':'));
+    let sep_pos = trimmed.find('=').or_else(|| trimmed.find(':'));
     let Some(pos) = sep_pos else {
         return false;
     };
+    let sep = trimmed.as_bytes()[pos];
     let lhs = trimmed[..pos].trim();
     let rhs = trimmed[pos + 1..].trim();
     if lhs.is_empty() || rhs.is_empty() {
+        return false;
+    }
+    // Reject compact timestamps / ratios like `12:30` when both sides are pure digits without spaces.
+    if sep == b':'
+        && is_pure_digits(lhs)
+        && is_pure_digits(rhs)
+        && !trimmed[pos + 1..].starts_with(char::is_whitespace)
+    {
         return false;
     }
     // Code LHS must be a short uppercase/digit scheme token (e.g. `J5`, `33`,
@@ -1651,7 +1977,10 @@ fn is_code_meaning_line(line: &str) -> bool {
     if !(1..=12).contains(&lhs.len()) || lhs.contains(char::is_whitespace) {
         return false;
     }
-    if !lhs.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/')) {
+    if !lhs
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
         return false;
     }
     if !lhs.bytes().any(|b| b.is_ascii_alphanumeric()) {
@@ -1660,47 +1989,342 @@ fn is_code_meaning_line(line: &str) -> bool {
     let lower_lhs = lhs.to_ascii_lowercase();
     if matches!(
         lower_lhs.as_str(),
-        "note" | "notes" | "page" | "rev" | "date" | "case" | "issue" | "scale" | "pin" | "pins" | "url" | "http" | "https"
+        "note"
+            | "notes"
+            | "page"
+            | "rev"
+            | "date"
+            | "case"
+            | "issue"
+            | "scale"
+            | "pin"
+            | "pins"
+            | "url"
+            | "http"
+            | "https"
     ) {
         return false;
     }
-    rhs.chars().any(char::is_alphabetic)
+    !rhs_has_sibling_code_assignment(rhs)
+        && (rhs.chars().any(char::is_alphabetic) || rhs_is_numeric_meaning(rhs))
 }
 
-/// Whether `page` carries a genuine ordering-scheme or Part-Number + Option
-/// combiner context (NOT merely a table of complete orderable part numbers).
-fn page_has_ordering_scheme(page: &PageTokens, raw: &str) -> bool {
-    let has_table = page.lines.iter().any(|l| l.schema.is_some());
-    let has_context = has_table || page_has_ordering_heading_extended(&page.words);
-    if !has_context {
+/// Extract `(prefix_before_placeholder, suffix_after_placeholder)` from a
+/// placeholder template token such as `PZ254V-11-XX`, `182-YYY-113R531`,
+/// `FTSH-1XX-01-L-DV`, `Q13FC1350xxxx00`, `B2xxA-13-F`, `SMBJXXX(C)A-13-F`,
+/// `AP21X1WG-7`, or `RT9080-xxGJ5`. Returns `None` for complete order codes
+/// (`LM393NG`, `BSS138-7-F`) and dimensions (`5x5`, `8x6-mm`).
+fn template_literal_parts(token: &str) -> Option<(String, String)> {
+    let clean = normalize_hyphens(
+        token
+            .trim()
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '[' | ']' | '"' | '\'' | '|')),
+    )
+    .trim_end_matches(is_trailing_footnote_mark)
+    .to_lowercase();
+    if clean.len() < 4 || !clean.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = clean.as_bytes();
+    // Exclude dimensions (`5x5`, `6x5-mm`, `8x6-mm`) and hex literals (`0x...`).
+    if clean.starts_with("0x") {
+        return None;
+    }
+    // 1. Repeated placeholder letter runs: `xx`, `yy`, `zz`, `nn` (length >= 2).
+    for &(ph_char, min_run) in &[(b'x', 2usize), (b'y', 2), (b'z', 2), (b'n', 2)] {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == ph_char {
+                let start = i;
+                while i < bytes.len() && bytes[i] == ph_char {
+                    i += 1;
+                }
+                if i - start >= min_run {
+                    let prefix = clean[..start].to_string();
+                    let suffix = clean[i..].to_string();
+                    if !prefix.is_empty() || !suffix.is_empty() {
+                        return Some((prefix, suffix));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // 2. Single wildcard `x` strictly between two ASCII digits (e.g. `AP21X1WG-7`),
+    //    never bare `5x5` / `8x6-mm` (require a letter before the first digit).
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'x'
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[..i].iter().any(u8::is_ascii_alphabetic)
+        {
+            return Some((clean[..i].to_string(), clean[i + 1..].to_string()));
+        }
+    }
+    // 3. Explicit wildcard chars `?`, `□`, `☐` inside a code token.
+    if let Some(pos) = clean.find(['?', '□', '☐']) {
+        let prefix = clean[..pos].to_string();
+        let after = clean[pos..].trim_start_matches(['?', '□', '☐']).to_string();
+        if prefix.len() >= 2 {
+            return Some((prefix, after));
+        }
+    }
+    None
+}
+
+fn leading_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn shares_part_prefix(stem: &str, part: &str) -> bool {
+    let stem_an = leading_alnum(stem);
+    if stem_an.len() < 2 {
         return false;
     }
+    let part_norm = normalize_hyphens(part);
+    for tok in part_norm.split_whitespace() {
+        if !has_digit(tok) {
+            continue;
+        }
+        let p_an = leading_alnum(tok);
+        let common = stem_an
+            .bytes()
+            .zip(p_an.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect placeholder order-code templates on `raw` (e.g. `PZ254V-11-XX`,
+/// `182-YYY-...`, `FTSH-1XX-...`, `Q13FC1350xxxx00`, `B2xxA-13-F`,
+/// `SMBJXXX(C)A-13-F`, `AP21X1WG-7`, `ABS07 - 32. 768 kHz -`, or
+/// `(Type Number)-7-F*`) sharing >= 2 leading alphanumeric chars with `part`.
+fn page_has_code_template(raw: &str, part: &str) -> bool {
+    let norm = normalize_hyphens(raw);
+    let low = norm.to_lowercase();
+    if low.contains("(type number)") || low.contains("(part number)") {
+        return true;
+    }
+    for line in norm.lines() {
+        // Spaced fixed-template builder like `ABS07 - 32. 768 kHz -`.
+        let trimmed = line.trim();
+        if trimmed.contains(" - ") {
+            let parts: Vec<&str> = trimmed.split(" - ").collect();
+            if parts.len() >= 2
+                && let Some(first) = parts[0].split_whitespace().last()
+                && has_digit(first)
+                && shares_part_prefix(first, part)
+                && (trimmed.ends_with('-')
+                    || parts[1..].iter().any(|p| p.contains('□') || p.contains("xx") || p.contains("XX") || has_digit(p)))
+            {
+                return true;
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            if let Some((prefix, _)) = template_literal_parts(tok)
+                && shares_part_prefix(&prefix, part)
+            {
+                return true;
+            }
+            // Trailing hyphen stem like `RT9080-`
+            let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+            if let Some(stem) = clean.strip_suffix('-')
+                && stem.len() >= 3
+                && has_digit(stem)
+                && shares_part_prefix(stem, part)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `raw` contains a numbered/lettered legend or range definition row
+/// (e.g. `2.Pin位数: 02-40P`, `a. Model b. Frequency`, `-02 THRU -50`).
+fn has_numbered_or_lettered_legend_or_range(raw: &str) -> bool {
+    let norm = normalize_hyphens(raw);
+    let mut legend_hits = 0usize;
+    for line in norm.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Range token like `02-40P` or `02~40P` or `-02 THRU -50`.
+        let low = t.to_lowercase();
+        if low.contains(" thru ") || low.contains(" through ") {
+            return true;
+        }
+        for tok in t.split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | ',' | ';' | '(' | ')')) {
+            if let Some((lo, hi)) = tok.split_once('-').or_else(|| tok.split_once('~')) {
+                let hi_digits: String = hi.chars().take_while(char::is_ascii_digit).collect();
+                let hi_rest = &hi[hi_digits.len()..];
+                if !lo.is_empty()
+                    && lo.len() <= 4
+                    && is_pure_digits(lo)
+                    && !hi_digits.is_empty()
+                    && hi_digits.len() <= 4
+                    && hi_rest.len() <= 2
+                    && hi_rest.chars().all(|c| c.is_ascii_alphabetic())
+                    && let (Ok(a), Ok(b)) = (lo.parse::<u32>(), hi_digits.parse::<u32>())
+                    && a < b
+                    && b - a <= 500
+                {
+                    return true;
+                }
+            }
+        }
+        // Numbered or lettered legend item: `1. Series`, `2.Pin位数: ...`, `a. Model`, `b. Frequency`.
+        let bytes = t.as_bytes();
+        let starts_num_dot = bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && (bytes[1] == b'.' || (bytes[1].is_ascii_digit() && bytes.get(2) == Some(&b'.')));
+        let starts_alpha_dot = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b'.'
+            && bytes[2].is_ascii_whitespace();
+        if starts_num_dot || starts_alpha_dot {
+            legend_hits += 1;
+            if legend_hits >= 2 || t.contains(':') || t.contains('：') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `page` carries a genuine ordering-scheme, Part-Number + Option
+/// combiner, template-with-legend, or headingless decode-legend context (NOT
+/// merely a complete-code ordering table or unrelated prose).
+fn page_has_ordering_scheme(page: &PageTokens, raw: &str, part: &str) -> bool {
+    let has_table = page.lines.iter().any(|l| l.schema.is_some());
+    let has_context = has_table || page_has_ordering_heading_extended(&page.words);
     let norm = collapse_norm(raw);
-    const SCHEME_PHRASES: &[&str] = &[
-        "ordering scheme",
-        "ordering information scheme",
-        "part numbering",
-        "numbering system",
-        "order code structure",
-        "ordering key",
-        "combine with the desired option",
-        "option column",
-        "part number structure",
-        "device nomenclature",
-    ];
-    if SCHEME_PHRASES.iter().any(|p| norm.contains(p)) {
-        return true;
-    }
-    // Part Number + Option combiner table (e.g. Broadcom 6N138 p. 3).
-    if page.words.iter().any(|w| matches!(w.as_str(), "option" | "options"))
-        && (norm.contains("part number") || norm.contains("device"))
-    {
-        return true;
-    }
-    // Richtek / TI / STM32 ordering key with >= 2 uppercase code-and-meaning
-    // definition rows (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `G: Green...`).
     let code_rows = raw.lines().filter(|l| is_code_meaning_line(l)).count();
-    code_rows >= 2
+    let has_template = page_has_code_template(raw, part);
+
+    if has_context {
+        const SCHEME_PHRASES: &[&str] = &[
+            "ordering scheme",
+            "ordering information scheme",
+            "part numbering",
+            "numbering system",
+            "order code structure",
+            "ordering key",
+            "combine with the desired option",
+            "option column",
+            "part number structure",
+            "device nomenclature",
+        ];
+        if SCHEME_PHRASES.iter().any(|p| norm.contains(p)) {
+            return true;
+        }
+        // Part Number + Option combiner table (e.g. Broadcom 6N138 p. 3).
+        if page
+            .words
+            .iter()
+            .any(|w| matches!(w.as_str(), "option" | "options"))
+            && (norm.contains("part number") || norm.contains("device"))
+        {
+            return true;
+        }
+        if code_rows >= 2 {
+            return true;
+        }
+        if has_template
+            && (has_numbered_or_lettered_legend_or_range(raw)
+                || has_table
+                || code_rows >= 1
+                || norm.contains("tape")
+                || norm.contains("reel")
+                || norm.contains("packaging")
+                || norm.contains("type number"))
+        {
+            return true;
+        }
+    }
+    // Headingless decode-legend page (e.g. NorComp / Samtec connector decoders).
+    const DECODE_KEYWORDS: &[&str] = &[
+        "series",
+        "positions",
+        "plating",
+        "termination",
+        "lead style",
+        "packaging",
+        "options",
+        "gender",
+        "shell",
+    ];
+    let decode_kw_count = DECODE_KEYWORDS
+        .iter()
+        .filter(|kw| norm.contains(**kw))
+        .count();
+    code_rows >= 3 && (has_template || decode_kw_count >= 2)
+}
+
+/// Whether `raw` contains only boilerplate header/footer/URL/copyright/date/
+/// page-number lines or single-word badges (`"CAD"`, `"ROHS"`) with fewer than
+/// 40 content characters remaining (e.g. CID/vector-outlined ordering pages).
+fn page_is_header_only_sparse(raw: &str) -> bool {
+    let mut content_chars = 0usize;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("=== page ") {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        let is_url = low.contains("http://")
+            || low.contains("https://")
+            || low.contains("www.")
+            || (t.len() <= 80
+                && (low.contains(".com")
+                    || low.contains(".org")
+                    || low.contains(".net")
+                    || low.contains(".co.")
+                    || low.contains(".tw")
+                    || low.contains(".cn")
+                    || low.contains(".jp")
+                    || low.contains(".de")));
+        if is_url {
+            continue;
+        }
+        if low.contains("copyright")
+            || low.contains('©')
+            || low.contains("all rights reserved")
+            || low.contains("subject to change")
+            || low.contains("confidential")
+        {
+            continue;
+        }
+        // Page number, revision, or date boilerplate lines.
+        let words: Vec<&str> = low.split_whitespace().collect();
+        let is_page_or_rev = matches!(
+            words.first().copied(),
+            Some("page" | "p." | "rev" | "rev." | "revision" | "date" | "datasheet")
+        ) && words.len() <= 6;
+        let is_date_or_num = words.len() <= 3
+            && t.chars().all(|c| {
+                c.is_ascii_digit()
+                    || c.is_whitespace()
+                    || matches!(c, '/' | '-' | '.' | ',' | ':')
+            });
+        let is_single_badge = words.len() == 1
+            && t.len() <= 8
+            && t.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+        if is_page_or_rev || is_date_or_num || is_single_badge {
+            continue;
+        }
+        content_chars += t.chars().filter(|c| !c.is_whitespace()).count();
+    }
+    content_chars < 40
 }
 
 /// Extract the raw text belonging strictly to `target_page` from `=== page N ===`
@@ -1750,16 +2374,40 @@ fn is_quote_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
+/// Normalize `\u{FFFD}` strictly between ASCII digits (`d\u{FFFD}d` -> `d.d`)
+/// on extracted page text only (never on submitted quotes).
+fn normalize_page_digit_fffd(s: &str) -> String {
+    if !s.contains('\u{FFFD}') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\u{FFFD}'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            out.push('.');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Whether `quote` appears verbatim (modulo Unicode hyphen & whitespace
-/// normalization) on `page_raw` with strict word/identifier boundaries on BOTH
-/// sides so partial substrings like `"LM393N"` inside `"LM393NG"` or
-/// `"BSS138-7"` / `"-7"` inside `"BSS138-7-F"` never match.
+/// normalization, and `d\u{FFFD}d` -> `d.d` on `page_raw` only) on `page_raw`
+/// with strict word/identifier boundaries on BOTH sides so partial substrings
+/// like `"LM393N"` inside `"LM393NG"` or `"BSS138-7"` / `"-7"` inside
+/// `"BSS138-7-F"` never match.
 fn quote_verbatim_on_page(page_raw: &str, quote: &str) -> bool {
     let q = collapse_norm(quote);
     if q.is_empty() {
         return false;
     }
-    let hay = collapse_norm(page_raw);
+    let hay = collapse_norm(&normalize_page_digit_fffd(page_raw));
     let q_starts_ident = q.chars().next().is_some_and(is_quote_ident_char);
     let q_ends_ident = q.chars().next_back().is_some_and(is_quote_ident_char);
     let mut offset = 0usize;
@@ -1780,6 +2428,240 @@ fn quote_verbatim_on_page(page_raw: &str, quote: &str) -> bool {
             return true;
         }
         offset = start + q.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Whether a line in `raw` prints `code` as a character-spaced example
+/// (e.g. `3 6 . 1 1 . 9 . 0 1 2 . 4 0 1 1` for `36.11.9.012.4011`), as
+/// distinct from multi-character scheme segment headings (`STM32 F 072 C B T 6`).
+/// Returns the exact printed span on that line.
+fn line_contains_spaced_code(raw: &str, code: &str) -> Option<String> {
+    let target = normalize_hyphens(code.trim()).to_lowercase();
+    if target.len() < 6 || !has_digit(&target) {
+        return None;
+    }
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 4 {
+            continue;
+        }
+        for start in 0..toks.len() {
+            // Left boundary: must not slice out of an adjacent pure-digit/single-char run.
+            if start > 0 {
+                let prev = normalize_hyphens(toks[start - 1]);
+                if is_pure_digits(&prev)
+                    || (prev.len() == 1
+                        && prev
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '.'))
+                {
+                    continue;
+                }
+            }
+            let mut joined = String::new();
+            let mut single_char_toks = 0usize;
+            for (off, &tok) in toks[start..].iter().enumerate() {
+                let t = normalize_hyphens(tok).to_lowercase();
+                if t.is_empty()
+                    || t.len() > 2
+                    || !t
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                {
+                    break;
+                }
+                if t.len() == 1 {
+                    single_char_toks += 1;
+                }
+                joined.push_str(&t);
+                if joined.len() == target.len() {
+                    let end = start + off + 1;
+                    let run_len = end - start;
+                    let right_ok = end == toks.len() || {
+                        let next = normalize_hyphens(toks[end]);
+                        !(is_pure_digits(&next)
+                            || (next.len() == 1
+                                && next
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '.')))
+                    };
+                    if run_len >= 4
+                        && single_char_toks * 4 >= run_len * 3
+                        && joined == target
+                        && right_ok
+                    {
+                        return Some(toks[start..end].join(" "));
+                    }
+                    break;
+                }
+                if joined.len() > target.len() || !target.starts_with(joined.as_str()) {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether `seg` lies within a printed numeric range inside `quote` (e.g.
+/// `04P` in `2.Pin位数: 02-40P`, `-07` in `-02 THRU -50`). Excludes
+/// temperature/electrical ranges like `-40 to 85 °C`.
+fn segment_in_printed_range(seg: &str, quote: &str) -> bool {
+    let seg_norm = normalize_hyphens(seg.trim()).to_lowercase();
+    if seg_norm.is_empty() || !has_digit(&seg_norm) {
+        return false;
+    }
+    fn split_num_suffix(s: &str) -> Option<(bool, u32, usize, &str)> {
+        let (has_dash, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() || digits.len() > 4 {
+            return None;
+        }
+        let suffix = &rest[digits.len()..];
+        if suffix.len() > 2 || !suffix.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let val = digits.parse::<u32>().ok()?;
+        Some((has_dash, val, digits.len(), suffix))
+    }
+    let Some((_, seg_val, _, seg_suf)) = split_num_suffix(&seg_norm) else {
+        return false;
+    };
+    let q = normalize_hyphens(quote).to_lowercase();
+    // Pattern A: compact `<lo>-<hi>[suffix]` or `<lo>~<hi>[suffix]` (e.g. `02-40P`).
+    for tok in q.split(|c: char| {
+        c.is_whitespace()
+            || matches!(c, '=' | ':' | '：' | ',' | ';' | '(' | ')' | '[' | ']' | '/' | '|')
+    }) {
+        if let Some((lo_s, hi_s)) = tok.split_once('-').or_else(|| tok.split_once('~'))
+            && !lo_s.is_empty()
+            && is_pure_digits(lo_s)
+            && lo_s.len() <= 4
+            && let Some((false, hi_val, _, hi_suf)) = split_num_suffix(hi_s)
+            && let Ok(lo_val) = lo_s.parse::<u32>()
+            && lo_val < hi_val
+            && hi_val - lo_val <= 1000
+            && (seg_suf == hi_suf || seg_suf.is_empty())
+            && (lo_val..=hi_val).contains(&seg_val)
+        {
+            return true;
+        }
+    }
+    // Pattern B: `<lo> THRU <hi>` or `<lo> TO <hi>` (e.g. `-02 THRU -50`).
+    let words: Vec<&str> = q
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for i in 0..words.len().saturating_sub(2) {
+        if !matches!(words[i + 1], "thru" | "through" | "to") {
+            continue;
+        }
+        // Reject temperature / electrical ranges like `-40 to 85 °C`.
+        if words.get(i + 3).is_some_and(|u| {
+            matches!(
+                *u,
+                "°c" | "c" | "°f" | "v" | "mv" | "ma" | "a" | "mhz" | "khz" | "hz" | "mm"
+            )
+        }) {
+            continue;
+        }
+        if let (Some((d1, lo_val, _, s1)), Some((d2, hi_val, _, s2))) =
+            (split_num_suffix(words[i]), split_num_suffix(words[i + 2]))
+            && d1 == d2
+            && s1 == s2
+            && lo_val < hi_val
+            && hi_val - lo_val <= 1000
+            && (seg_suf == s1 || seg_suf.is_empty())
+            && (lo_val..=hi_val).contains(&seg_val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `seg` matches a literal prefix or suffix of a placeholder template
+/// token inside `quote` (e.g. `B2xxA-13-F`, `SMBJXXX(C)A-13-F`,
+/// `(Type Number)-7-F*`, `AP21X1WG-7`).
+fn segment_matches_template_in_quote(seg_low: &str, q_low: &str) -> bool {
+    // `(Type Number)-7-F*` / `(Part Number)-7-F*`
+    for marker in ["(type number)", "(part number)"] {
+        if let Some(pos) = q_low.find(marker) {
+            let after = q_low[pos + marker.len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(is_trailing_footnote_mark)
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '|'));
+            if !after.is_empty()
+                && (after == seg_low
+                    || (!seg_low.starts_with('-') && after.strip_prefix('-') == Some(seg_low)))
+            {
+                return true;
+            }
+        }
+    }
+    for tok in q_low.split_whitespace() {
+        let Some((prefix, suffix)) = template_literal_parts(tok) else {
+            continue;
+        };
+        let prefix_trim = prefix.trim_end_matches('-');
+        if !prefix.is_empty() && (prefix == seg_low || prefix_trim == seg_low) {
+            return true;
+        }
+        // Suffix after placeholder: e.g. `a-13-f`, `-13-f`, `1wg-7`, `wg-7`, `-7`, `ca-13-f` (from `(c)a-13-f`).
+        if !suffix.is_empty() {
+            let suffix_no_parens = suffix.replace(['(', ')'], "");
+            let candidates = [suffix.as_str(), suffix_no_parens.as_str()];
+            for cand in candidates {
+                if cand == seg_low
+                    || (!seg_low.starts_with('-') && cand.strip_prefix('-') == Some(seg_low))
+                {
+                    return true;
+                }
+                if let Some(dash_pos) = cand.find('-') {
+                    let dash_tail = &cand[dash_pos..];
+                    if dash_tail == seg_low
+                        || (!seg_low.starts_with('-')
+                            && dash_tail.strip_prefix('-') == Some(seg_low))
+                    {
+                        return true;
+                    }
+                }
+                // Trailing suffix after leading single digit in `AP21X1WG-7` -> `WG-7`.
+                if cand.len() > 2
+                    && cand.as_bytes()[0].is_ascii_digit()
+                    && &cand[1..] == seg_low
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `seg` matches a space-separated fixed template literal chunk inside
+/// `quote` (e.g. `32.768KHZ` vs `ABS07 - 32. 768 kHz -` or `32. 768 kHz`).
+fn has_spaced_template_chunk(q_low: &str, seg_low: &str) -> bool {
+    if seg_low.len() < 4 || !has_digit(seg_low) {
+        return false;
+    }
+    let whole_compact: String = q_low.chars().filter(|c| !c.is_whitespace()).collect();
+    if whole_compact == seg_low {
+        return true;
+    }
+    for chunk in q_low.split(" - ").flat_map(|c| c.split(['=', ':', ',', ';', '|', '/'])) {
+        let stripped = chunk.trim().trim_end_matches(" -").trim_start_matches("- ");
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == seg_low {
+            return true;
+        }
     }
     false
 }
@@ -1806,11 +2688,31 @@ fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
         return false;
     }
     let q = normalize_hyphens(quote).to_lowercase();
+    // Parenthesized option segment like `(TU)` (e.g. `EL817S1(TU)` in `S1 (TU) Surface mount...`).
+    if seg.starts_with('(') && seg.ends_with(')') && seg.len() >= 3 && q.contains(&seg) {
+        return true;
+    }
+    // Spaced example code like `3 6 . 1 1 . 9 . 0 1 2 . 4 0 1 1`: collapse
+    // single-char spaced tokens when >= 50% of tokens are 1 char long.
+    let ws_toks: Vec<&str> = q.split_whitespace().collect();
+    if ws_toks.len() >= 6 {
+        let single_chars = ws_toks.iter().filter(|t| t.len() == 1).count();
+        let all_code_chars = ws_toks
+            .iter()
+            .all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')));
+        if all_code_chars && single_chars * 2 >= ws_toks.len() {
+            let collapsed: String = ws_toks.concat();
+            if collapsed.split(['.', '-', ':']).any(|part| part == seg) {
+                return true;
+            }
+        }
+    }
     for tok in q.split(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 '=' | ':'
+                    | '：'
                     | ','
                     | ';'
                     | '('
@@ -1829,6 +2731,7 @@ fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
                     | '\u{201D}'
             )
     }) {
+        let tok = tok.trim_end_matches(is_trailing_footnote_mark);
         if tok.is_empty() {
             continue;
         }
@@ -1851,13 +2754,124 @@ fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
             return true;
         }
     }
+    if segment_matches_template_in_quote(&seg, &q) {
+        return true;
+    }
+    if segment_in_printed_range(&seg, &q) {
+        return true;
+    }
+    if has_spaced_template_chunk(&q, &seg) {
+        return true;
+    }
+    false
+}
+
+/// Check a single line of a scheme quote for code-and-meaning or option-row structure.
+fn line_is_scheme_row(seg: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 1. Explicit code-and-meaning row: `<seg> [= :] <meaning>`
+    //    (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `C = 48 pins`, `F = 20`, `C = 48`).
+    if let Some(pos) = trimmed.find('=').or_else(|| trimmed.find(':')) {
+        let lhs = trimmed[..pos].trim().to_lowercase();
+        let rhs = trimmed[pos + 1..].trim();
+        let rhs_ok = !rhs.is_empty()
+            && !rhs_has_sibling_code_assignment(rhs)
+            && (rhs.chars().any(char::is_alphabetic) || rhs_is_numeric_meaning(rhs));
+        if rhs_ok
+            && (lhs == seg
+                || lhs.strip_prefix('-') == Some(seg)
+                || lhs
+                    .split(['/', ',', ' '])
+                    .any(|t| !t.is_empty() && (t == seg || t.strip_prefix('-') == Some(seg))))
+        {
+            return true;
+        }
+    }
+    // 2. Option/scheme row where the leading code token IS `seg` (or `-{seg}`,
+    //    optionally wrapped in ASCII/Unicode quotes like `“A” or blank`)
+    //    followed by descriptive option/attribute words (e.g. `-000E no option`,
+    //    `-000E (RoHS)`, `T LQFP`, `6 Industrial -40 to 85`), OR parenthesized
+    //    option-table row like `S1 (TU) Surface mount...`.
+    let strip_quotes = |s: &str| {
+        s.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | ','
+                    | ';'
+                    | '"'
+                    | '\''
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+            )
+        })
+        .trim_end_matches(is_trailing_footnote_mark)
+        .to_lowercase()
+    };
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    if let Some(&first) = toks.first() {
+        let first_low = strip_quotes(first);
+        let rest = &toks[1..];
+        let seg_unwrapped = seg
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(seg);
+        let leads_with_seg = first_low == seg
+            || first_low == seg_unwrapped
+            || (!seg.starts_with('-') && first_low.strip_prefix('-') == Some(seg));
+        if leads_with_seg
+            && !rest.is_empty()
+            && (rest.iter().any(|w| w.chars().any(char::is_alphabetic))
+                || rhs_is_numeric_meaning(&rest.join(" ")))
+        {
+            return true;
+        }
+        // Parenthesized option token in 2nd position of an option-table row
+        // (e.g. `S1 (TU) Surface mount...`).
+        if seg.starts_with('(')
+            && seg.ends_with(')')
+            && toks.len() >= 3
+            && (1..=8).contains(&first_low.len())
+            && first_low
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && toks[1].to_lowercase() == seg
+            && toks[2..].iter().any(|w| w.chars().any(char::is_alphabetic))
+        {
+            return true;
+        }
+        // Trailing suffix column row (e.g. `3,000/Tape & Reel -7`).
+        if toks.len() >= 2
+            && let Some(&last) = toks.last()
+        {
+            let last_low = strip_quotes(last);
+            let is_dash_suffix = seg.starts_with('-') || last_low.starts_with('-');
+            let ends_with_seg = last_low == seg
+                || (!seg.starts_with('-') && last_low.strip_prefix('-') == Some(seg));
+            if is_dash_suffix
+                && ends_with_seg
+                && toks[..toks.len() - 1]
+                    .iter()
+                    .any(|w| w.chars().any(char::is_alphabetic))
+            {
+                return true;
+            }
+        }
+    }
     false
 }
 
 /// Verify that a non-separator segment's `quote` comes from a genuine
-/// code-and-meaning row, an option-column row, or (for the leading base device
-/// segment only) a base part-number column/template — never an isolated page
-/// number (`"7"`) or an arbitrary complete-code table row.
+/// code-and-meaning row, an option-column row, a printed template/range, or
+/// (for the leading base device segment only) a base part-number
+/// column/template — never an isolated page number (`"7"`), an arbitrary
+/// complete-code table row, or a multi-row sibling bleed (`"F = 20\nK = 32"`).
 fn segment_quote_is_scheme_row(seg_text: &str, quote: &str, is_first_segment: bool) -> bool {
     let seg = normalize_hyphens(seg_text.trim()).to_lowercase();
     let norm = normalize_hyphens(quote);
@@ -1865,39 +2879,67 @@ fn segment_quote_is_scheme_row(seg_text: &str, quote: &str, is_first_segment: bo
     if seg.is_empty() || trimmed.is_empty() {
         return false;
     }
-    // 1. Explicit code-and-meaning row: `<seg> [= : – —] <meaning>`
-    //    (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `C = 48 pins`, `STM32 = ARM-based...`).
-    if let Some(pos) = trimmed.find('=').or_else(|| trimmed.find(':')) {
-        let lhs = trimmed[..pos].trim().to_lowercase();
-        let rhs = trimmed[pos + 1..].trim();
-        if !rhs.is_empty()
-            && rhs.chars().any(char::is_alphabetic)
-            && (lhs == seg
-                || lhs.strip_prefix('-') == Some(seg.as_str())
-                || lhs
-                    .split(['/', ',', ' '])
-                    .any(|t| !t.is_empty() && (t == seg || t.strip_prefix('-') == Some(seg.as_str()))))
-        {
-            return true;
+    // Reject multi-line/slash bleed containing a DIFFERENT code's `CODE = VAL` assignment.
+    if let Some(pos) = trimmed.find('=').or_else(|| trimmed.find(':'))
+        && rhs_has_sibling_code_assignment(trimmed[pos + 1..].trim())
+    {
+        return false;
+    }
+    if trimmed.contains('\n') {
+        let mut has_other_assignment = false;
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if let Some(pos) = l.find('=').or_else(|| l.find(':')) {
+                let lhs = l[..pos].trim();
+                let lhs_low = lhs.to_lowercase();
+                if (1..=6).contains(&lhs.len())
+                    && !lhs.contains(char::is_whitespace)
+                    && lhs
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+                    && lhs.bytes().any(|b| b.is_ascii_alphanumeric())
+                    && lhs_low != seg
+                    && lhs_low.strip_prefix('-') != Some(seg.as_str())
+                {
+                    has_other_assignment = true;
+                }
+            }
+        }
+        if has_other_assignment {
+            return false;
         }
     }
-    // 2. Option/scheme row where the leading code token IS `seg` (or `-{seg}`)
-    //    followed by descriptive option/attribute words (e.g. `-000E no option`,
-    //    `-000E (RoHS)`, `T LQFP`, `6 Industrial -40 to 85`).
-    let mut toks = trimmed.split_whitespace();
-    if let Some(first) = toks.next() {
-        let first_low = first
-            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
-            .to_lowercase();
-        let rest: Vec<&str> = toks.collect();
-        let leads_with_seg = first_low == seg
-            || (!seg.starts_with('-') && first_low.strip_prefix('-') == Some(seg.as_str()));
-        if leads_with_seg
-            && !rest.is_empty()
-            && rest.iter().any(|w| w.chars().any(char::is_alphabetic))
-        {
-            return true;
-        }
+    if line_is_scheme_row(&seg, trimmed) {
+        return true;
+    }
+    // Check per-line in multi-line quotes (e.g. `Internal code\n“A” or blank`).
+    if trimmed.contains('\n')
+        && trimmed
+            .lines()
+            .any(|l| line_is_scheme_row(&seg, l.trim()))
+    {
+        return true;
+    }
+    let q_low = trimmed.to_lowercase();
+    if segment_matches_template_in_quote(&seg, &q_low) {
+        return true;
+    }
+    if segment_in_printed_range(&seg, &q_low) {
+        return true;
+    }
+    if has_spaced_template_chunk(&q_low, &seg) {
+        return true;
+    }
+    // Spaced example code like `3 6 . 1 1 . 9 . 0 1 2 . 4 0 1 1`.
+    let ws_toks: Vec<&str> = q_low.split_whitespace().collect();
+    if ws_toks.len() >= 6
+        && ws_toks.iter().filter(|t| t.len() == 1).count() * 2 >= ws_toks.len()
+        && ws_toks
+            .iter()
+            .all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+        && segment_token_in_quote(seg_text, quote)
+    {
+        return true;
     }
     // 3. Base device family segment (first non-separator segment only):
     //    a standalone part-number column entry (`6N138`, `6N138 / 6N139`) or
@@ -1909,7 +2951,10 @@ fn segment_quote_is_scheme_row(seg_text: &str, quote: &str, is_first_segment: bo
 }
 
 fn is_literal_separator(seg_text: &str) -> bool {
-    matches!(normalize_hyphens(seg_text.trim()).as_str(), "-" | "/")
+    matches!(
+        normalize_hyphens(seg_text.trim()).as_str(),
+        "-" | "/" | "(" | ")" | "."
+    )
 }
 
 /// Extract any package family and explicit pin count(s) stated in an ordering
@@ -1956,7 +3001,18 @@ fn extract_quote_package_and_pins(quote: &str) -> (Option<&'static str>, Vec<u32
                 }
             }
         }
-        // 2. Hyphenated `<N>-pin` / `<N>-lead` token (e.g. `48-pin`, `64-lead`).
+        // 2. Hyphenated `<N>-pin` / `<N>-lead` token (e.g. `48-pin`, `64-lead`, `64-pin/68-pin`).
+        for sub in tok.split('/') {
+            if let Some(head) = sub
+                .strip_suffix("-pin")
+                .or_else(|| sub.strip_suffix("-pins"))
+                .or_else(|| sub.strip_suffix("-lead"))
+                .or_else(|| sub.strip_suffix("-leads"))
+                && let Ok(n) = head.parse::<u32>()
+            {
+                push_pin(&mut pins, n);
+            }
+        }
         if let Some(head) = tok
             .strip_suffix("-pin")
             .or_else(|| tok.strip_suffix("-pins"))
@@ -1969,8 +3025,12 @@ fn extract_quote_package_and_pins(quote: &str) -> (Option<&'static str>, Vec<u32
                 }
             }
         }
-        // 3. Separate `<N> pins` / `<N>/<M> pins` / `<N> leads` phrase.
-        if matches!(tok.as_str(), "pin" | "pins" | "lead" | "leads")
+        // 3. Separate `<N> pins` / `<N>/<M> pins` / `<N> pins/<M> pins` / `<N> leads` phrase.
+        if (matches!(tok.as_str(), "pin" | "pins" | "lead" | "leads")
+            || matches!(
+                tok.split('/').next(),
+                Some("pin" | "pins" | "lead" | "leads")
+            ))
             && i > 0
         {
             for part in tokens[i - 1].split('/') {
@@ -2016,7 +3076,7 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
     let Some(raw) = page_raw_text(text, page) else {
         return EarlyOrderingCheck::Admissible;
     };
-    if !crate::searchable(&raw) {
+    if !crate::searchable(&raw) || page_is_header_only_sparse(&raw) {
         return EarlyOrderingCheck::Admissible;
     }
     let pages = pages_of(text);
@@ -2026,7 +3086,7 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
     if !number_decision(state, text, page).candidates.is_empty() {
         return EarlyOrderingCheck::Admissible;
     }
-    if page_has_ordering_scheme(page_tok, &raw) {
+    if page_has_ordering_scheme(page_tok, &raw, &state.part) {
         return EarlyOrderingCheck::Admissible;
     }
     // A cited ordering/packaging table page (which may list sibling orderables
@@ -2038,7 +3098,9 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
         page,
         reason: format!(
             "Neither \"{}\" nor an ordering-information/ordering-scheme table was found on cited ordering page {} of {}.",
-            state.part, page, state.pages.document
+            state.part,
+            page,
+            state.pages.ordering_doc()
         ),
     }
 }
@@ -2051,6 +3113,11 @@ fn page_has_ordering_table_continuation(raw: &str) -> bool {
         "packaging information",
         "order code",
         "orderable device",
+        "ordering code",
+        "ordering grid",
+        "part identification",
+        "product number",
+        "how to order",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -2148,6 +3215,8 @@ enum MatchStatus {
 fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
     let pages = pages_of(text);
     let page_tok = pages.iter().find(|p| p.page == page)?;
+    let page_has_ordering_ctx = page_has_ordering_heading_extended(&page_tok.words)
+        || page_tok.lines.iter().any(|l| l.schema.is_some());
     let mut best = None;
     for candidate in decision
         .candidates
@@ -2159,7 +3228,14 @@ fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u
         for line in &page_tok.lines {
             let mut offset = 0usize;
             for cell in &line.cells {
-                if let Some((at, end)) = printed_span_in_cell(cell, &run) {
+                let span = printed_span_in_cell(cell, &run).or_else(|| {
+                    if page_has_ordering_ctx || line.schema.is_some() {
+                        slash_shorthand_span_in_cell(cell, &run)
+                    } else {
+                        None
+                    }
+                });
+                if let Some((at, end)) = span {
                     let abs_at = offset + at;
                     let abs_end = offset + end;
                     let label = label_before(&line.words, abs_at);
@@ -2223,30 +3299,70 @@ fn has_letter(s: &str) -> bool {
     s.chars().any(char::is_alphabetic)
 }
 
-/// Trim surrounding punctuation/quotes from one token while preserving its
-/// printed letter casing and normalizing Unicode hyphen/dash variants to ASCII
-/// `-` (used when matching and citing resolved orderable part numbers).
+fn is_trailing_footnote_mark(c: char) -> bool {
+    matches!(
+        c,
+        '*' | '†'
+            | '‡'
+            | '§'
+            | '\u{2217}'
+            | '⁰'
+            | '¹'
+            | '²'
+            | '³'
+            | '⁴'
+            | '⁵'
+            | '⁶'
+            | '⁷'
+            | '⁸'
+            | '⁹'
+    )
+}
+
+/// Trim surrounding punctuation/quotes and trailing footnote marks (`*`, `†`,
+/// `‡`, `§`, `∗`, superscript digits `¹`..`⁹`) from one token while preserving
+/// its printed letter casing and normalizing Unicode hyphen/dash variants to
+/// ASCII `-` (used when matching and citing resolved orderable part numbers).
 fn word_preserve_case(token: &str) -> String {
-    normalize_hyphens(token.trim_matches(|c: char| {
-        matches!(
-            c,
-            ',' | ';'
-                | ':'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '.'
-                | '®'
-                | '™'
-                | '"'
-                | '\''
-                | '\u{2018}'
-                | '\u{2019}'
-                | '\u{201C}'
-                | '\u{201D}'
-        )
-    }))
+    let trimmed = token
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';'
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '.'
+                    | '®'
+                    | '™'
+                    | '"'
+                    | '\''
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+            )
+        })
+        .trim_end_matches(|c: char| {
+            is_trailing_footnote_mark(c)
+                || matches!(
+                    c,
+                    ',' | ';'
+                        | ':'
+                        | ')'
+                        | ']'
+                        | '.'
+                        | '®'
+                        | '™'
+                        | '"'
+                        | '\''
+                        | '\u{2019}'
+                        | '\u{201D}'
+                )
+        });
+    normalize_hyphens(trimmed)
 }
 
 /// A word as a page or a name has it, for comparing: no punctuation at
@@ -2362,6 +3478,7 @@ fn split_line_tokens(line: &str) -> Option<PageLine> {
         return None;
     }
     Some(PageLine {
+        raw: line.to_string(),
         words,
         orig_words,
         paren_tokens,
@@ -2372,12 +3489,13 @@ fn split_line_tokens(line: &str) -> Option<PageLine> {
     })
 }
 
-/// One line of extracted page text: its full word sequence, original-case
-/// words, parenthetical token flags, layout cells split on tabs / 2+ spaces,
-/// the active ordering-table column schema (if this line is a data row inside
-/// a detected ordering table), and any rowspanned/wrapped package context
-/// carried from an immediately preceding package banner line.
+/// One line of extracted page text: its raw text, full word sequence,
+/// original-case words, parenthetical token flags, layout cells split on
+/// tabs / 2+ spaces, the active ordering-table column schema (if this line
+/// is a data row inside a detected ordering table), and any rowspanned/wrapped
+/// package context carried from an immediately preceding package banner line.
 struct PageLine {
+    raw: String,
     words: Vec<String>,
     orig_words: Vec<String>,
     paren_tokens: Vec<bool>,
@@ -2461,6 +3579,115 @@ fn numeric_boundaries_ok(cell: &[String], start: usize, end: usize) -> bool {
     left_ok && right_ok
 }
 
+/// Expand a suffix-slash shorthand order code printed in an ordering table
+/// (e.g. `LM311D/DT` -> `["lm311d", "lm311dt"]`,
+/// `MMBZ5242BLT1G/T3G` -> `["mmbz5242blt1g", "mmbz5242blt3g"]`,
+/// `ESD5Z3.3T1G/T5G` -> `["esd5z3.3t1g", "esd5z3.3t5g"]`).
+/// Returns empty when `token` is not a genuine code slash-shorthand.
+fn expand_slash_shorthand(token: &str) -> Vec<String> {
+    if !token.contains('/') || token.starts_with('/') || token.ends_with('/') {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = token.split('/').collect();
+    if !(2..=6).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
+        return Vec::new();
+    }
+    let base = parts[0];
+    if base.len() < 4
+        || !has_letter(base)
+        || !has_digit(base)
+        || is_density_token(base)
+        || package_family(base).is_some()
+        || !base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return Vec::new();
+    }
+    let mut out = vec![base.to_ascii_lowercase()];
+    let base_low = base.to_ascii_lowercase();
+    let char_class = |b: u8| -> u8 {
+        if b.is_ascii_digit() {
+            1
+        } else if b.is_ascii_alphabetic() {
+            2
+        } else {
+            3
+        }
+    };
+    for &alt in &parts[1..] {
+        let alt_low = alt.to_ascii_lowercase();
+        if alt_low.is_empty()
+            || alt_low.len() > base_low.len() + 4
+            || !alt_low
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+            || is_packing_token(&alt_low)
+            || matches!(
+                alt_low.as_str(),
+                "rohs" | "green" | "pb-free" | "rail" | "pcs" | "na" | "n"
+            )
+        {
+            continue;
+        }
+        // Full sibling code after `/` sharing >= 3 leading chars with `base`.
+        let shared_lead = base_low
+            .bytes()
+            .zip(alt_low.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if alt_low.len() >= 4 && has_digit(&alt_low) && has_letter(&alt_low) && shared_lead >= 3 {
+            if !out.contains(&alt_low) {
+                out.push(alt_low);
+            }
+            continue;
+        }
+        // Same-length tail replacement with matching char-class pattern (e.g.
+        // `MMBZ5242BLT1G/T3G`, `ESD5Z3.3T1G/T5G`, `BC847A/B/C`).
+        let mut expanded: Option<String> = None;
+        if alt_low.len() < base_low.len() {
+            let split_at = base_low.len() - alt_low.len();
+            let tail = &base_low[split_at..];
+            let classes_match = tail
+                .bytes()
+                .zip(alt_low.bytes())
+                .all(|(a, b)| char_class(a) == char_class(b));
+            if classes_match {
+                expanded = Some(format!("{}{}", &base_low[..split_at], alt_low));
+            }
+        }
+        // Prefix-aligned suffix replacement (e.g. `LM311D/DT` -> `LM311DT`,
+        // `SN74HC595D/DR` -> `SN74HC595DR`, `MMBZ5242BLT1G/T10G` -> `MMBZ5242BLT10G`).
+        if expanded.is_none() {
+            let max_k = alt_low.len().min(base_low.len().saturating_sub(2));
+            for k in (1..=max_k).rev() {
+                if base_low.ends_with(&alt_low[..k]) {
+                    let prefix = &base_low[..base_low.len() - k];
+                    expanded = Some(format!("{prefix}{alt_low}"));
+                    break;
+                }
+            }
+        }
+        if expanded.is_none()
+            && let Some(first_b) = alt_low.as_bytes().first().copied()
+        {
+            let window_start = base_low.len().saturating_sub(alt_low.len() + 2);
+            if let Some(rel) = base_low[window_start..].rfind(first_b as char) {
+                let split_at = window_start + rel;
+                if split_at >= 3 {
+                    expanded = Some(format!("{}{}", &base_low[..split_at], alt_low));
+                }
+            }
+        }
+        if let Some(code) = expanded
+            && !out.contains(&code)
+        {
+            out.push(code);
+        }
+    }
+    out
+}
+
 /// Where `words` stand inside one layout `cell`, returning the half-open token
 /// range `(start, end)`. Enforces whole contiguous numeric identifier
 /// boundaries on BOTH exact and compact space-grouped matches, preserving
@@ -2478,9 +3705,12 @@ fn printed_span_in_cell(cell: &[String], words: &[String]) -> Option<(usize, usi
             return Some((at, at + words.len()));
         }
     }
-    // 2. Space-grouped compact match for digit-bearing identifiers
-    //    (e.g. "0273141185" <-> ["0", "273", "141", "185"]).
-    if !words.iter().all(|w| has_digit(w)) {
+    // 2. Space-grouped compact match for digit-bearing identifiers:
+    //    - Pure-digit runs of arbitrary group count (e.g. "0273141185" <-> ["0", "273", "141", "185"])
+    //    - Alphanumeric stem + single adjacent suffix token (at most 2 tokens,
+    //      e.g. "LIS2DW12TR" <-> ["lis2dw12", "tr"]), never joining 3+ separate
+    //      ordering-scheme breakdown tokens like "STM32 F 072 C B T 6".
+    if !words.iter().any(|w| has_digit(w)) {
         return None;
     }
     let compact: String = words.iter().map(String::as_str).collect();
@@ -2489,14 +3719,29 @@ fn printed_span_in_cell(cell: &[String], words: &[String]) -> Option<(usize, usi
     }
     for start in 0..cell.len() {
         let mut joined = String::new();
+        let mut any_digit = false;
+        let mut all_pure_digits = true;
         for (offset, tok) in cell[start..].iter().enumerate() {
-            if tok.is_empty() || !has_digit(tok) {
+            if tok.is_empty()
+                || !tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
                 break;
+            }
+            if !is_pure_digits(tok) {
+                all_pure_digits = false;
+            }
+            if !all_pure_digits && offset >= 2 {
+                break;
+            }
+            if has_digit(tok) {
+                any_digit = true;
             }
             joined.push_str(tok);
             if joined.len() == compact.len() {
                 let end = start + offset + 1;
-                if joined == compact && numeric_boundaries_ok(cell, start, end) {
+                if any_digit && joined == compact && numeric_boundaries_ok(cell, start, end) {
                     return Some((start, end));
                 }
                 break;
@@ -2504,6 +3749,21 @@ fn printed_span_in_cell(cell: &[String], words: &[String]) -> Option<(usize, usi
             if joined.len() > compact.len() || !compact.starts_with(joined.as_str()) {
                 break;
             }
+        }
+    }
+    None
+}
+
+/// Match a single alphanumeric order code via suffix-slash shorthand inside
+/// `cell` (e.g. `LM311DT` in `LM311D/DT`, `MMBZ5242BLT3G` in `MMBZ5242BLT1G/T3G`).
+fn slash_shorthand_span_in_cell(cell: &[String], words: &[String]) -> Option<(usize, usize)> {
+    if words.len() != 1 || !has_digit(&words[0]) || !has_letter(&words[0]) {
+        return None;
+    }
+    let target = words[0].as_str();
+    for (idx, tok) in cell.iter().enumerate() {
+        if tok.contains('/') && expand_slash_shorthand(tok).iter().any(|e| e == target) {
+            return Some((idx, idx + 1));
         }
     }
     None
@@ -2526,6 +3786,7 @@ struct MatchedRun {
     explicit_label: bool,
     identity_packages: Vec<(Option<&'static str>, Option<u32>)>,
     resolved_from_marking: Vec<MarkingResolution>,
+    standalone_heading_quote: Option<String>,
 }
 
 /// Matched runs of `name`'s words with the best matching page, exact
@@ -2545,6 +3806,7 @@ struct BestMatch {
     explicit: bool,
     identity_packages: Vec<(Option<&'static str>, Option<u32>)>,
     resolved: Vec<MarkingResolution>,
+    standalone_heading_quote: Option<String>,
 }
 
 fn printed_runs_quoted(
@@ -2566,16 +3828,26 @@ fn printed_runs_quoted(
             let mut best: Option<BestMatch> = None;
             for p in pages.iter().filter(|p| on.is_empty() || on.contains(&p.page)) {
                 if has_any_digit {
+                    let page_has_ordering_ctx = page_has_ordering_heading_extended(&p.words)
+                        || p.lines.iter().any(|l| l.schema.is_some());
                     let mut page_best: Option<(String, MatchStatus, bool)> = None;
                     let mut saw_verified_identity = false;
                     let mut saw_non_identity_col = false;
                     let mut non_id_quote: Option<String> = None;
+                    let mut standalone_heading_quote: Option<String> = None;
                     let mut identity_packages: Vec<(Option<&'static str>, Option<u32>)> = Vec::new();
                     let mut resolved: Vec<MarkingResolution> = Vec::new();
                     for line in &p.lines {
                         let mut offset = 0usize;
                         for cell in &line.cells {
-                            if let Some((s, e)) = printed_span_in_cell(cell, slice) {
+                            let span = printed_span_in_cell(cell, slice).or_else(|| {
+                                if page_has_ordering_ctx || line.schema.is_some() {
+                                    slash_shorthand_span_in_cell(cell, slice)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((s, e)) = span {
                                 let abs_start = offset + s;
                                 let abs_end = offset + e;
                                 let orig_quote = line
@@ -2647,6 +3919,19 @@ fn printed_runs_quoted(
                                         }
                                         LabelKind::None => {
                                             if has_any_letter {
+                                                // Track standalone title/heading hits outside
+                                                // tables (excluding `=` legend lines and package
+                                                // names) so a non-identity table hit never
+                                                // erases the requested code as a review candidate.
+                                                if standalone_heading_quote.is_none()
+                                                    && !line.raw.contains('=')
+                                                    && package_family(&orig_quote).is_none()
+                                                    && !is_density_token(&orig_quote)
+                                                    && line.words.len() <= 8
+                                                {
+                                                    standalone_heading_quote =
+                                                        Some(orig_quote.clone());
+                                                }
                                                 (MatchStatus::Verified, false)
                                             } else {
                                                 (MatchStatus::UnlabelledNumeric, false)
@@ -2691,6 +3976,7 @@ fn printed_runs_quoted(
                                 explicit,
                                 identity_packages,
                                 resolved,
+                                standalone_heading_quote,
                             });
                         }
                     }
@@ -2705,6 +3991,7 @@ fn printed_runs_quoted(
                         explicit: false,
                         identity_packages: Vec::new(),
                         resolved: Vec::new(),
+                        standalone_heading_quote: None,
                     });
                 }
             }
@@ -2723,6 +4010,7 @@ fn printed_runs_quoted(
             explicit_label: m.explicit,
             identity_packages: m.identity_packages,
             resolved_from_marking: m.resolved,
+            standalone_heading_quote: m.standalone_heading_quote,
         })
         .collect()
 }
@@ -2737,14 +4025,18 @@ fn printed_runs(name: &[&str], pages: &[PageTokens], on: &[u32]) -> Vec<(String,
         .collect()
 }
 
-fn on_page(state: &State, page: u32, location: &str, quote: &str) -> Evidence {
+fn on_doc_page(doc: &str, page: u32, location: &str, quote: &str) -> Evidence {
     Evidence {
         source: Source::Document,
-        reference: state.pages.document.clone(),
+        reference: doc.into(),
         page,
         location: location.into(),
         quote: quote.into(),
     }
+}
+
+fn on_page(state: &State, page: u32, location: &str, quote: &str) -> Evidence {
+    on_doc_page(state.pages.ordering_doc(), page, location, quote)
 }
 
 /// Part number candidates when the title/ordering page has no searchable text
@@ -2825,8 +4117,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         if m.status == MatchStatus::NonIdentityColumn && !m.resolved_from_marking.is_empty() {
             let mut resolved = m.resolved_from_marking;
             let conflicts_draft = |r: &MarkingResolution| {
-                package_conflict_detail(drafted_pkg, drafted_pins, r.row_package, r.row_pins)
-                    .is_some()
+                package_conflict_detail(state, drafted_pkg, r.row_package, r.row_pins).is_some()
             };
             // Filter out rows whose package family or pin count conflicts with
             // the already-drafted package BEFORE truncating to MAX_CANDIDATES,
@@ -2849,12 +4140,8 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                 {
                     continue;
                 }
-                let conflict = package_conflict_detail(
-                    drafted_pkg,
-                    drafted_pins,
-                    item.row_package,
-                    item.row_pins,
-                );
+                let conflict =
+                    package_conflict_detail(state, drafted_pkg, item.row_package, item.row_pins);
                 let row_desc = match (item.row_package, item.row_pins) {
                     (Some(p), Some(n)) => format!("{p}-{n}"),
                     (Some(p), None) => p.to_string(),
@@ -2887,6 +4174,28 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                     )),
                     evidence,
                     value: item.orderable,
+                });
+            }
+            // Do not let a table NonIdentityColumn hit erase a standalone
+            // title/heading hit of the exact requested code on the same page.
+            if let Some(ref heading_quote) = m.standalone_heading_quote
+                && candidates.len() < MAX_CANDIDATES
+                && !candidates
+                    .iter()
+                    .any(|c| c.value.eq_ignore_ascii_case(&m.value))
+            {
+                candidates.push(Candidate {
+                    title: crate::pins::cut(format!(
+                        "{} (printed as heading \"{heading_quote}\" on page {} — confirm identity)",
+                        m.value, m.page
+                    )),
+                    evidence: vec![on_page(
+                        state,
+                        m.page,
+                        NON_IDENTITY_COLUMN_LOCATION,
+                        heading_quote,
+                    )],
+                    value: m.value.clone(),
                 });
             }
             continue;
@@ -2926,11 +4235,11 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                 // never auto-settle and attach structured mismatch evidence.
                 let direct_conflict = (!m.identity_packages.is_empty()
                     && m.identity_packages.iter().all(|&(rp, rn)| {
-                        package_conflict_detail(drafted_pkg, drafted_pins, rp, rn).is_some()
+                        package_conflict_detail(state, drafted_pkg, rp, rn).is_some()
                     }))
                 .then(|| {
                     m.identity_packages.iter().find_map(|&(rp, rn)| {
-                        package_conflict_detail(drafted_pkg, drafted_pins, rp, rn)
+                        package_conflict_detail(state, drafted_pkg, rp, rn)
                     })
                 })
                 .flatten();
@@ -2974,7 +4283,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
             let detail = m
                 .identity_packages
                 .iter()
-                .find_map(|&(rp, rn)| package_conflict_detail(drafted_pkg, drafted_pins, rp, rn))
+                .find_map(|&(rp, rn)| package_conflict_detail(state, drafted_pkg, rp, rn))
                 .unwrap_or_else(|| shown.clone());
             vec![on_page(state, m.page, PACKAGE_MISMATCH_LOCATION, &detail)]
         } else {
@@ -2986,6 +4295,26 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
             evidence,
             value: m.value,
         });
+    }
+    // Space-collapsed match against a printed example code on an ordering-scheme
+    // page (e.g. `3 6 . 1 1 . 9 . 0 1 2 . 4 0 1 1` for `36.11.9.012.4011`).
+    if candidates.is_empty()
+        && let Some(raw_page) = page_raw_text(text, page)
+        && pages
+            .iter()
+            .find(|p| p.page == page)
+            .is_some_and(|p| page_has_ordering_scheme(p, &raw_page, &state.part))
+    {
+        let canonical = normalize_hyphens(crate::part_number(&state.part));
+        if let Some(printed) = line_contains_spaced_code(&raw_page, &canonical) {
+            candidates.push(Candidate {
+                title: crate::pins::cut(format!(
+                    "{canonical}, as page {page} prints it (\"{printed}\")"
+                )),
+                evidence: vec![on_page(state, page, "ordering scheme example", &printed)],
+                value: canonical,
+            });
+        }
     }
     Decision {
         id: "part/number".into(),
@@ -3003,7 +4332,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
 /// The manufacturer's decision: each alphabetic run of the rest of the name
 /// that the pages read print; the alphabetic rest as typed when they print
 /// none of it. Pure-digit order codes are never recommended as manufacturers.
-fn maker_decision(state: &State, text: &str) -> Decision {
+fn maker_decision_on_doc(state: &State, text: &str, doc: &str) -> Decision {
     let consumed = if state.mpn_source.is_empty() {
         state.mpn.as_str()
     } else {
@@ -3017,7 +4346,7 @@ fn maker_decision(state: &State, text: &str) -> Decision {
         .take(MAX_CANDIDATES)
         .map(|(run, page)| Candidate {
             title: crate::pins::cut(format!("{run}, as page {page} prints it")),
-            evidence: vec![on_page(state, page, "page text", &run)],
+            evidence: vec![on_doc_page(doc, page, "page text", &run)],
             value: run,
         })
         .collect();
@@ -3043,6 +4372,10 @@ fn maker_decision(state: &State, text: &str) -> Decision {
         answer: None,
         status: Status::Person,
     }
+}
+
+fn maker_decision(state: &State, text: &str) -> Decision {
+    maker_decision_on_doc(state, text, state.pages.ordering_doc())
 }
 
 /// The words of `part` around the part number `mpn`, in order.
@@ -3271,20 +4604,39 @@ pub fn named_by(state: &mut State, action: &str, values: &str, actor: &str) -> V
     requests
 }
 
-/// No page looked at prints a run of the part's name: the run ends
-/// unpublished, naming the pages.
-fn number_none(state: &mut State) -> Vec<Request> {
+/// No page looked at printed a verbatim match for the part's name: NEVER
+/// abort with 0 Parts unasked; instead open an interactive `part/number`
+/// decision (`recommended: ""`) so the author can submit a verified printed
+/// order code, `scheme.segments`, or stop.
+fn ask_unprinted_number(state: &mut State) -> Vec<Request> {
     let first = number_page(state);
     let pages = if state.number_page > first {
         format!("pages {first} to {}", state.number_page)
     } else {
         format!("page {first}")
     };
-    let why = format!(
-        "no word of \"{}\" is printed on {pages} as a part number; give the part number as the datasheet prints it",
-        state.part
-    );
-    unpublished(state, &why)
+    let decision = Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "No verbatim part number for \"{}\" was found on {pages} of {}. Submit a verified printed order code, `scheme.segments` from an ordering scheme, or choose `stop` to keep as drafts unpublished.",
+            state.part,
+            state.pages.ordering_doc()
+        )),
+        candidates: vec![Candidate {
+            value: "stop".into(),
+            title: "Stop — keep as drafts unpublished".into(),
+            evidence: vec![on_page(
+                state,
+                first,
+                UNPRINTED_NUMBER_LOCATION,
+                "no verbatim printed match found",
+            )],
+        }],
+        answer: None,
+        status: Status::Person,
+    };
+    put(state, "pub-number", Phase::PartNumber, decision, "")
 }
 
 /// Keep the engine's exact finding code and affected draft. The message is
@@ -3836,7 +5188,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         "pub-read" => call(
             "assist.document_text",
             crate::text_map(&[
-                ("document", state.pages.document.clone()),
+                ("document", state.pages.ordering_doc().to_string()),
                 ("pages", name_pages(state)),
             ]),
             &["/text"],
@@ -3845,7 +5197,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         "pub-more" => call(
             "assist.document_text",
             crate::text_map(&[
-                ("document", state.pages.document.clone()),
+                ("document", state.pages.ordering_doc().to_string()),
                 ("pages", state.number_page.to_string()),
             ]),
             &["/text"],
@@ -3856,6 +5208,15 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-doc" => call(
+            "assist.document_text",
+            crate::text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", "1".into()),
+            ]),
+            &["/text"],
+            false,
+        ),
         "pub-verify-mpn" => {
             if !state.name_text.is_empty() {
                 Request::Data {
@@ -3867,7 +5228,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 call(
                     "assist.document_text",
                     crate::text_map(&[
-                        ("document", state.pages.document.clone()),
+                        ("document", state.pages.ordering_doc().to_string()),
                         ("pages", number_page(state).to_string()),
                     ]),
                     &["/text"],
@@ -3907,7 +5268,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 call(
                     "assist.document_text",
                     crate::text_map(&[
-                        ("document", state.pages.document.clone()),
+                        ("document", state.pages.ordering_doc().to_string()),
                         ("pages", pages_arg),
                     ]),
                     &["/text"],
@@ -4346,11 +5707,41 @@ fn single_verified(decision: &Decision) -> Option<(&Candidate, u32)> {
 
 /// Settle `part/number` automatically when it has one verified datasheet
 /// candidate (and never auto-settle a digitless word when `state.part` has a
-/// digit-bearing code); otherwise ask the person to choose.
-fn settle_number(state: &mut State, decision: Decision) -> Vec<Request> {
+/// digit-bearing code, NOR a partial match that leaves another digit-bearing
+/// token behind in `rest_of(&state.part, &only.value)`); otherwise escalate
+/// to `scheme_number_decision` or pause on `part/number` for review.
+fn settle_number(state: &mut State, mut decision: Decision) -> Vec<Request> {
     if let Some((only, page)) = single_verified(&decision)
         && (!has_digit(&state.part) || has_digit(&only.value))
     {
+        // Safety guard: forbid silent auto-settlement when `rest_of(&state.part, &only.value)`
+        // still contains any digit-bearing token (e.g. `BZV55B5V1` left behind when only
+        // packing suffix `L0G` matched).
+        let leftover_digits: Vec<&str> = rest_of(&state.part, &only.value)
+            .into_iter()
+            .filter(|w| has_digit(w))
+            .collect();
+        if !leftover_digits.is_empty() {
+            if state.ordering_scheme_page > 0 {
+                let scheme_dec = scheme_number_decision(state, state.ordering_scheme_page);
+                return put(state, "pub-number", Phase::PartNumber, scheme_dec, "");
+            }
+            let matched_val = only.value.clone();
+            let leftover = leftover_digits.join(" ");
+            decision.question = crate::pins::cut(format!(
+                "Only \"{matched_val}\" matched on page {page}, leaving digit-bearing token \"{leftover}\" of \"{}\" unmatched. Submit the full printed order code, `scheme.segments`, or confirm:",
+                state.part
+            ));
+            if let Some(cand) = decision.candidates.first_mut() {
+                cand.title = crate::pins::cut(format!(
+                    "{matched_val} (partial match on page {page}; \"{leftover}\" unmatched — confirm identity)"
+                ));
+                for ev in &mut cand.evidence {
+                    ev.location = PARTIAL_CODE_LOCATION.into();
+                }
+            }
+            return put(state, "pub-number", Phase::PartNumber, decision, "");
+        }
         let value = normalize_hyphens(&only.value);
         let mut settled = decision;
         settled.answer = Some(answer(
@@ -4498,8 +5889,14 @@ pub fn replied(
 ) -> Vec<Request> {
     if let Some(refusal) = refusal {
         let why = match what {
-            // A following page that cannot be read ends the search there.
-            "pub-more" => return number_none(state),
+            // A following page that cannot be read asks the author instead of aborting.
+            "pub-more" => return ask_unprinted_number(state),
+            // Fallback maker doc unavailable: ask the model with what text we have.
+            "pub-maker-doc" => {
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
+            }
             // Rendered image unavailable: still ask the model with what text we have.
             "pub-maker-image" => return ask(state, "pub-maker-read", Phase::Manufacturer),
             // A folder already where their own library goes: added back.
@@ -4551,9 +5948,16 @@ pub fn replied(
             if what == "pub-read" {
                 state.name_text = handle;
                 state.number_page = number_page(state);
-                state.number_page_blind = !crate::searchable(&text.text);
-            } else if crate::searchable(&text.text) {
-                state.number_page_blind = false;
+                let target_raw = page_raw_text(&text.text, state.number_page);
+                let check_text = target_raw.as_deref().unwrap_or(&text.text);
+                state.number_page_blind =
+                    !crate::searchable(check_text) || page_is_header_only_sparse(check_text);
+            } else if state.number_search == 0 {
+                let target_raw = page_raw_text(&text.text, state.number_page);
+                let check_text = target_raw.as_deref().unwrap_or(&text.text);
+                if crate::searchable(check_text) && !page_is_header_only_sparse(check_text) {
+                    state.number_page_blind = false;
+                }
             }
             let page = state.number_page;
             let lines = lines_of(&text.text, page);
@@ -4562,7 +5966,7 @@ pub fn replied(
                 && pages_of(&text.text)
                     .iter()
                     .find(|p| p.page == page)
-                    .is_some_and(|p| page_has_ordering_scheme(p, &raw_page))
+                    .is_some_and(|p| page_has_ordering_scheme(p, &raw_page, &state.part))
             {
                 state.ordering_scheme_page = page;
             }
@@ -4609,7 +6013,7 @@ pub fn replied(
                             let visual = visual_number_decision(state, page);
                             return put(state, "pub-number", Phase::PartNumber, visual, "");
                         }
-                        return number_none(state);
+                        return ask_unprinted_number(state);
                     }
                     state.number_search = 1;
                     state.number_best = [0, 0];
@@ -4648,7 +6052,7 @@ pub fn replied(
                             let visual = visual_number_decision(state, first);
                             return put(state, "pub-number", Phase::PartNumber, visual, "");
                         }
-                        return number_none(state);
+                        return ask_unprinted_number(state);
                     }
                     state.number_search = 2;
                     state.number_page = state.number_best[0];
@@ -4661,8 +6065,34 @@ pub fn replied(
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
+            let has_doc_maker = decision
+                .candidates
+                .iter()
+                .any(|c| c.evidence.iter().any(|e| e.source == Source::Document));
+            // When ordering came from a separate datasheet that didn't print
+            // the maker, fall back to page 1 of the main datasheet (`pages.document`).
+            if !has_doc_maker && state.pages.has_separate_ordering_doc() {
+                return ask(state, "pub-maker-doc", Phase::Manufacturer);
+            }
             // The name holds no maker: the model reads it off the pages.
             if decision.candidates.is_empty() {
+                state.asking = Some(decision);
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                if state.number_page_blind && state.host_vision && state.maker.image.is_empty() {
+                    return ask(state, "pub-maker-image", Phase::Manufacturer);
+                }
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
+            }
+            settle_maker(state, decision, "rule:printed-on-page")
+        }
+        "pub-maker-doc" => {
+            let text: Text = decode!(state, view, "the engine's reply");
+            let decision = maker_decision_on_doc(state, &text.text, &state.pages.document);
+            if decision.candidates.is_empty() {
+                if crate::searchable(&text.text) {
+                    state.name_text = handle;
+                }
                 state.asking = Some(decision);
                 state.maker.attempt = 1;
                 state.maker.note.clear();
@@ -5239,11 +6669,28 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
     }
 
     let pages = pages_of(text);
+    let default_is_scheme = pages
+        .iter()
+        .find(|p| p.page == default_page)
+        .zip(page_raw_text(text, default_page))
+        .is_some_and(|(p, r)| page_has_ordering_scheme(p, &r, &state.part));
+    let default_allows_cross_page = default_is_scheme
+        && page_raw_text(text, default_page).is_some_and(|r| {
+            let norm = collapse_norm(&r);
+            page_has_code_template(&r, &state.part)
+                || norm.contains("type number")
+                || norm.contains("see table")
+                || norm.contains("electrical characteristics")
+                || norm.contains("coil data")
+                || norm.contains("contact specification")
+                || norm.contains("table ")
+                || norm.contains("page ")
+        });
     let drafted_pkg = drafted_package_family(state);
-    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
     let mut derivation: Vec<SchemeDerivation> = Vec::new();
     let mut evidence: Vec<Evidence> = Vec::new();
     let mut seg_labels: Vec<String> = Vec::new();
+    let mut verified_on_scheme_page = 0usize;
 
     let mut non_sep_seen = 0usize;
     for seg in &scheme.segments {
@@ -5261,7 +6708,9 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 format!("cited ordering-scheme page {seg_page} has no text."),
             );
         };
-        if !page_has_ordering_scheme(page_tok, &raw) {
+        let seg_page_is_scheme = page_has_ordering_scheme(page_tok, &raw, &state.part);
+        let cross_page_allowed = !seg_page_is_scheme && seg_page != default_page && default_allows_cross_page;
+        if !seg_page_is_scheme && !cross_page_allowed {
             return reject(
                 state,
                 format!(
@@ -5271,7 +6720,10 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
         }
         if is_literal_separator(&seg_text) {
             if !seg.quote.trim().is_empty() {
-                if !quote_verbatim_on_page(&raw, &seg.quote) {
+                let verbatim = quote_verbatim_on_page(&raw, &seg.quote)
+                    || (seg_page_is_scheme
+                        && line_contains_spaced_code(&raw, seg.quote.trim()).is_some());
+                if !verbatim {
                     return reject(
                         state,
                         format!(
@@ -5309,7 +6761,9 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 format!("segment \"{seg_text}\" must cite a verbatim `quote` from page {seg_page}."),
             );
         }
-        if !quote_verbatim_on_page(&raw, quote_trim) {
+        let quote_printed = quote_verbatim_on_page(&raw, quote_trim)
+            || (seg_page_is_scheme && line_contains_spaced_code(&raw, quote_trim).is_some());
+        if !quote_printed {
             return reject(
                 state,
                 format!(
@@ -5325,7 +6779,9 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 ),
             );
         }
-        if !segment_quote_is_scheme_row(&seg_text, quote_trim, is_first_seg) {
+        let row_ok = segment_quote_is_scheme_row(&seg_text, quote_trim, is_first_seg)
+            || (cross_page_allowed && is_cross_page_device_or_param_row(&seg_text, quote_trim));
+        if !row_ok {
             return reject(
                 state,
                 format!(
@@ -5344,17 +6800,20 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 ),
             );
         }
-        if let Some(want_pins) = drafted_pins
+        if state.terminals > 0
             && !q_pins.is_empty()
-            && !q_pins.contains(&want_pins)
+            && !q_pins.iter().any(|&n| pin_count_compatible(state, n))
         {
             return reject(
                 state,
                 format!(
-                    "segment \"{seg_text}\" quote \"{quote_trim}\" names {:?}-pin package, contradicting drafted {want_pins}-pin package.",
-                    q_pins
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" names {:?}-pin package, contradicting drafted {}-pin package.",
+                    q_pins, state.terminals
                 ),
             );
+        }
+        if seg_page_is_scheme {
+            verified_on_scheme_page += 1;
         }
         derivation.push(SchemeDerivation {
             segment: seg_text.clone(),
@@ -5368,6 +6827,14 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
             quote_trim,
         ));
         seg_labels.push(seg_text);
+    }
+    if verified_on_scheme_page == 0 {
+        return reject(
+            state,
+            format!(
+                "at least one segment must be verified directly on ordering-scheme page {default_page}."
+            ),
+        );
     }
 
     let canonical = if !submitted_value.is_empty() {
@@ -5430,6 +6897,44 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
     requests
 }
 
+/// Whether `quote` on a non-ordering page is a genuine base-device or
+/// electrical/coil parameter table row (e.g. `B240A 40 28 2.0`,
+/// `SMBJ5.0CA 5.0 6.40 7.00`, `012 12 360 33.3`), rather than prose.
+fn is_cross_page_device_or_param_row(seg_text: &str, quote: &str) -> bool {
+    let seg = normalize_hyphens(seg_text.trim()).to_lowercase();
+    let norm = normalize_hyphens(quote);
+    let trimmed = norm.trim();
+    if seg.is_empty() || trimmed.is_empty() {
+        return false;
+    }
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    if toks.len() < 2 {
+        return false;
+    }
+    // Reject prose sentences.
+    let words_low: Vec<String> = toks.iter().map(|t| word(t)).collect();
+    if is_prose_header_line(&words_low) {
+        return false;
+    }
+    let first_low = toks[0]
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
+        .trim_end_matches(is_trailing_footnote_mark)
+        .to_lowercase();
+    // Row starts with the base device / parameter code followed by numeric/unit values.
+    if first_low == seg && toks[1..].iter().any(|t| has_digit(t)) {
+        return true;
+    }
+    // Or a compact parameter table row containing `seg` alongside numeric values.
+    toks.len() <= 16
+        && toks.iter().any(|t| {
+            t.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
+                .trim_end_matches(is_trailing_footnote_mark)
+                .to_lowercase()
+                == seg
+        })
+        && toks.iter().filter(|t| has_digit(t)).count() >= 2
+}
+
 /// Strictly verify an exact printed order code submitted directly on `pub-number`
 /// even when candidate heuristics did not list it: must appear on the ordering
 /// page as a verified identity (never a marking, density, package, or non-printed
@@ -5451,12 +6956,11 @@ fn verify_custom_mpn(state: &mut State, text: &str) -> Vec<Request> {
     let pages = pages_of(text);
     let runs = printed_runs_quoted(&words, &pages, &[page]);
     let drafted_pkg = drafted_package_family(state);
-    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
     let exact = runs.into_iter().find(|m| {
         let pkg_compatible = m.identity_packages.is_empty()
-            || m.identity_packages.iter().any(|&(rp, rn)| {
-                package_conflict_detail(drafted_pkg, drafted_pins, rp, rn).is_none()
-            });
+            || m.identity_packages
+                .iter()
+                .any(|&(rp, rn)| package_conflict_detail(state, drafted_pkg, rp, rn).is_none());
         m.status == MatchStatus::Verified
             && normalize_hyphens(&m.value).eq_ignore_ascii_case(&submitted)
             && pkg_compatible
@@ -5487,7 +6991,7 @@ fn verify_custom_mpn(state: &mut State, text: &str) -> Vec<Request> {
                 "Chosen by {}; verified printed on page {} of {}.",
                 crate::actor_phrase(by),
                 matched.page,
-                state.pages.document
+                state.pages.ordering_doc()
             ),
             vec![verified("printed-on-page", true, "")],
             Confidence::High,
@@ -5602,10 +7106,11 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
             requests.extend(ask(state, "package", Phase::Package));
             return requests;
         }
+        let ord_doc = state.pages.ordering_doc().to_string();
         let max_page = state
             .sheets
             .iter()
-            .find(|s| s.title == state.pages.document)
+            .find(|s| s.title == ord_doc)
             .or_else(|| state.sheets.first())
             .map_or(0, |s| s.pages);
         if let Ok(new_page) = raw_page.parse::<u32>()
@@ -5619,17 +7124,16 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
                 "pages/revise",
                 crate::KIND_PAGES,
                 format!(
-                    "Which page of {} holds the ordering information of {}?",
-                    state.pages.document, state.part
+                    "Which page of {ord_doc} holds the ordering information of {}?",
+                    state.part
                 ),
                 answer(
                     &new_page.to_string(),
                     by,
                     format!(
-                        "Ordering page revised by {} to page {} of {}.",
+                        "Ordering page revised by {} to page {} of {ord_doc}.",
                         crate::actor_phrase(by),
-                        new_page,
-                        state.pages.document
+                        new_page
                     ),
                     vec![verified("page-in-document", true, "")],
                     Confidence::Medium,
@@ -5640,7 +7144,12 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
                 decisions: vec![revised],
             }];
             state.early_ordering_invalid = 0;
-            requests.extend(ask(state, "read", Phase::Reading));
+            let next_read = if state.pages.has_separate_ordering_doc() {
+                "read-ordering"
+            } else {
+                "read"
+            };
+            requests.extend(ask(state, next_read, Phase::Reading));
             return requests;
         }
         state.early_ordering_invalid = state.early_ordering_invalid.saturating_add(1);
@@ -5715,6 +7224,36 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
         }
         state.note = "Composed order codes require `scheme.segments` citing each printed segment quote on the ordering page.".into();
         return ask(state, "pub-number", Phase::PartNumber);
+    }
+    // Explicit stop choice on an unprinted-number decision ends unpublished cleanly.
+    if what == "pub-number"
+        && taken.value == "stop"
+        && taken
+            .evidence
+            .iter()
+            .any(|e| e.location == UNPRINTED_NUMBER_LOCATION)
+    {
+        let mut settled = asked;
+        settled.answer = Some(answer(
+            "stop",
+            by,
+            format!(
+                "{} chose to stop without publishing an unprinted part number.",
+                crate::actor_phrase(by)
+            ),
+            Vec::new(),
+            Confidence::High,
+        ));
+        settled.status = Status::Settled;
+        state.asking = None;
+        let mut requests = vec![Request::Record {
+            decisions: vec![settled],
+        }];
+        requests.extend(unpublished(
+            state,
+            &format!("{} stopped at part number confirmation", crate::actor_phrase(by)),
+        ));
+        return requests;
     }
     state.early_ordering_invalid = 0;
     // The folder: recorded once the write answers, with what it wrote; or
@@ -7990,6 +9529,684 @@ mod review_tests {
         )?;
         assert_eq!(st_ok.phase, Phase::Package, "valid ordering-scheme page must proceed to Package");
         assert!(ok_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
+        Ok(())
+    }
+
+    #[test]
+    fn f12_forbids_partial_digit_auto_settle_and_fixes_2962_2762_2574() -> Result<(), String> {
+        // 1. 2962: Taiwan Semiconductor BZV55B5V1 L0G — when only `L0G` matches,
+        //    `settle_number` MUST NOT auto-settle as `L0G` because `BZV55B5V1` is left behind!
+        let p_2962 = page_text(
+            1,
+            "ORDERING INFORMATION\n\
+             ORDERING CODE(1)(2) PACKAGE PACKING\n\
+             L0G MiniMELF 2,500 / 7\" Tape & Reel\n",
+        );
+        // Header `ORDERING CODE(1)(2)` must parse as `ColKind::Identity`.
+        let parsed_2962 = pages_of(&p_2962);
+        let row_schema = parsed_2962[0]
+            .lines
+            .iter()
+            .find_map(|l| l.schema.as_ref())
+            .ok_or("expected OrderingSchema from ORDERING CODE(1)(2)")?;
+        assert_eq!(row_schema.cols[row_schema.identity_col], ColKind::Identity);
+        assert_eq!(header_word("code(1)(2)"), "code");
+        assert_eq!(header_word("code(1,2"), "code");
+
+        let mut st_2962 = crate::tests::started("Taiwan Semiconductor BZV55B5V1 L0G")?;
+        st_2962.pages.document = "bzv55.pdf".into();
+        st_2962.pages.ordering = 1;
+        let dec_2962 = number_decision(&st_2962, &p_2962, 1);
+        let reqs_2962 = settle_number(&mut st_2962, dec_2962);
+        assert!(
+            st_2962.mpn.is_empty(),
+            "2962 must NEVER auto-settle partial token L0G: mpn={}",
+            st_2962.mpn
+        );
+        let Some(Request::Decide { recommended, .. }) = reqs_2962.first() else {
+            return Err(format!("expected review Decide for 2962, got {reqs_2962:?}"));
+        };
+        assert!(
+            recommended.is_empty(),
+            "2962 partial match must emit empty recommended, got {recommended:?}"
+        );
+
+        // If `ordering_scheme_page > 0`, partial match escalates to scheme_number_decision.
+        let mut st_2962_scheme = crate::tests::started("Taiwan Semiconductor BZV55B5V1 L0G")?;
+        st_2962_scheme.pages.document = "bzv55.pdf".into();
+        st_2962_scheme.pages.ordering = 1;
+        st_2962_scheme.ordering_scheme_page = 1;
+        let dec_2962s = number_decision(&st_2962_scheme, &p_2962, 1);
+        let reqs_2962s = settle_number(&mut st_2962_scheme, dec_2962s);
+        assert!(st_2962_scheme.mpn.is_empty());
+        let Some(Request::Decide { decision, recommended, .. }) = reqs_2962s.first() else {
+            return Err(format!("expected scheme Decide for 2962, got {reqs_2962s:?}"));
+        };
+        assert!(recommended.is_empty());
+        assert_eq!(decision.candidates[0].value, "BZV55B5V1 L0G");
+        assert!(decision.candidates[0]
+            .evidence
+            .iter()
+            .any(|e| e.location == ORDERING_SCHEME_LOCATION));
+
+        // 2. 2762: Central Semiconductor Corp. 2N3905 — `MARKING: FULL PART NUMBER` is NOT
+        //    a table header and `MAXIMUM RATINGS` terminates any active ordering table.
+        let p_2762 = page_text(
+            1,
+            "2N3905\n2N3906\n\
+             PNP SILICON TRANSISTOR\n\
+             MARKING: FULL PART NUMBER\n\
+             MAXIMUM RATINGS: (TA=25°C)\n\
+             2N3906 2N3905 40 V\n",
+        );
+        let parsed_2762 = pages_of(&p_2762);
+        assert!(
+            parsed_2762[0].lines.iter().all(|l| l.schema.is_none()),
+            "MARKING: FULL PART NUMBER must NOT open an OrderingSchema"
+        );
+        let mut st_2762 = crate::tests::started("Central Semiconductor Corp. 2N3905")?;
+        st_2762.pages.document = "2n3905.pdf".into();
+        st_2762.pages.ordering = 1;
+        let dec_2762 = number_decision(&st_2762, &p_2762, 1);
+        assert!(
+            dec_2762.candidates.iter().any(|c| c.value == "2N3905"),
+            "2N3905 must be offered: {:?}",
+            dec_2762.candidates
+        );
+        assert!(
+            !dec_2762.candidates.iter().any(|c| c.value == "2N3906"),
+            "2N3906 must NOT replace 2N3905: {:?}",
+            dec_2762.candidates
+        );
+
+        // Defense-in-depth: even if a real ordering table puts 2N3905 in Marking alongside
+        // 2N3906 on a page that also has a standalone title/heading `2N3905`, preserve `2N3905`
+        // as a review candidate alongside `2N3906` (and never auto-settle).
+        let p_2762_table = page_text(
+            1,
+            "2N3905\n\
+             Part Number Marking Package\n\
+             2N3906 2N3905 TO-92\n\
+             MAXIMUM RATINGS\n\
+             VCEO 40 V\n",
+        );
+        let parsed_2762_t = pages_of(&p_2762_table);
+        let vceo_line = parsed_2762_t[0]
+            .lines
+            .iter()
+            .find(|l| l.words.first().map(String::as_str) == Some("vceo"))
+            .ok_or("missing VCEO line")?;
+        assert!(
+            vceo_line.schema.is_none(),
+            "MAXIMUM RATINGS must terminate active ordering schema"
+        );
+        let dec_2762_t = number_decision(&st_2762, &p_2762_table, 1);
+        assert!(single_verified(&dec_2762_t).is_none());
+        let vals_2762: Vec<&str> = dec_2762_t.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert!(
+            vals_2762.contains(&"2N3906") && vals_2762.contains(&"2N3905"),
+            "standalone heading 2N3905 must be preserved alongside marking resolution: {vals_2762:?}"
+        );
+
+        // 3. 2574: Vishay Semiconductors BAT41-TR — `PART  ORDERING CODE  CIRCUIT CONFIGURATION
+        //    TYPE MARKING  REMARKS` with `BAT41  BAT41-TR or BAT41-TAP  Single  BAT41  Tape and reel`.
+        let p_2574 = page_text(
+            1,
+            "ORDERING INFORMATION\n\
+             PART  ORDERING CODE  CIRCUIT CONFIGURATION  TYPE MARKING  REMARKS\n\
+             BAT41  BAT41-TR or BAT41-TAP  Single  BAT41  Tape and reel\n",
+        );
+        let parsed_2574 = pages_of(&p_2574);
+        let sch_2574 = parsed_2574[0]
+            .lines
+            .iter()
+            .find_map(|l| l.schema.as_ref())
+            .ok_or("expected OrderingSchema for Vishay BAT41")?;
+        assert_eq!(sch_2574.identity_col, 1, "identity_col must stay at 1: {sch_2574:?}");
+        assert_eq!(
+            sch_2574.cols,
+            vec![
+                ColKind::Other,
+                ColKind::Identity,
+                ColKind::Other,
+                ColKind::Marking,
+                ColKind::Other
+            ]
+        );
+        for (part, expected) in [
+            ("Vishay Semiconductors BAT41-TR", "BAT41-TR"),
+            ("Vishay Semiconductors BAT41-TAP", "BAT41-TAP"),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "bat41.pdf".into();
+            st.pages.ordering = 1;
+            let dec = number_decision(&st, &p_2574, 1);
+            assert!(
+                single_verified(&dec).is_some(),
+                "{part} must auto-verify as ColKind::Identity: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut st, dec);
+            assert_eq!(st.mpn, expected);
+        }
+
+        // Prefix-refusal guard in `classify_in_ordering_row`: if a misparsed table puts
+        // `BAT41` in Identity and `BAT41-TR` in Marking, refuse the bogus `BAT41` resolution!
+        let p_bogus_2574 = page_text(
+            1,
+            "Part Number Marking Package\n\
+             BAT41 BAT41-TR DO-35\n",
+        );
+        let mut st_bogus = crate::tests::started("Vishay Semiconductors BAT41-TR")?;
+        st_bogus.pages.document = "bat41.pdf".into();
+        st_bogus.pages.ordering = 1;
+        let dec_bogus = number_decision(&st_bogus, &p_bogus_2574, 1);
+        assert!(
+            !dec_bogus.candidates.iter().any(|c| c.value == "BAT41"),
+            "BAT41-TR must NEVER resolve to shorter prefix BAT41: {:?}",
+            dec_bogus.candidates
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f5_never_aborts_unasked_and_handles_spaces_footnotes_and_slash_shorthand()
+    -> Result<(), String> {
+        // 1. Unprinted MPN opens interactive `part/number` decision with `recommended == ""`
+        //    instead of terminating with 0 Parts unasked, and supports custom MPN or `stop`.
+        let p_unprinted = page_text(
+            1,
+            "Ordering Information\n\
+             Order code Package Packing\n\
+             REAL1234A SOIC-8 Tape and reel\n",
+        );
+        let mut st = crate::tests::started("Vendor MISSING999")?;
+        st.pages.document = "v.pdf".into();
+        st.pages.ordering = 0;
+        let view = crate::json(&alloc::collections::BTreeMap::from([("/text", p_unprinted.as_str())]));
+        let reqs = replied(&mut st, "pub-read", "blob:p1".into(), &view, None, false);
+        assert_eq!(st.phase, Phase::PartNumber);
+        let Some(Request::Decide { decision, recommended, .. }) = reqs.first() else {
+            return Err(format!("expected interactive part/number Decide, got {reqs:?}"));
+        };
+        assert_eq!(decision.id, "part/number");
+        assert!(recommended.is_empty(), "unprinted number decision must emit empty recommended");
+
+        // Submitting a verified printed order code succeeds via `verify_custom_mpn`.
+        let mut st_custom = st.clone();
+        let reqs_c = answered_by(&mut st_custom, "pub-number", r#"{"value":"REAL1234A"}"#, "agent");
+        assert!(reqs_c.iter().any(|r| matches!(r, Request::Data { .. })));
+        let _ = replied(&mut st_custom, "pub-verify-mpn", "blob:p1".into(), &view, None, false);
+        assert_eq!(st_custom.mpn, "REAL1234A");
+
+        // Explicitly choosing `stop` ends cleanly unpublished.
+        let reqs_stop = answered_by(&mut st, "pub-number", r#"{"value":"stop"}"#, "person");
+        assert!(reqs_stop.iter().any(|r| matches!(r, Request::Done { outcome: Outcome::Partial, .. })));
+
+        // 2. 0697: `Order code LIS2DW12 TR` matches `LIS2DW12TR` while numeric boundary guards hold.
+        let p_0697 = page_text(
+            1,
+            "Ordering information\n\
+             Order code LIS2DW12 TR\n\
+             Part Number: 0 273 141 185\n",
+        );
+        let mut st_0697 = crate::tests::started("STMicroelectronics LIS2DW12TR")?;
+        st_0697.pages.document = "lis2dw12.pdf".into();
+        st_0697.pages.ordering = 1;
+        let dec_0697 = number_decision(&st_0697, &p_0697, 1);
+        assert!(
+            single_verified(&dec_0697).is_some(),
+            "LIS2DW12 TR must match LIS2DW12TR: {:?}",
+            dec_0697.candidates
+        );
+        // Negative control: `273` inside `0 273 141 185` must still NOT match!
+        let mut st_273 = crate::tests::started("Bosch 273")?;
+        st_273.pages.document = "lis2dw12.pdf".into();
+        st_273.pages.ordering = 1;
+        assert!(
+            number_decision(&st_273, &p_0697, 1).candidates.is_empty(),
+            "partial numeric 273 inside 0 273 141 185 must still be rejected"
+        );
+
+        // 3. Trailing footnote marks (`*`, `**`, `†`, `¹`) match verbatim and store clean MPNs.
+        let p_fn = page_text(
+            1,
+            "ORDERING INFORMATION\n\
+             Part Number Package Packing\n\
+             ICL7660CBAZA* SOIC-8 Tube\n\
+             SZNUP2105LT1G* SOT-23 Tape\n\
+             LM2575-5.0WU** TO-263 Tube\n\
+             DEV100A† SOIC-8 Tube\n\
+             DEV200B¹ SOIC-8 Tube\n",
+        );
+        for (part, expected) in [
+            ("Renesas ICL7660CBAZA", "ICL7660CBAZA"),
+            ("onsemi SZNUP2105LT1G", "SZNUP2105LT1G"),
+            ("Microchip LM2575-5.0WU", "LM2575-5.0WU"),
+            ("Vendor DEV100A", "DEV100A"),
+            ("Vendor DEV200B", "DEV200B"),
+        ] {
+            let mut st_fn = crate::tests::started(part)?;
+            st_fn.pages.document = "fn.pdf".into();
+            st_fn.pages.ordering = 1;
+            let dec = number_decision(&st_fn, &p_fn, 1);
+            assert!(single_verified(&dec).is_some(), "{part}: {:?}", dec.candidates);
+            let _ = settle_number(&mut st_fn, dec);
+            assert_eq!(st_fn.mpn, expected);
+        }
+
+        // 4. Suffix-slash shorthand expansion (`LM311D/DT`, `MMBZ5242BLT1G/T3G`, `ESD5Z3.3T1G/T5G`).
+        let p_slash = page_text(
+            1,
+            "Ordering Information\n\
+             Order code Package Packing\n\
+             LM311D/DT SO-8 Tube\n\
+             MMBZ5242BLT1G/T3G SOT-23 Reel\n\
+             ESD5Z3.3T1G/T5G SOD-523 Reel\n",
+        );
+        for (part, expected) in [
+            ("STMicroelectronics LM311D", "LM311D"),
+            ("STMicroelectronics LM311DT", "LM311DT"),
+            ("onsemi MMBZ5242BLT1G", "MMBZ5242BLT1G"),
+            ("onsemi MMBZ5242BLT3G", "MMBZ5242BLT3G"),
+            ("onsemi ESD5Z3.3T1G", "ESD5Z3.3T1G"),
+            ("onsemi ESD5Z3.3T5G", "ESD5Z3.3T5G"),
+        ] {
+            let mut st_sl = crate::tests::started(part)?;
+            st_sl.pages.document = "sl.pdf".into();
+            st_sl.pages.ordering = 1;
+            let dec = number_decision(&st_sl, &p_slash, 1);
+            assert!(single_verified(&dec).is_some(), "{part}: {:?}", dec.candidates);
+            let _ = settle_number(&mut st_sl, dec);
+            assert_eq!(st_sl.mpn, expected);
+        }
+        // Negative control: unrelated suffix does not match slash shorthand.
+        let mut st_sl_bad = crate::tests::started("STMicroelectronics LM311X")?;
+        st_sl_bad.pages.document = "sl.pdf".into();
+        st_sl_bad.pages.ordering = 1;
+        assert!(number_decision(&st_sl_bad, &p_slash, 1).candidates.is_empty());
+        assert!(expand_slash_shorthand("3000/Tape").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn f1_f2_headings_templates_headingless_decode_sparse_cid_and_numeric_rows()
+    -> Result<(), String> {
+        // 1. F1 extended headings & templates (`PZ254V-11-XX`, `ABS07 - 32. 768 kHz -`, `Q13FC1350xxxx00`).
+        let p_pz = page_text(
+            1,
+            "Ordering Grid\n\
+             PZ254V-11-XX\n\
+             2.Pin位数: 02-40P\n",
+        );
+        let tok_pz = pages_of(&p_pz);
+        assert!(page_has_ordering_scheme(
+            &tok_pz[0],
+            &p_pz,
+            "XKB PZ254V-11-04P"
+        ));
+
+        let p_abs = page_text(
+            2,
+            "Part Identification\n\
+             ABS07 - 32. 768 kHz - □ - □\n\
+             a. Model\n\
+             b. Frequency\n",
+        );
+        let tok_abs = pages_of(&p_abs);
+        assert!(page_has_ordering_scheme(
+            &tok_abs[0],
+            &p_abs,
+            "Abracon ABS07-32.768KHZ-T"
+        ));
+
+        // Headingless decode legend (NorComp / Samtec): code_rows >= 3 + template or >= 2 decode keywords.
+        let p_norcomp = page_text(
+            1,
+            "182-YYY-113R531\n\
+             182 = SERIES\n\
+             009 = 9 POSITIONS\n\
+             113 = GOLD PLATING TERMINATION\n",
+        );
+        let tok_nc = pages_of(&p_norcomp);
+        assert!(page_has_ordering_scheme(
+            &tok_nc[0],
+            &p_norcomp,
+            "NorComp 182-009-113R531"
+        ));
+
+        // Negative controls: complete-code tables (2412 LM393, 1479 BSS138) remain strictly FALSE!
+        let p_2412 = page_text(
+            7,
+            "ORDERING INFORMATION\n\
+             Device Operating Temperature Range Package Shipping\n\
+             LM393DG 0 C to +70 C SOIC-8 98 Units / Rail\n\
+             LM393NG 0 C to +70 C PDIP-8 50 Units / Rail\n",
+        );
+        let tok_2412 = pages_of(&p_2412);
+        assert!(!page_has_ordering_scheme(&tok_2412[0], &p_2412, "onsemi LM393N7"));
+
+        let p_1479 = page_text(
+            1,
+            "Ordering Information\n\
+             Part Number Package Packing Qty. Carrier\n\
+             BSS138-7-F SOT23 3000 Tape & Reel\n",
+        );
+        let tok_1479 = pages_of(&p_1479);
+        assert!(!page_has_ordering_scheme(
+            &tok_1479[0],
+            &p_1479,
+            "Diodes Incorporated BSS138-7-7"
+        ));
+
+        // 2. Sparse CID / header-only ordering page passes early admissibility & routes to visual review.
+        let cid_doc = format!(
+            "{}{}",
+            page_text(
+                1,
+                "Vendor Electronics\nPrecision Power Switch Series Datasheet\nHigh efficiency integrated device.\n"
+            ),
+            page_text(
+                2,
+                "www.vendor-semi.com\nCopyright © 2026 Vendor Corp. All rights reserved.\nPage 2 of 4\nRev 1.2\nCAD\n"
+            )
+        );
+        assert!(page_is_header_only_sparse(
+            &page_raw_text(&cid_doc, 2).ok_or("missing page 2")?
+        ));
+        let mut st_cid = crate::tests::started("Vendor CID1234A")?;
+        st_cid.sheets = vec![crate::Sheet {
+            title: "cid.pdf".into(),
+            pages: 2,
+        }];
+        st_cid.pages.document = "cid.pdf".into();
+        st_cid.pages.ordering = 2;
+        assert_eq!(
+            check_early_ordering_admissibility(&st_cid, &cid_doc),
+            EarlyOrderingCheck::Admissible
+        );
+        let cid_view = crate::json(&alloc::collections::BTreeMap::from([("/text", cid_doc.as_str())]));
+        let _ = replied(&mut st_cid, "pub-read", "blob:cid".into(), &cid_view, None, false);
+        assert!(st_cid.number_page_blind);
+        // Simulate whole-doc search reading page 1 (searchable) then page 2 (sparse): must still
+        // end at visual_number_decision with `recommended == ""`!
+        let p1_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            page_text(1, "Vendor Electronics\nPrecision Power Switch Series Datasheet\nHigh efficiency integrated device.\n").as_str(),
+        )]));
+        let _ = replied(&mut st_cid, "pub-more", "blob:p1".into(), &p1_view, None, false);
+        let p2_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            page_text(2, "www.vendor-semi.com\nCopyright © 2026\nPage 2 of 4\nCAD\n").as_str(),
+        )]));
+        let vis_reqs = replied(&mut st_cid, "pub-more", "blob:p2".into(), &p2_view, None, false);
+        let Some(Request::Decide { decision, recommended, .. }) = vis_reqs.first() else {
+            return Err(format!("expected visual Decide for CID ordering page, got {vis_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
+        assert!(decision.candidates[0]
+            .evidence
+            .iter()
+            .any(|e| e.location.contains("visual review")));
+
+        // 3. F2 numeric-only scheme rows (`F = 20`, `C = 48`, `.120 [3.05]`) without multi-row bleed.
+        assert!(is_code_meaning_line("F = 20"));
+        assert!(is_code_meaning_line("C = 48"));
+        assert!(is_code_meaning_line("01 = .120 [3.05]"));
+        assert!(!is_code_meaning_line("12:30"));
+        assert!(segment_quote_is_scheme_row("F", "F = 20", false));
+        assert!(segment_quote_is_scheme_row("C", "C = 48", false));
+        assert!(segment_quote_is_scheme_row("01", "01 = .120 [3.05]", false));
+        assert!(!segment_quote_is_scheme_row("F", "F = 20\nK = 32", false));
+        assert!(!segment_quote_is_scheme_row("F", "F = 20 / K = 32", false));
+        assert!(!segment_quote_is_scheme_row("7", "7", false));
+        assert!(!rhs_has_sibling_code_assignment("48/49 pins"));
+        assert!(rhs_has_sibling_code_assignment("20\nK = 32"));
+        assert!(rhs_has_sibling_code_assignment("20 / K = 32"));
+        Ok(())
+    }
+
+    #[test]
+    fn f7_composed_templates_ranges_parenthesized_spaced_and_cross_page() -> Result<(), String> {
+        // 1. 0626 EL817S1(TU): parenthesized option segment + option-table row.
+        assert!(is_literal_separator("("));
+        assert!(is_literal_separator(")"));
+        assert!(is_literal_separator("."));
+        assert!(segment_token_in_quote("(TU)", "S1 (TU) Surface mount, tape and reel"));
+        assert!(segment_quote_is_scheme_row(
+            "(TU)",
+            "S1 (TU) Surface mount, tape and reel",
+            false
+        ));
+        assert!(segment_quote_is_scheme_row(
+            "S1",
+            "S1 (TU) Surface mount, tape and reel",
+            false
+        ));
+
+        // 2. 1159 multi-line Unicode quotes `Internal code\n“A” or blank`.
+        assert!(segment_quote_is_scheme_row(
+            "A",
+            "Internal code\n\u{201C}A\u{201D} or blank",
+            false
+        ));
+
+        // 3. 1287 `'/'`-joined `64 pins/68 pins` -> `[64, 68]`.
+        let (_, pins_1287) = extract_quote_package_and_pins("R = 64 pins/68 pins");
+        assert_eq!(pins_1287, vec![64, 68]);
+
+        // 4. 0823/1339 `\u{FFFD}` between digits normalized ONLY on `page_raw`.
+        assert!(quote_verbatim_on_page("33 = 3\u{FFFD}3V output", "33 = 3.3V output"));
+        assert!(!quote_verbatim_on_page("33 = 3.3V output", "33 = 3\u{FFFD}3V output"));
+
+        // 5. Suffix columns, range membership, spaced fixed template literals.
+        assert!(segment_quote_is_scheme_row("-7", "3,000/Tape & Reel -7", false));
+        assert!(segment_token_in_quote("04P", "2.Pin位数: 02-40P"));
+        assert!(segment_quote_is_scheme_row("04P", "2.Pin位数: 02-40P", false));
+        assert!(segment_token_in_quote("-07", "Positions -02 THRU -50"));
+        assert!(!segment_token_in_quote("-99", "Positions -02 THRU -50"));
+        assert!(segment_token_in_quote("32.768KHZ", "ABS07 - 32. 768 kHz -"));
+        assert!(segment_quote_is_scheme_row(
+            "32.768KHZ",
+            "ABS07 - 32. 768 kHz -",
+            false
+        ));
+
+        // 6. 0876 spaced example code on ordering-scheme page matches directly!
+        let p_0876 = page_text(
+            4,
+            "Ordering information\n\
+             Example: 3 6 . 1 1 . 9 . 0 1 2 . 4 0 1 1\n\
+             36 = Series\n\
+             11 = 1 CO\n",
+        );
+        let mut st_0876 = crate::tests::started("Finder 36.11.9.012.4011")?;
+        st_0876.pages.document = "finder36.pdf".into();
+        st_0876.pages.ordering = 4;
+        let dec_0876 = number_decision(&st_0876, &p_0876, 4);
+        assert!(
+            single_verified(&dec_0876).is_some(),
+            "0876 spaced example code must verify: {:?}",
+            dec_0876.candidates
+        );
+        let _ = settle_number(&mut st_0876, dec_0876);
+        assert_eq!(st_0876.mpn, "36.11.9.012.4011");
+
+        // 7. Cross-page base-device row (`B240A` on Electrical Characteristics p. 2) +
+        //    placeholder template (`B2xxA-13-F` on Ordering Information p. 5) passes!
+        let doc_b240 = format!(
+            "{}{}",
+            page_text(
+                2,
+                "Electrical Characteristics\n\
+                 Part Number VRRM IF VF\n\
+                 B240A 40 2.0 0.50\n"
+            ),
+            page_text(
+                5,
+                "Ordering Information\n\
+                 Part Number Packaging\n\
+                 B2xxA-13-F 3,000/Tape & Reel\n"
+            )
+        );
+        let mut st_b240 = crate::tests::started("Diodes Incorporated B240A-13-F")?;
+        st_b240.pages.document = "b220.pdf".into();
+        st_b240.pages.ordering = 5;
+        st_b240.ordering_scheme_page = 5;
+        st_b240.asking = Some(scheme_number_decision(&st_b240, 5));
+        let ans_b240 = r#"{
+            "value": "B240A-13-F",
+            "segments": [
+                {"text": "B240A", "quote": "B240A 40 2.0 0.50", "page": 2},
+                {"text": "-13-F", "quote": "B2xxA-13-F 3,000/Tape & Reel", "page": 5}
+            ]
+        }"#;
+        let _ = answered_by(&mut st_b240, "pub-number", ans_b240, "agent");
+        let b240_view = crate::json(&alloc::collections::BTreeMap::from([("/text", doc_b240.as_str())]));
+        let _ = replied(&mut st_b240, "pub-verify-scheme", "blob:b240".into(), &b240_view, None, false);
+        assert_eq!(st_b240.mpn, "B240A-13-F");
+
+        // Negative control: unsupported code `B299A-13-F` not on p. 2 must still be refused!
+        let mut st_b299 = crate::tests::started("Diodes Incorporated B299A-13-F")?;
+        st_b299.pages.document = "b220.pdf".into();
+        st_b299.pages.ordering = 5;
+        st_b299.ordering_scheme_page = 5;
+        st_b299.asking = Some(scheme_number_decision(&st_b299, 5));
+        let ans_b299 = r#"{
+            "value": "B299A-13-F",
+            "segments": [
+                {"text": "B299A", "quote": "B299A 99 2.0 0.50", "page": 2},
+                {"text": "-13-F", "quote": "B2xxA-13-F 3,000/Tape & Reel", "page": 5}
+            ]
+        }"#;
+        let _ = answered_by(&mut st_b299, "pub-number", ans_b299, "agent");
+        let _ = replied(&mut st_b299, "pub-verify-scheme", "blob:b240".into(), &b240_view, None, false);
+        assert!(st_b299.mpn.is_empty(), "unprinted B299A must be refused");
+        Ok(())
+    }
+
+    #[test]
+    fn f11_ep_and_tab_lead_count_compatibility_and_ufqfpn_family() -> Result<(), String> {
+        assert_eq!(package_family("UFQFPN20"), Some("qfn"));
+        assert_eq!(package_family("VFQFPN-32"), Some("qfn"));
+        assert_eq!(package_family("QFPN-24"), Some("qfn"));
+
+        // 1. UFQFPN-20 with 21 terminals (20 leads + 1 exposed pad) matches `F = 20` scheme row!
+        let p_ufq = page_text(
+            50,
+            "Ordering information scheme\n\
+             STM32 = ARM MCU\n\
+             F = 20\n\
+             U = UFQFPN\n",
+        );
+        let mut st_ufq = crate::tests::started("STMicroelectronics STM32FU")?;
+        st_ufq.pages.document = "ufq.pdf".into();
+        st_ufq.pages.ordering = 50;
+        st_ufq.ordering_scheme_page = 50;
+        st_ufq.code = "UFQFPN20".into();
+        st_ufq.terminals = 21;
+        st_ufq.ep_terminals = 1;
+        assert!(pin_count_compatible(&st_ufq, 20));
+        assert!(pin_count_compatible(&st_ufq, 21));
+        assert!(!pin_count_compatible(&st_ufq, 32));
+        assert_eq!(
+            package_conflict_detail(&st_ufq, drafted_package_family(&st_ufq), Some("qfn"), Some(20)),
+            None
+        );
+        assert!(
+            package_conflict_detail(&st_ufq, drafted_package_family(&st_ufq), Some("qfn"), Some(32))
+                .is_some()
+        );
+        let _ = p_ufq;
+
+        // 2. Non-zero `ep_width` in `read_params` grants 1 EP terminal on gull-wing package.
+        let mut st_ep = crate::tests::started("TI TPS5430DDAR")?;
+        st_ep.code = "SOIC-8".into();
+        st_ep.terminals = 9;
+        st_ep
+            .read_params
+            .insert("ep_width".into(), crate::lengths::Param::Whole(2_400_000));
+        assert_eq!(ep_terminal_count(&st_ep), 1);
+        assert!(pin_count_compatible(&st_ep, 8));
+        assert!(!pin_count_compatible(&st_ep, 16));
+
+        // 3. SOT-223 / TO-252 tab fallback (4 terminals = 3 leads + 1 tab).
+        let mut st_tab = crate::tests::started("AMS AMS1117-3.3")?;
+        st_tab.code = "SOT-223".into();
+        st_tab.terminals = 4;
+        assert_eq!(ep_terminal_count(&st_tab), 1);
+        assert!(pin_count_compatible(&st_tab, 3));
+        assert!(!pin_count_compatible(&st_tab, 5));
+
+        // 4. Non-EP LQFP-48 must NOT falsely gain an EP terminal!
+        let mut st_lqfp = crate::tests::started("ST STM32F072CBT6")?;
+        st_lqfp.code = "LQFP48".into();
+        st_lqfp.terminals = 48;
+        assert_eq!(ep_terminal_count(&st_lqfp), 0);
+        assert!(pin_count_compatible(&st_lqfp, 48));
+        assert!(!pin_count_compatible(&st_lqfp, 47));
+        assert!(!pin_count_compatible(&st_lqfp, 64));
+        Ok(())
+    }
+
+    #[test]
+    fn f14_separate_ordering_document_routes_publish_and_falls_back_for_maker()
+    -> Result<(), String> {
+        let mut st = crate::tests::started("Acme AC9001TR")?;
+        st.sheets = vec![
+            crate::Sheet {
+                title: "main.pdf".into(),
+                pages: 10,
+            },
+            crate::Sheet {
+                title: "ordering.pdf".into(),
+                pages: 2,
+            },
+        ];
+        st.pages = crate::Pages {
+            document: "main.pdf".into(),
+            pin_table: 3,
+            drawing: 8,
+            ordering: 2,
+            ordering_document: "ordering.pdf".into(),
+            ..Default::default()
+        };
+        assert_eq!(last_page(&st), 2);
+        let pub_reqs = start(&mut st);
+        let Some(Request::Call { params, .. }) = pub_reqs.first() else {
+            return Err(format!("expected pub-read call, got {pub_reqs:?}"));
+        };
+        assert!(
+            params.contains("ordering.pdf"),
+            "pub-read must target ordering_document: {params}"
+        );
+
+        // Ordering doc prints order code `AC9001TR` without maker name `Acme`.
+        let ord_text = format!(
+            "{}{}",
+            page_text(1, "Ordering Addendum\nCover\n"),
+            page_text(2, "Order code Package\nAC9001TR SOT-23\n")
+        );
+        let ord_view = crate::json(&alloc::collections::BTreeMap::from([("/text", ord_text.as_str())]));
+        let _ = replied(&mut st, "pub-read", "blob:ord".into(), &ord_view, None, false);
+        assert_eq!(st.mpn, "AC9001TR");
+
+        // `pub-reread` finds no document-printed maker on `ordering.pdf` -> falls back to
+        // `pub-maker-doc` reading page 1 of `main.pdf`!
+        let reread_reqs = replied(&mut st, "pub-reread", "blob:ord".into(), &ord_view, None, false);
+        let Some(Request::Call { entry, params, .. }) = reread_reqs.first() else {
+            return Err(format!("expected pub-maker-doc fallback call, got {reread_reqs:?}"));
+        };
+        assert_eq!(entry, "assist.document_text");
+        assert!(
+            params.contains("main.pdf"),
+            "pub-maker-doc must fall back to pages.document: {params}"
+        );
+
+        let main_p1 = page_text(1, "Acme Semiconductor\nAC9001 Series Datasheet\n");
+        let main_view = crate::json(&alloc::collections::BTreeMap::from([("/text", main_p1.as_str())]));
+        let _ = replied(&mut st, "pub-maker-doc", "blob:main1".into(), &main_view, None, false);
+        assert_eq!(st.manufacturer, "Acme");
         Ok(())
     }
 }
