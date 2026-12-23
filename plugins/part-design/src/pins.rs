@@ -1425,7 +1425,10 @@ fn matches_number_attached_separator(page_text: &str, number: &str, name: &str) 
 /// Split an indexed pin name like `"CB2"` or `"PA12"` into `(prefix, index)`.
 fn split_indexed_pin_name(token: &str) -> Option<(String, u32)> {
     let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
-    let digit_start = cleaned.rfind(|c: char| !c.is_ascii_digit()).map(|i| i + 1)?;
+    let digit_start = cleaned
+        .char_indices()
+        .rfind(|&(_, c)| !c.is_ascii_digit())
+        .map(|(i, c)| i + c.len_utf8())?;
     if digit_start == 0 || digit_start >= cleaned.len() {
         return None;
     }
@@ -8131,6 +8134,112 @@ mod nc_tests {
         assert!(
             footnote_refusal(&st, clean_d_page).is_some(),
             "D(1) on a page that also prints bare D must be refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rc5_multibyte_trailing_chars_never_panic_matched_or_unmatched() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Direct split_indexed_pin_name with en dash, em dash, U+2212 minus, and ohm signs
+        //    (both trailing and followed by digits) must return None without panicking.
+        for tok in [
+            "D\u{2013}",
+            "D\u{2014}",
+            "IN\u{2013}",
+            "V\u{2212}",
+            "R\u{03A9}",
+            "R\u{2126}",
+            "D\u{2013}1",
+            "V\u{2212}2",
+            "R\u{03A9}10",
+            "\u{2013}",
+            "\u{03A9}",
+        ] {
+            assert_eq!(
+                split_indexed_pin_name(tok),
+                None,
+                "multi-byte token {tok:?} must return None without panicking"
+            );
+        }
+        assert_eq!(split_indexed_pin_name("CB2"), Some(("cb".into(), 2)));
+        assert_eq!(split_indexed_pin_name("PA12"), Some(("pa".into(), 12)));
+
+        let mut st = crate::tests::started("TS3USB221A")?;
+        st.code = "UQFN-10".into();
+        st.terminals = 10;
+        st.pages.document = "ts3usb221a.pdf".into();
+        st.pages.pin_table = 3;
+        st.pages.pin_table_last = 3;
+
+        // 2. Unmatched multi-byte trailing pin names (including real 2204 TS3USB221A case:
+        //    D(en dash) submitted when page prints D(em dash), plus IN(en dash), V(U+2212), R(ohm))
+        //    must produce a normal refusal (Some) and never panic.
+        let unmatched_cases = [
+            ("7", "D\u{2013}", "=== page 3 ===\n7  D\u{2014}  I/O\n"),
+            ("1", "IN\u{2013}", "=== page 3 ===\n1  PIN1  I/O\n"),
+            ("1", "V\u{2212}", "=== page 3 ===\n1  VDD  I/O\n"),
+            ("1", "R\u{03A9}", "=== page 3 ===\n1  RES  I/O\n"),
+            ("1", "R\u{2126}", "=== page 3 ===\n1  RES  I/O\n"),
+        ];
+        for (num, submitted, page) in unmatched_cases {
+            st.chunk_rows = vec![Seen {
+                number: num.into(),
+                name: submitted.into(),
+                code: "I/O".into(),
+                page: Some(3),
+                ..Seen::default()
+            }];
+            assert!(
+                not_on_page(&st, page).is_some(),
+                "unmatched multi-byte pin name {submitted:?} must return a normal refusal"
+            );
+        }
+
+        // 3. Matched multi-byte trailing pin names must pass not_on_page cleanly.
+        for (num, printed_name) in [
+            ("7", "D\u{2013}"),
+            ("7", "D\u{2014}"),
+            ("1", "IN\u{2013}"),
+            ("1", "V\u{2212}"),
+            ("1", "R\u{03A9}"),
+            ("1", "R\u{2126}"),
+        ] {
+            st.chunk_rows = vec![Seen {
+                number: num.into(),
+                name: printed_name.into(),
+                code: "I/O".into(),
+                page: Some(3),
+                ..Seen::default()
+            }];
+            let page = format!("=== page 3 ===\n{num}  {printed_name}  I/O\n");
+            assert_eq!(
+                not_on_page(&st, &page),
+                None,
+                "matched multi-byte pin name {printed_name:?} must be accepted"
+            );
+        }
+
+        // 4. Page range tokens containing multi-byte characters routed into range_contains
+        //    (both start_tok and end_tok) must never panic and still match real ranges.
+        st.chunk_rows = vec![Seen {
+            number: "2".into(),
+            name: "CB2".into(),
+            code: "I/O".into(),
+            page: Some(3),
+            ..Seen::default()
+        }];
+        let range_noise_page =
+            "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9\n1-9  CB1 ~ CB9  I/O\n";
+        assert_eq!(
+            not_on_page(&st, range_noise_page),
+            None,
+            "multi-byte range tokens must not panic and valid CB1 ~ CB9 must still match"
+        );
+        let range_no_match =
+            "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9  I/O\n";
+        assert!(
+            not_on_page(&st, range_no_match).is_some(),
+            "unmatched CB2 on page with multi-byte range tokens must refuse normally without panicking"
         );
         Ok(())
     }
