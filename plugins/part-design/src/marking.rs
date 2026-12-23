@@ -67,12 +67,16 @@ pub struct Part {
     pub name: String,
 }
 
-/// One line of the marking: its parts, separated by a space.
+/// One line of the marking: its parts and an optional explicit separator
+/// (`""` for contiguous fields like `X0WA`, `" "` for space-separated, or
+/// literal punctuation `"-"` / `"/"` / `"."` / `"_"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 #[serde(deny_unknown_fields)]
 pub struct Line {
     pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
 }
 
 /// A page whose outline heading names the marking.
@@ -622,8 +626,10 @@ fn as_read_with_seps(lines: &[Line], seps: &[Vec<String>], fallback: &str) -> St
 }
 
 /// Detect the exact printed separator between adjacent parts of each marking line
-/// on `page`, preserving `""` when printed contiguously (e.g. `27EM`, `XXYWX`),
-/// `" "` when space-separated (e.g. `HC595 YM`), or literal punctuation (`-`/`/`).
+/// on `page`, honoring any explicit `line.separator`, else preserving `""` when
+/// printed contiguously (e.g. `27EM`, `XXYWX`, or a compact legend diagram like
+/// `PN - Part number code` + `P N W AL`), `" "` when space-separated (e.g.
+/// `HC595 YM`), or literal punctuation (`-`/`/`).
 fn detect_line_separators(page: &str, lines: &[Line]) -> Vec<Vec<String>> {
     lines
         .iter()
@@ -631,8 +637,14 @@ fn detect_line_separators(page: &str, lines: &[Line]) -> Vec<Vec<String>> {
             if line.parts.len() <= 1 {
                 return Vec::new();
             }
+            if let Some(sep) = &line.separator {
+                return vec![sep.clone(); line.parts.len() - 1];
+            }
             let concat: String = line.parts.iter().map(|p| p.text.trim()).collect();
             if !concat.is_empty() && on_page(page, &concat) {
+                return vec![String::new(); line.parts.len() - 1];
+            }
+            if legend_diagram_is_compact(page, line) {
                 return vec![String::new(); line.parts.len() - 1];
             }
             line.parts
@@ -641,6 +653,74 @@ fn detect_line_separators(page: &str, lines: &[Line]) -> Vec<Vec<String>> {
                 .collect()
         })
         .collect()
+}
+
+/// Detect compact SOT/small-package legend diagrams (e.g. 0009 AO3400A p. 1:
+/// `PN - Part number code`, `W - Year and week code`, `A - Assembly location code`,
+/// diagram line `P N W AL`) where a fixed device code substitutes for a legend
+/// alias (`PN`/`XX`) beside 1-character placeholder letters printed in a single
+/// compact row without spaces between fields.
+fn legend_diagram_is_compact(page: &str, line: &Line) -> bool {
+    let Some(first) = line.parts.first() else {
+        return false;
+    };
+    if first.kind != "text" || line.parts.len() < 2 {
+        return false;
+    }
+    let placeholders: Vec<&str> = line.parts[1..]
+        .iter()
+        .filter(|p| p.kind == "placeholder")
+        .map(|p| p.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if placeholders.len() != line.parts.len() - 1
+        || !placeholders.iter().all(|p| p.len() == 1 && p.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return false;
+    }
+    let mut part_code_alias: Option<String> = None;
+    for raw in page.lines() {
+        let low = raw.to_ascii_lowercase();
+        if !(low.contains("part number code")
+            || low.contains("device code")
+            || low.contains("product code"))
+        {
+            continue;
+        }
+        let mut toks = raw.split_whitespace();
+        let Some(alias) = toks.next() else { continue };
+        let Some(sep) = toks.next() else { continue };
+        if matches!(sep, "-" | "=" | ":" | "\u{2013}" | "\u{2014}")
+            && (2..=4).contains(&alias.len())
+            && alias.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            part_code_alias = Some(alias.to_ascii_uppercase());
+            break;
+        }
+    }
+    let Some(alias) = part_code_alias else {
+        return false;
+    };
+    // Look for a short uppercase-only diagram line whose stripped letters begin
+    // with `alias` followed by all the placeholder letters in order (e.g. `P N W AL` -> `PNWAL`).
+    let mut expected_seq = alias;
+    for p in &placeholders {
+        expected_seq.push_str(p);
+    }
+    page.lines().any(|raw| {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        if toks.is_empty() || toks.len() > 8 {
+            return false;
+        }
+        if !toks
+            .iter()
+            .all(|t| t.len() <= 3 && t.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            return false;
+        }
+        let compact: String = toks.concat();
+        compact.starts_with(&expected_seq)
+    })
 }
 
 fn detect_pair_separator(page: &str, left: &str, right: &str) -> String {
@@ -718,6 +798,13 @@ pub fn shape(part: &str, lines: &[Line]) -> Option<String> {
         let n = at + 1;
         if line.parts.is_empty() {
             return Some(format!("Line {n} has no parts."));
+        }
+        if let Some(sep) = &line.separator
+            && !matches!(sep.as_str(), "" | " " | "-" | "/" | "." | "_")
+        {
+            return Some(format!(
+                "Line {n}: separator \"{sep}\" is not valid; give \"\", \" \", \"-\", \"/\", \".\", or \"_\"."
+            ));
         }
         for part_read in &line.parts {
             let text = part_read.text.trim();
@@ -913,46 +1000,62 @@ pub fn headings(outline: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Collect every package family token named in `text` (so multi-package
+/// headings like `"16-Lead PDIP ... 16-Lead SOIC"` are not misclassified by
+/// only their first family).
+fn heading_package_families(text: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        if let Some(fam) = crate::publish::package_family(tok)
+            && !out.contains(&fam)
+        {
+            out.push(fam);
+        }
+    }
+    out
+}
+
+/// Collect every explicit package pin-count token named in `text`.
+fn heading_package_pins(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        if let Some(pins) = crate::publish::package_token_pins(tok)
+            && !out.contains(&pins)
+        {
+            out.push(pins);
+        }
+    }
+    out
+}
+
 /// Package-aware selection among outline headings mentioning marking:
-/// excludes headings that name a conflicting package family or pin count,
-/// prefers a unique heading matching the drafted package, and falls back to
-/// `None` (asking `marking-page`) whenever headings are ambiguous or mismatched.
+/// only auto-selects when there is a UNIQUE marking heading in the outline AND
+/// that heading does not conflict with the drafted package family or pin count.
+/// Whenever multiple marking headings exist (e.g. Winbond IQ vs IM tables,
+/// Microchip multi-page marking sections, onsemi device table vs generic
+/// diagram) or the sole heading names another package, returns `None` so
+/// `marking-page` asks explicitly.
 fn choose_heading(state: &State) -> Option<&Heading> {
+    let [only] = state.marking.headings.as_slice() else {
+        return None;
+    };
     let drafted_family = crate::publish::package_family(&state.code);
     let drafted_pins = (state.terminals > 0).then_some(state.terminals);
-    let code_low = state.code.trim().to_ascii_lowercase();
-
-    let mut non_conflicting: Vec<&Heading> = Vec::new();
-    let mut matched: Vec<&Heading> = Vec::new();
-    for h in &state.marking.headings {
-        let h_family = crate::publish::package_family(&h.text);
-        let h_pins = h
-            .text
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .find_map(crate::publish::package_token_pins);
-        let family_conflict =
-            drafted_family.is_some() && h_family.is_some() && drafted_family != h_family;
-        let pins_conflict = drafted_pins.is_some() && h_pins.is_some() && drafted_pins != h_pins;
-        if family_conflict || pins_conflict {
-            continue;
-        }
-        non_conflicting.push(h);
-        let code_hit = !code_low.is_empty() && h.text.to_ascii_lowercase().contains(&code_low);
-        let family_hit = drafted_family.is_some() && h_family == drafted_family;
-        let pins_hit = drafted_pins.is_some() && h_pins == drafted_pins;
-        if code_hit || family_hit || pins_hit {
-            matched.push(h);
-        }
-    }
-    if let [only] = matched.as_slice() {
-        return Some(*only);
-    }
-    if matched.is_empty()
-        && let [only] = non_conflicting.as_slice()
+    let families = heading_package_families(&only.text);
+    let pins = heading_package_pins(&only.text);
+    if let Some(df) = drafted_family
+        && !families.is_empty()
+        && !families.contains(&df)
     {
-        return Some(*only);
+        return None;
     }
-    None
+    if let Some(dp) = drafted_pins
+        && !pins.is_empty()
+        && !pins.contains(&dp)
+    {
+        return None;
+    }
+    Some(only)
 }
 
 /// Parse an author/agent marking-page override value (`"1"`, `"page 1"`, or
@@ -1072,32 +1175,105 @@ fn has_printed_marking_value(page_text: &str) -> bool {
     false
 }
 
-/// Whether `page_text` lacks usable printed marking glyphs for `lines`
-/// (e.g. vector-artwork marking drawn inside a package outline on a
-/// text-bearing page with a marking diagram/caption, or a scanned page),
-/// while refusing fallback whenever the page already prints an explicit text
-/// marking value or carries no marking-diagram context at all.
-fn page_lacks_marking_text(page_text: &str, lines: &[Line]) -> bool {
-    let parts: Vec<&str> = lines
-        .iter()
-        .flat_map(|l| &l.parts)
-        .map(|p| p.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return false;
+/// Whether `page_text` prints a marking legend (`A = Assembly Location`,
+/// `YY = Year`, `M = Date Code`, `PN - Part number code`) or standalone short
+/// uppercase/alphanumeric marking-code lines (e.g. `LM393NG`, `AWL`, `YYWW`,
+/// `27EM`, `X0`, `HC595 YM`), proving the marking IS present in the PDF text
+/// layer rather than only in vector artwork.
+fn has_marking_legend_or_code_lines(page_text: &str) -> bool {
+    const LEGEND_KEYWORDS: &[&str] = &[
+        "date code",
+        "lot code",
+        "traceability",
+        "assembly",
+        "wafer lot",
+        "work week",
+        "year",
+        "week",
+        "month",
+        "device code",
+        "part number code",
+        "product code",
+        "pb-free",
+        "pb−free",
+        "pin 1",
+    ];
+    for raw in page_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let toks: Vec<&str> = trimmed.split_whitespace().collect();
+        // 1. Legend key line: `<CODE> = <meaning>` or `<CODE> - <meaning>`
+        if toks.len() >= 3
+            && matches!(toks[1], "=" | "-" | ":" | "\u{2013}" | "\u{2014}")
+            && (1..=8).contains(&toks[0].len())
+            && toks[0]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '&' | '/' | '_'))
+            && LEGEND_KEYWORDS.iter().any(|kw| low.contains(kw))
+        {
+            return true;
+        }
+        // 2. Standalone short marking-code line (e.g. `LM393NG`, `AWL`, `YYWW`,
+        //    `27EM`, `X0`, `HC595 YM`), excluding headings/package codes/views.
+        if (1..=2).contains(&toks.len())
+            && !low.contains("marking")
+            && !low.contains("diagram")
+            && !low.contains("generic")
+            && !low.contains("case")
+            && !low.contains("issue")
+            && !low.contains("scale")
+            && !low.contains("date")
+            && !low.contains("view")
+            && !low.contains("suffix")
+            && !low.contains("page")
+            && !low.contains("pin")
+            && !low.contains("note")
+            && !low.contains("figure")
+            && crate::publish::package_family(trimmed).is_none()
+            && toks.iter().all(|t| {
+                (2..=12).contains(&t.len())
+                    && t.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && t.bytes().any(|b| b.is_ascii_uppercase())
+            })
+            && (toks.len() == 2
+                || toks[0].bytes().any(|b| b.is_ascii_digit())
+                || matches!(
+                    toks[0],
+                    "YYWW" | "YWW" | "ALYW" | "AYW" | "AWL" | "YWX" | "XXYWX" | "LLLL"
+                ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure page-level check: returns `true` ONLY when `page_text` itself genuinely
+/// lacks text-layer marking tokens (either unsearchable/scanned, or a marking
+/// caption/prose page with NO printed marking value, NO ordered part number,
+/// and NO text-layer marking legend/code lines).
+///
+/// Crucially, this NEVER depends on the model's submitted answer so a wrong or
+/// invented marking (e.g. `ZZ9Q`) can never force a text page onto `page_image`.
+fn marking_page_lacks_text(page_text: &str, ordered_code: &str) -> bool {
+    if !crate::searchable(page_text) {
+        return true;
     }
     if has_printed_marking_value(page_text) {
         return false;
     }
-    let has_context = !crate::searchable(page_text) || has_marking_evidence(page_text).is_some();
-    if !has_context {
+    if has_marking_evidence(page_text).is_none() {
         return false;
     }
-    let matched = parts.iter().filter(|p| on_page(page_text, p)).count();
-    let multi_char: Vec<&&str> = parts.iter().filter(|p| p.len() >= 2).collect();
-    let multi_matched = multi_char.iter().filter(|p| on_page(page_text, p)).count();
-    matched == 0 || (!multi_char.is_empty() && multi_matched == 0) || matched * 2 < parts.len()
+    let norm = crate::publish::normalize_hyphens(ordered_code.trim());
+    if !norm.is_empty() && (on_page(page_text, ordered_code) || on_page(page_text, &norm)) {
+        return false;
+    }
+    !has_marking_legend_or_code_lines(page_text)
 }
 
 /// The decision as answered: the template, or `none` for a part left
@@ -1114,7 +1290,15 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
     let mut checks = Vec::new();
     if !marking.lines.is_empty() && !is_respondent {
         if by == "page_image" {
-            checks.push(verified("page_image", ok, "read_from_page_image"));
+            checks.push(verified(
+                "page_image",
+                ok,
+                if ok {
+                    "read_from_page_image"
+                } else {
+                    "read_from_page_image; unverified visual reading requires confirmation"
+                },
+            ));
         } else {
             checks.push(verified(
                 "on-cited-page",
@@ -1200,7 +1384,7 @@ fn refused(state: &mut State, why: String) -> Vec<Request> {
     let mut requests = vec![Request::Record {
         decisions: vec![marking_decision(state, "model", false, why.clone())],
     }];
-    requests.extend(finish(state, "unmarked", &why));
+    requests.extend(clear_or_finish(state, &why));
     requests
 }
 
@@ -1306,9 +1490,8 @@ fn to_confirm(state: &mut State, why: String) -> Vec<Request> {
     let mut requests = vec![Request::Record {
         decisions: vec![page_decision(state, Status::Unverified)],
     }];
-    requests.extend(finish(
+    requests.extend(clear_or_finish(
         state,
-        "unmarked",
         &format!("its page was not held: {why}"),
     ));
     requests
@@ -1460,9 +1643,9 @@ pub fn replied(
         }
         ("mark-read", None) => {
             state.marking.text = handle;
-            if state.marking.found_by == "model" {
-                // The model's page stands on its evidence: the words it
-                // quotes as naming the marking, printed on that page.
+            if state.marking.found_by == "model" || state.marking.found_by == "rule:heading" {
+                // Both model-cited pages and rule:heading pages must be verified
+                // against the page's actual text before settling.
                 ask(state, "mark-held", Phase::Marking)
             } else {
                 page_settled(state)
@@ -1479,6 +1662,22 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
+            if state.marking.found_by == "rule:heading" {
+                let ordered = part_number(&state.part);
+                let ordered_norm = crate::publish::normalize_hyphens(ordered);
+                let prints_ordered = !page.text.trim().is_empty()
+                    && !ordered_norm.is_empty()
+                    && (on_page(&page.text, ordered) || on_page(&page.text, &ordered_norm));
+                if prints_ordered {
+                    return page_settled(state);
+                }
+                state.marking.document.clear();
+                state.marking.page = 0;
+                state.marking.text.clear();
+                state.marking.found_by.clear();
+                state.marking.quote.clear();
+                return ask(state, "mark-page", Phase::Marking);
+            }
             let marking = &state.marking;
             if page.text.trim().is_empty() {
                 // No text to hold the quote to: never passed silently.
@@ -1498,9 +1697,8 @@ pub fn replied(
                 page_refused(state, why)
             }
         }
-        ("mark-read", Some(refusal)) => finish(
+        ("mark-read", Some(refusal)) => clear_or_finish(
             state,
-            "unmarked",
             &format!(
                 "page {} could not be read: {}",
                 state.marking.page, refusal.message
@@ -1579,25 +1777,26 @@ pub fn replied(
                 requests
             } else if !is_order_table
                 && !is_trace_table
-                && page_lacks_marking_text(&page.text, &state.marking.lines)
+                && marking_page_lacks_text(&page.text, number)
             {
                 if state.marking.image_read && !state.marking.image.is_empty() {
                     state.marking.from_image = true;
                     state.marking.missing.clear();
+                    state.marking.seps = detect_line_separators(&page.text, &state.marking.lines);
                     state.flag(
                         "marking.page_image",
                         None,
                         format!(
-                            "Marking on page {} of {} was read from rendered page image (page_image; artwork marking not in PDF text).",
+                            "Marking on page {} of {} was read from rendered page image (page_image; unverified visual reading requires person confirmation).",
                             state.marking.page, state.marking.document
                         ),
                     );
                     let why = format!(
-                        "Read from rendered page image of page {} of {} (page_image; artwork marking not in PDF text).",
+                        "Read from rendered page image of page {} of {} (page_image; unverified visual reading requires confirmation).",
                         state.marking.page, state.marking.document
                     );
                     let mut requests = vec![Request::Record {
-                        decisions: vec![marking_decision(state, "page_image", true, why)],
+                        decisions: vec![marking_decision(state, "page_image", false, why)],
                     }];
                     requests.extend(ask(state, "mark-set", Phase::Marking));
                     requests
@@ -1654,16 +1853,14 @@ pub fn replied(
                     requests.extend(ask(state, "mark-set", Phase::Marking));
                     requests
                 }
-                None => finish(
+                None => clear_or_finish(
                     state,
-                    "unmarked",
                     "the package has no top face to put the artwork on.",
                 ),
             }
         }
-        ("mark-surfaces", Some(refusal)) => finish(
+        ("mark-surfaces", Some(refusal)) => clear_or_finish(
             state,
-            "unmarked",
             &format!(
                 "the package's surfaces could not be read: {}",
                 refusal.message
@@ -1686,9 +1883,8 @@ pub fn replied(
         // marking that does not fit) goes back to the model in its words,
         // then to the person; refused again on the person's go, the part
         // stays unmarked.
-        ("mark-set", Some(refusal)) if state.marking.by_person => finish(
+        ("mark-set", Some(refusal)) if state.marking.by_person => clear_or_finish(
             state,
-            "unmarked",
             &format!("the marking was refused: {}", refusal.message),
         ),
         ("mark-set", Some(refusal)) => {
@@ -1736,7 +1932,7 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
                         "No page of the datasheets' outlines holds a marking.".into(),
                     )],
                 }];
-                requests.extend(finish(state, "unmarked", &why));
+                requests.extend(clear_or_finish(state, &why));
                 return requests;
             }
             // One document given: it is the one, whatever title the model
@@ -1868,7 +2064,7 @@ fn page_refused(state: &mut State, why: String) -> Vec<Request> {
     if marking.page > 0 {
         return to_confirm(state, why);
     }
-    finish(state, "unmarked", &format!("its page was not found: {why}"))
+    clear_or_finish(state, &format!("its page was not found: {why}"))
 }
 
 /// The person's or agent's answer in the marking item.
@@ -2027,9 +2223,11 @@ mod tests {
         let lines = vec![
             Line {
                 parts: vec![part("EXR-6DBVR", "part_number", "")],
+                separator: None,
             },
             Line {
                 parts: vec![part("X6{", "text", ""), part("YYWW", "placeholder", "date")],
+                separator: None,
             },
         ];
         assert_eq!(template(&lines, " "), "{mpn}\nX6{{ {var:date}");
@@ -2051,7 +2249,7 @@ mod tests {
     #[test]
     fn the_lines_shape_is_held_before_the_page() {
         let part_name = "Exemplar EXR-6DBVR";
-        let line = |parts| vec![Line { parts }];
+        let line = |parts| vec![Line { parts, separator: None }];
         assert_eq!(
             shape(part_name, &line(vec![part("EXR-6DBVR", "part_number", "")])),
             None
@@ -2144,7 +2342,7 @@ mod tests {
 
     #[test]
     fn a_single_marking_cell_cannot_verify_other_text_or_a_placeholder() {
-        let line = |parts| vec![Line { parts }];
+        let line = |parts| vec![Line { parts, separator: None }];
         let token = part("A17", "text", "");
         assert!(missing_from_cell(&line(vec![token.clone()]), Some("A17"), "EX1").is_empty());
         assert!(
@@ -2207,6 +2405,7 @@ mod tests {
                 part("AB", "text", ""),
                 part("NN", "placeholder", "traceability"),
             ],
+            separator: None,
         }];
         assert!(matches_trace_code(&m.lines, "AB"));
         assert!(!matches_trace_code(&m.lines, "AE"));
@@ -2260,6 +2459,7 @@ mod tests {
                 part("27E", "text", ""),
                 part("M", "placeholder", "date"),
             ],
+            separator: None,
         }];
         let reqs = replied(
             &mut st,
@@ -2291,6 +2491,7 @@ mod tests {
                 part("HC595", "text", ""),
                 part("YM", "placeholder", "date"),
             ],
+            separator: None,
         }];
         let reqs_sp = replied(
             &mut st_sp,
@@ -2317,12 +2518,13 @@ mod tests {
 
     #[test]
     fn d2_marking_heading_prefers_drafted_package_and_supports_page_override() -> Result<(), String> {
-        // 0561 MC34063ADG (SOIC-8): p. 1 has SOIC-8 marking, p. 14 has PDIP-8 marking.
+        // 1. Multiple marking headings (e.g. 0204 Winbond p.78/79, 0286 Microchip p.25/26,
+        //    1685 onsemi p.3/5, 0561 p.1/14) MUST ask `marking-page` rather than guessing!
         let mut st = crate::tests::started("onsemi MC34063ADG")?;
         st.code = "SOIC-8".into();
         st.terminals = 8;
         st.open.clear();
-        let _reqs = replied(
+        let reqs_multi = replied(
             &mut st,
             "mark-outline",
             0,
@@ -2330,12 +2532,12 @@ mod tests {
             r#"{"/outline":"1: MC34063A | SOIC-8 Marking Diagrams\n14: PDIP-8 Generic Marking Diagram"}"#,
             None,
         );
-        assert_eq!(
-            st.marking.page, 1,
-            "SOIC-8 drafted package must select page 1 over PDIP-8 page 14"
+        assert!(
+            matches!(reqs_multi.as_slice(), [Request::Model { prompt, .. }] if prompt == "marking-page"),
+            "competing marking headings must ask marking-page: {reqs_multi:?}"
         );
 
-        // Also when ONLY PDIP-8 marking heading exists for a SOIC-8 part, it must NOT lock onto PDIP-8!
+        // 2. When ONLY PDIP-8 marking heading exists for a SOIC-8 part, it must NOT lock onto PDIP-8!
         let mut st_mismatch = crate::tests::started("onsemi MC34063ADG")?;
         st_mismatch.code = "SOIC-8".into();
         st_mismatch.terminals = 8;
@@ -2351,6 +2553,40 @@ mod tests {
         assert!(
             matches!(reqs_mm.as_slice(), [Request::Model { prompt, .. }] if prompt == "marking-page"),
             "mismatched PDIP-8 marking heading must not lock page 14 for SOIC-8: {reqs_mm:?}"
+        );
+
+        // 3. Unique non-conflicting heading whose page does NOT print the ordered code
+        //    (e.g. generic marking diagram or wrong temperature table) must fall back to marking-page!
+        let mut st_no_code = crate::tests::started("Winbond W25Q32JVSSIQ")?;
+        st_no_code.code = "SOIC-8".into();
+        st_no_code.terminals = 8;
+        st_no_code.sheets = vec![crate::Sheet { title: "w25q32.pdf".into(), pages: 80 }];
+        st_no_code.open.clear();
+        let _ = replied(
+            &mut st_no_code,
+            "mark-outline",
+            0,
+            String::new(),
+            r#"{"/outline":"79: Top Side Marking | SOIC-8"}"#,
+            None,
+        );
+        assert_eq!(st_no_code.marking.page, 79);
+        let reqs_read = replied(&mut st_no_code, "mark-read", 0, "blob:p79".into(), "{}", None);
+        assert!(
+            reqs_read.iter().any(|r| matches!(r, Request::Data { file, .. } if file == "blob:p79")),
+            "rule:heading page must be checked via mark-held before settling: {reqs_read:?}"
+        );
+        let reqs_held_miss = replied(
+            &mut st_no_code,
+            "mark-held",
+            0,
+            String::new(),
+            r#"{"/text":"=== page 79 ===\nW25Q32JV-IM/JM valid part numbers:\nSOIC-8 208-mil W25Q32JVSSIM 25Q32JVSIM\n"}"#,
+            None,
+        );
+        assert!(
+            matches!(reqs_held_miss.as_slice(), [Request::Model { prompt, .. }] if prompt == "marking-page"),
+            "rule:heading page without ordered code W25Q32JVSSIQ must ask marking-page: {reqs_held_miss:?}"
         );
 
         // Author marking-page override with strict evidence check:
@@ -2468,8 +2704,8 @@ mod tests {
         st.marking.text = "blob:lm358_p1_text".into();
         st.marking.found_by = "rule:heading".into();
         st.marking.lines = vec![
-            Line { parts: vec![Part { text: "LM".into(), kind: "text".into(), name: String::new() }] },
-            Line { parts: vec![Part { text: "358N".into(), kind: "text".into(), name: String::new() }] },
+            Line { parts: vec![Part { text: "LM".into(), kind: "text".into(), name: String::new() }], separator: None },
+            Line { parts: vec![Part { text: "358N".into(), kind: "text".into(), name: String::new() }], separator: None },
         ];
         st.open.clear();
 
@@ -2495,7 +2731,8 @@ mod tests {
             "mark-lines must receive rendered page image handle in context: {reqs_img:?}"
         );
 
-        // Model reads "LM" / "358N" from the rendered page image -> mark-cite accepts with page_image provenance.
+        // Model reads "LM" / "358N" from the rendered page image -> mark-cite stores it as
+        // Unverified (ok: false, Confidence::Low, by: page_image) with draft review flag.
         let _ = modelled(
             &mut st,
             "mark-lines",
@@ -2510,11 +2747,13 @@ mod tests {
                 _ => None,
             })
             .ok_or_else(|| format!("expected recorded page_image marking decision: {reqs_ok:?}"))?;
+        assert_eq!(rec.status, Status::Unverified, "page_image marking must stay Unverified");
         let ans = rec.answer.as_ref().ok_or("expected answer on marking decision")?;
         assert_eq!(ans.by, "page_image", "marking decision must record by: page_image (never person)");
+        assert_eq!(ans.confidence, Confidence::Low, "page_image marking must be Low confidence");
         assert!(
-            ans.verified.iter().any(|v| v.by == "page_image" && v.ok),
-            "marking decision must include verified page_image check: {:?}",
+            ans.verified.iter().any(|v| v.by == "page_image" && !v.ok),
+            "page_image marking check must record ok: false until confirmed: {:?}",
             ans.verified
         );
         assert!(
@@ -2524,32 +2763,122 @@ mod tests {
         );
         assert!(
             reqs_ok.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")),
-            "verified page_image marking must proceed to library.set_marking: {reqs_ok:?}"
+            "page_image marking must still store its lines on the draft while flagged unverified: {reqs_ok:?}"
         );
 
-        // 2. Strict negative control: page prints explicit text marking ("Device Marking: 358A"),
-        //    model submits wrong "WRONG" -> MUST refuse without falling back to assist.document_page!
-        let mut st_neg = crate::tests::started("TI LM358N")?;
+        // 2. Strict negative control: page prints explicit text marking ("Device Marking: 358A")
+        //    OR marking diagram text (2412 LM393NG p. 6), model submits invented "ZZ9Q" repeatedly ->
+        //    MUST refuse on every try without ever falling back to assist.document_page!
+        let mut st_neg = crate::tests::started("onsemi LM393NG")?;
         st_neg.host_vision = true;
         st_neg.marking.attempts = 3;
         st_neg.marking.attempt = 1;
-        st_neg.marking.document = "lm358.pdf".into();
-        st_neg.marking.page = 1;
-        st_neg.marking.text = "blob:lm358_p1_text".into();
+        st_neg.marking.document = "lm393.pdf".into();
+        st_neg.marking.page = 6;
+        st_neg.marking.text = "blob:lm393_p6_text".into();
         st_neg.marking.lines = vec![Line {
-            parts: vec![Part { text: "WRONG".into(), kind: "text".into(), name: String::new() }],
+            parts: vec![Part { text: "ZZ9Q".into(), kind: "text".into(), name: String::new() }],
+            separator: None,
         }];
         st_neg.open.clear();
-        let explicit_text_marking = r#"{"/text":"=== page 1 ===\nPackage Information\nDevice Marking: 358A\n"}"#;
-        let reqs_neg = replied(&mut st_neg, "mark-cite", 0, String::new(), explicit_text_marking, None);
+        let lm393_p6 = r#"{"/text":"=== page 6 ===\nMARKING DIAGRAMS\nA = Assembly Location\nWL = Wafer Lot\nYY = Year\nWW = Work Week\nLM393NG\nAWL\nYYWW\n"}"#;
+        for attempt in 1..=3 {
+            let reqs_neg = replied(&mut st_neg, "mark-cite", 0, String::new(), lm393_p6, None);
+            assert!(
+                !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+                "attempt {attempt}: text-bearing marking page (2412 p. 6) must NEVER fall back to assist.document_page: {reqs_neg:?}"
+            );
+            assert!(
+                !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking" && !params_is_clear(r))),
+                "attempt {attempt}: invented ZZ9Q must NEVER be written via library.set_marking: {reqs_neg:?}"
+            );
+        }
         assert!(
-            !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
-            "page with explicit printed text marking must NEVER fall back to assist.document_page: {reqs_neg:?}"
+            st_neg.marking.note.contains("Not printed on page 6 as given"),
+            "wrong marking ZZ9Q on text page must be strictly refused: {}",
+            st_neg.marking.note
+        );
+        Ok(())
+    }
+
+    fn params_is_clear(req: &Request) -> bool {
+        matches!(req, Request::Call { entry, params, .. } if entry == "library.set_marking" && params.contains(r#""marking":null"#))
+    }
+
+    #[test]
+    fn rc2_d1_ao3400a_explicit_separator_and_legend_diagram_compact_and_d5_page_zero()
+    -> Result<(), String> {
+        // 1. 0009 AO3400A p. 1: auto-detects compact separator from `PN - Part number code` + `P N W AL`.
+        let ao3400a_p1 = r#"{"/text":"=== page 1 ===\nAO3400A X0\nSOT-23 PACKAGE MARKING DESCRIPTION\nNOTE:\nPN - Part number code\nW - Year and week code\nA - Assembly location code\nL&T - Assembly lot code\nP N W AL\nT\n"}"#;
+        let mut st_auto = crate::tests::started("Alpha & Omega Semiconductor AO3400A")?;
+        st_auto.marking.page = 1;
+        st_auto.marking.document = "ao3400a.pdf".into();
+        let _ = modelled(
+            &mut st_auto,
+            "mark-lines",
+            &[r#"{"lines":[{"parts":[{"kind":"text","text":"X0"},{"kind":"placeholder","name":"date","text":"W"},{"kind":"placeholder","name":"assembly_location","text":"A"}]}]}"#.into()],
+            String::new(),
+        );
+        let reqs_auto = replied(&mut st_auto, "mark-cite", 0, String::new(), ao3400a_p1, None);
+        let rec_auto = reqs_auto
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded AO3400A auto-compact marking decision")?;
+        assert_eq!(
+            rec_auto.answer.as_ref().map(|a| a.value.as_str()),
+            Some("X0{var:date}{var:assembly_location}"),
+            "0009 AO3400A must not insert spaces between X0, date, and assembly_location"
+        );
+
+        // 2. Explicit `separator: ""` in marking answer schema is honored directly.
+        let mut st_exp = crate::tests::started("Alpha & Omega Semiconductor AO3400A")?;
+        st_exp.marking.page = 1;
+        st_exp.marking.document = "ao3400a.pdf".into();
+        let _ = modelled(
+            &mut st_exp,
+            "mark-lines",
+            &[r#"{"lines":[{"separator":"","parts":[{"kind":"text","text":"X0"},{"kind":"placeholder","name":"date","text":"W"},{"kind":"placeholder","name":"assembly_location","text":"A"}]}]}"#.into()],
+            String::new(),
+        );
+        let reqs_exp = replied(
+            &mut st_exp,
+            "mark-cite",
+            0,
+            String::new(),
+            r#"{"/text":"=== page 1 ===\nMARKING\nX0\nW\nA\n"}"#,
+            None,
+        );
+        let rec_exp = reqs_exp
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded explicit-separator marking decision")?;
+        assert_eq!(
+            rec_exp.answer.as_ref().map(|a| a.value.as_str()),
+            Some("X0{var:date}{var:assembly_location}"),
+            "explicit separator:\"\" must join marking parts contiguously"
+        );
+
+        // 3. D5: answering page 0 ("no marking page") must clear generator default {mpn}!
+        let mut st_p0 = crate::tests::started("TI DEMO-IC")?;
+        st_p0.root_id = 1;
+        st_p0.component_draft = 42;
+        st_p0.revision = 7;
+        st_p0.open.clear();
+        let reqs_p0 = modelled(
+            &mut st_p0,
+            "mark-page",
+            &[r#"{"document":"","page":0,"quote":""}"#.into()],
+            String::new(),
         );
         assert!(
-            st_neg.marking.note.contains("Not printed on page 1 as given"),
-            "wrong marking on printed text page must be strictly refused: {}",
-            st_neg.marking.note
+            reqs_p0.iter().any(params_is_clear),
+            "answering page 0 (no marking page) must call library.set_marking(null): {reqs_p0:?}"
         );
         Ok(())
     }

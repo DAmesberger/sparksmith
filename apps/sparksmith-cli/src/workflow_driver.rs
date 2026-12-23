@@ -480,4 +480,179 @@ mod tests {
         assert_eq!(still_waiting["result"]["status"], "needs_model");
         Ok(())
     }
+
+    #[test]
+    fn rc2_cli_a1_composed_ordering_scheme_preserves_scheme_segments_end_to_end() -> Result<()> {
+        let shipped = sparksmith_io::standards::shipped_context()?;
+        let _context = shipped.enter();
+        sparksmith_io::new_project::shipped()?;
+
+        let dir = tempfile::tempdir()?;
+        let project_path = dir.path().join("a1_6n138.sparksmith");
+        let run_dir = dir.path().join("run");
+        let pdf_path = dir.path().join("6n138.pdf");
+
+        let p1 = format!(
+            "6N138 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I {}",
+            "PIN 1 IN PIN 2 GND PIN 3 EN ".repeat(14)
+        );
+        let p2 = format!(
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM {}",
+            "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+        );
+        let p3 = format!(
+            "Broadcom ORDERING INFORMATION ORDERING SCHEME Part Numbering System\n6N138 - 000E\n6N138 = Device Family 6-pin Optocoupler\n000E = Option Standard Lead Free SOT-23-6 Tape and Reel\n{}",
+            "ORDERING INFORMATION PART NUMBERING SYSTEM ".repeat(10)
+        );
+        std::fs::write(&pdf_path, text_pdf(&[&p1, &p2, &p3]))?;
+
+        let run_dir_s = run_dir.to_string_lossy().into_owned();
+        let proj_s = project_path.to_string_lossy().into_owned();
+        let pdf_s = pdf_path.to_string_lossy().into_owned();
+
+        let bundle = load_installed_bundle("part-design")?;
+        let mut session = open_or_create_project(&project_path)?;
+        let grant = grant_for_project(Some(&project_path))?;
+
+        let mut inputs = serde_json::Map::new();
+        inputs.insert("part".into(), json!("Broadcom 6N138-000E"));
+        inputs.insert("datasheets".into(), json!([pdf_s]));
+
+        let mut start = ExternalStart::new(bundle.clone(), inputs);
+        start.project_path = Some(project_path.clone());
+        start.run_dir = Some(run_dir.clone());
+        start.accept_recommended = false;
+        let mut driver = ExternalDriver::start(start, &mut session, &grant)?;
+        save_project(&session, &project_path)?;
+        driver.record_saved_project(&project_path)?;
+
+        let submit_cli = |extra_args: &[&str]| -> Result<sparksmith_assist::engine::StepOutcome> {
+            let mut argv: Vec<String> = vec!["--run-dir".into(), run_dir_s.clone()];
+            argv.extend(extra_args.iter().map(|s| (*s).to_string()));
+            let mut submit = SubmitAnswer {
+                actor: Some("agent".into()),
+                ..SubmitAnswer::default()
+            };
+            let mut it = argv.iter();
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "--run-dir" => {
+                        let _ = it.next();
+                    }
+                    "--accept-recommended" => submit.accept_recommended = true,
+                    "--action" => submit.action = it.next().cloned(),
+                    "--choose" => submit.value = it.next().cloned(),
+                    "--values" => {
+                        let raw = it.next().ok_or("missing --values")?;
+                        submit.values = Some(serde_json::from_str(raw)?);
+                    }
+                    "--answer" => {
+                        let raw = it.next().ok_or("missing --answer")?;
+                        submit.answer = Some(serde_json::from_str(raw)?);
+                    }
+                    other => return Err(format!("unexpected test flag {other}").into()),
+                }
+            }
+            let mut s = open_or_create_project(&project_path)?;
+            let g = grant_for_project(Some(&project_path))?;
+            let mut d = ExternalDriver::open(
+                bundle.clone(),
+                &run_dir,
+                PluginLimits::default(),
+                &mut s,
+            )?;
+            let out = d.submit(submit, &mut s, &g)?.clone();
+            save_project(&s, &project_path)?;
+            d.record_saved_project(&project_path)?;
+            Ok(out)
+        };
+
+        // Drive part-design through to `part/number` decision.
+        let mut out = driver.outcome().clone();
+        let mut reached_scheme = false;
+        for _ in 0..40 {
+            match &out {
+                sparksmith_assist::engine::StepOutcome::NeedsModel { prompt_name, .. } => {
+                    let ans = match prompt_name.as_str() {
+                        "find-pages" => json!({
+                            "document": "6n138.pdf",
+                            "pin_table": 1,
+                            "drawing": 2,
+                            "ordering": 3,
+                            "description": "6-pin optocoupler"
+                        }),
+                        "package" => json!({
+                            "code": "SOT-23-6",
+                            "mounting": "surface_mount",
+                            "terminals": 6,
+                            "pitch": "0.95mm"
+                        }),
+                        "package-values" => json!({
+                            "params": {},
+                            "stated": {"count": 6, "pitch": {"value": 0.95}}
+                        }),
+                        "pin-table" => json!({
+                            "peripherals": [],
+                            "pins": [
+                                {"number": "1", "name": "IN", "type": "P", "page": 1, "functions": [{"label": "IN", "direction": "power_input", "signal": "power"}]},
+                                {"number": "2", "name": "GND", "type": "P", "page": 1, "functions": [{"label": "GND", "direction": "power_input", "signal": "power"}]},
+                                {"number": "3", "name": "EN", "type": "I", "page": 1, "functions": [{"label": "EN", "direction": "input", "signal": "digital"}]},
+                                {"number": "4", "name": "NC", "type": "-", "page": 1, "functions": []},
+                                {"number": "5", "name": "OUT", "type": "O", "page": 1, "functions": [{"label": "OUT", "direction": "output", "signal": "digital"}]},
+                                {"number": "6", "name": "FB", "type": "I", "page": 1, "functions": [{"label": "FB", "direction": "input", "signal": "analog"}]}
+                            ]
+                        }),
+                        "pin-defaults" => json!({"defaults": []}),
+                        "pin-rules" => json!({"rules": []}),
+                        "device-modes" => json!({"modes": []}),
+                        "marking-page" => json!({"document": "", "page": 0, "quote": ""}),
+                        "reference-circuit" => json!({"anchor_slot": "", "quote": "", "slots": [], "topology": []}),
+                        "ratings" => json!({"description": "6-pin optocoupler", "ratings": []}),
+                        "maker" => json!({"maker": "Broadcom", "page": 3, "quote": "Broadcom"}),
+                        other => return Err(format!("unexpected model prompt {other} in A1 CLI test").into()),
+                    };
+                    let s = serde_json::to_string(&ans)?;
+                    out = submit_cli(&["--answer", &s])?;
+                }
+                sparksmith_assist::engine::StepOutcome::NeedsDecision { decision, .. } => {
+                    if decision.id == "part/number" {
+                        let scheme_values = json!({
+                            "value": "6N138-000E",
+                            "scheme": {
+                                "segments": [
+                                    {"text": "6N138", "quote": "6N138 = Device Family 6-pin Optocoupler", "page": 3},
+                                    {"text": "-", "quote": "", "page": 3},
+                                    {"text": "000E", "quote": "000E = Option Standard Lead Free SOT-23-6 Tape and Reel", "page": 3}
+                                ]
+                            }
+                        });
+                        let s = serde_json::to_string(&scheme_values)?;
+                        out = submit_cli(&["--action", "choose", "--values", &s])?;
+                        reached_scheme = true;
+                        break;
+                    }
+                    out = submit_cli(&["--accept-recommended"])?;
+                }
+                sparksmith_assist::engine::StepOutcome::NeedsItem { .. } => {
+                    out = submit_cli(&["--accept-recommended"])?;
+                }
+                other => return Err(format!("unexpected outcome before part/number: {other:?}").into()),
+            }
+        }
+        assert!(reached_scheme, "workflow must reach part/number decision");
+        let record_text = std::fs::read_to_string(run_dir.join("record.jsonl"))?;
+        assert!(
+            record_text.contains("segments") && record_text.contains("000E"),
+            "record.jsonl must preserve scheme.segments from CLI submit:\n{record_text}"
+        );
+        assert!(
+            record_text.contains("composed_from_scheme"),
+            "part/number must settle with by: composed_from_scheme after CLI submit:\n{record_text}"
+        );
+        assert!(
+            !matches!(out, sparksmith_assist::engine::StepOutcome::Failed { .. }),
+            "A1 CLI submit must not fail: {out:?} ({proj_s})"
+        );
+        Ok(())
+    }
 }

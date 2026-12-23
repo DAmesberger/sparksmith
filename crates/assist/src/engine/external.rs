@@ -710,14 +710,14 @@ impl ExternalDriver {
             }
             ValidatedSubmit::Decision {
                 request_id,
-                value,
+                values,
                 actor,
             } => {
                 self.state.shown_decisions.remove(&request_id);
                 Event::Answer {
                     id: request_id,
                     action: "choose".into(),
-                    values: view::text(&json!({"value": value}))?,
+                    values: view::text(&values)?,
                     actor,
                 }
             }
@@ -893,40 +893,61 @@ impl ExternalDriver {
         let Some(shown) = self.state.shown_decisions.get(&request_id) else {
             return Err(format!("decision request {request_id} is no longer open"));
         };
-        let chosen = if submit.accept_recommended {
+        if let Some(action) = submit.action.as_deref()
+            && action != "choose"
+        {
+            return Err(format!(
+                "decision '{}' expects action \"choose\", not {action:?}",
+                shown.decision.id
+            ));
+        }
+        let (chosen, payload) = if submit.accept_recommended {
             if shown.recommended.is_empty() {
                 return Err(format!(
                     "decision '{}' has no recommended value; supply `value` explicitly",
                     shown.decision.id
                 ));
             }
-            shown.recommended.clone()
-        } else if let Some(value) = submit.value {
-            value
-        } else if let Some(values) = submit.values {
-            if let Some(action) = submit.action.as_deref()
-                && action != "choose"
-            {
-                return Err(format!(
-                    "decision '{}' expects action \"choose\", not {action:?}",
-                    shown.decision.id
-                ));
-            }
-            values
-                .get("value")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    format!(
-                        "decision '{}' expects `value` or `values: {{\"value\": \"...\"}}`",
-                        shown.decision.id
-                    )
-                })?
+            let rec = shown.recommended.clone();
+            (rec.clone(), json!({"value": rec}))
         } else {
-            return Err(format!(
-                "decision '{}' expects `value`, `values: {{\"value\": \"...\"}}`, or `accept_recommended: true`",
-                shown.decision.id
-            ));
+            let structured = submit.values.or_else(|| {
+                submit
+                    .answer
+                    .filter(|v| v.is_object())
+            });
+            match (submit.value, structured) {
+                (value_opt, Some(Value::Object(mut map))) => {
+                    let chosen = match value_opt {
+                        Some(v) => v,
+                        None => map
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                format!(
+                                    "decision '{}' expects `value` or `values: {{\"value\": \"...\"}}`",
+                                    shown.decision.id
+                                )
+                            })?,
+                    };
+                    map.insert("value".into(), Value::String(chosen.clone()));
+                    (chosen, Value::Object(map))
+                }
+                (Some(value), None) => (value.clone(), json!({"value": value})),
+                (_, Some(_)) => {
+                    return Err(format!(
+                        "decision '{}' expects `values` to be a JSON object",
+                        shown.decision.id
+                    ));
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "decision '{}' expects `value`, `values: {{\"value\": \"...\"}}`, or `accept_recommended: true`",
+                        shown.decision.id
+                    ));
+                }
+            }
         };
 
         if !shown.decision.candidates.is_empty()
@@ -956,7 +977,7 @@ impl ExternalDriver {
 
         Ok(ValidatedSubmit::Decision {
             request_id,
-            value: chosen,
+            values: payload,
             actor,
         })
     }
@@ -1823,7 +1844,7 @@ enum ValidatedSubmit {
     },
     Decision {
         request_id: u32,
-        value: String,
+        values: Value,
         actor: String,
     },
     Item {

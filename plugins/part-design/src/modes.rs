@@ -846,7 +846,7 @@ fn is_edge_punct(c: char) -> bool {
 /// `PIN` and `VIN` never matches `VIN1`), each without the punctuation or
 /// ASCII/Unicode quotes that bound a table cell or quoted name. Every word
 /// check of the pages reads them so ([`stated`]).
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(is_word_separator) {
         if raw.is_empty() {

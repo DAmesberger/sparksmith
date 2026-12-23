@@ -758,6 +758,10 @@ pub struct State {
     /// True once the `pins` model step was answered with `pin_images` in context.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pin_page_image_read: bool,
+    /// True if any chunk of the pin table was accepted via `page_image`, so
+    /// `pins/table` remains explicitly `unverified` even across multi-chunk runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub any_pin_page_image: bool,
     /// Consecutive invalid answers on `pages/revise`, bounding retries.
     #[serde(default)]
     pub page_revise_invalid: u8,
@@ -3164,6 +3168,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_images: Vec::new(),
                 pin_image_pages: Vec::new(),
                 pin_page_image_read: false,
+                any_pin_page_image: false,
                 page_revise_invalid: 0,
                 early_ordering_invalid: 0,
                 host_vision: host.vision,
@@ -5697,6 +5702,7 @@ fn handle_pages_revise(
     state.pin_images.clear();
     state.pin_image_pages.clear();
     state.pin_page_image_read = false;
+    state.any_pin_page_image = false;
     state.pin_polarity_evidence.clear();
     let by = respondent(actor);
     let settled = decision(
@@ -6895,6 +6901,7 @@ mod tests {
                 kind: "text".into(),
                 name: String::new(),
             }],
+            separator: None,
         }];
         mark_state.open.push(Open {
             id: 46,

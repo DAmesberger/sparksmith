@@ -1359,9 +1359,210 @@ fn matches_shared_label_sign(page_text: &str, name: &str) -> bool {
     false
 }
 
+/// Match a pin-list line where the separator dash/colon is attached to the
+/// first word of the pin name without a space (e.g. `6 -Inverting input 2` on
+/// ST TL072 p. 1, where sibling rows print `2 - Inverting input 1`).
+fn matches_number_attached_separator(page_text: &str, number: &str, name: &str) -> bool {
+    let num = number.trim();
+    let name_trim = name.trim();
+    if num.is_empty()
+        || name_trim.is_empty()
+        || name_trim.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2212}', ':'])
+    {
+        return false;
+    }
+    let name_words = crate::modes::words(name_trim);
+    if name_words.is_empty() {
+        return false;
+    }
+    let page_uses_dash_list = page_text.lines().any(|line| {
+        let mut toks = line.split_whitespace();
+        let Some(first) = toks.next() else {
+            return false;
+        };
+        let Some(sep) = toks.next() else {
+            return false;
+        };
+        let Some(third) = toks.next() else {
+            return false;
+        };
+        first.bytes().all(|b| b.is_ascii_digit())
+            && matches!(sep, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | ":")
+            && third.chars().any(char::is_alphabetic)
+    });
+    if name_words.len() < 2 && !page_uses_dash_list {
+        return false;
+    }
+    for line in page_text.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_num) = trimmed.strip_prefix(num) else {
+            continue;
+        };
+        if !after_num.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let after_ws = after_num.trim_start();
+        let Some(first_ch) = after_ws.chars().next() else {
+            continue;
+        };
+        if !matches!(first_ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2212}' | ':') {
+            continue;
+        }
+        let after_sep = &after_ws[first_ch.len_utf8()..];
+        if after_sep.is_empty() || after_sep.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let line_words = crate::modes::words(after_sep);
+        if line_words.len() >= name_words.len()
+            && line_words[..name_words.len()] == name_words[..]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split an indexed pin name like `"CB2"` or `"PA12"` into `(prefix, index)`.
+fn split_indexed_pin_name(token: &str) -> Option<(String, u32)> {
+    let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+    let digit_start = cleaned.rfind(|c: char| !c.is_ascii_digit()).map(|i| i + 1)?;
+    if digit_start == 0 || digit_start >= cleaned.len() {
+        return None;
+    }
+    let prefix = &cleaned[..digit_start];
+    let digits = &cleaned[digit_start..];
+    if !(1..=12).contains(&prefix.len())
+        || !(1..=4).contains(&digits.len())
+        || !prefix.bytes().next()?.is_ascii_alphabetic()
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let idx = digits.parse::<u32>().ok()?;
+    Some((prefix.to_ascii_lowercase(), idx))
+}
+
+fn range_contains(prefix: &str, target: u32, start_tok: &str, end_tok: &str) -> bool {
+    let Some((p_start, start)) = split_indexed_pin_name(start_tok) else {
+        return false;
+    };
+    if p_start != prefix {
+        return false;
+    }
+    let end = if let Some((p_end, e)) = split_indexed_pin_name(end_tok) {
+        if p_end != prefix {
+            return false;
+        }
+        e
+    } else if let Ok(e) = end_tok
+        .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'))
+        .parse::<u32>()
+    {
+        e
+    } else {
+        return false;
+    };
+    start < end && end - start <= 128 && (start..=end).contains(&target)
+}
+
+/// Match an indexed pin name (e.g. `CB2`..`CB8`, `CA2`..`CA7`) against a
+/// printed pin-name range on the page (e.g. `CB1 ~ CB9`, `CB1~CB9`,
+/// `CB1-CB9`, `CB1..CB9`, `CB1 to CB9`).
+fn matches_printed_name_range(page_text: &str, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((prefix, target)) = split_indexed_pin_name(trimmed) else {
+        return false;
+    };
+    for line in page_text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for tok in &toks {
+            for sep in ["...", "..", "~", "\u{2013}", "\u{2014}", "\u{2212}", "-"] {
+                if let Some((a, b)) = tok.split_once(sep)
+                    && !a.is_empty()
+                    && !b.is_empty()
+                    && range_contains(&prefix, target, a, b)
+                {
+                    return true;
+                }
+            }
+        }
+        for win in toks.windows(3) {
+            let sep = win[1].trim();
+            if matches!(
+                sep,
+                "~" | "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | ".." | "..." | "to" | "TO" | "To"
+            ) && range_contains(&prefix, target, win[0], win[2])
+            {
+                return true;
+            }
+        }
+        for win in toks.windows(2) {
+            if let Some(a) = win[0].strip_suffix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-'])
+                && range_contains(&prefix, target, a, win[1])
+            {
+                return true;
+            }
+            if let Some(b) = win[1].strip_prefix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-'])
+                && range_contains(&prefix, target, win[0], b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Match pin names printed directly beside parenthesized pin numbers
+/// (e.g. `S(1, 2, 3)`, `G(4)`, `D(5, 6, 7, 8)`).
+fn matches_name_with_pin_parens(page_text: &str, number: &str, name: &str) -> bool {
+    let num = number.trim();
+    let name_trim = name.trim();
+    if num.is_empty() || name_trim.is_empty() || name_trim.contains(char::is_whitespace) {
+        return false;
+    }
+    let needle = format!("{}(", name_trim.to_ascii_lowercase());
+    let low = page_text.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = low[offset..].find(&needle) {
+        let start = offset + rel;
+        let left_ok = low[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let after_paren = start + needle.len();
+        if left_ok
+            && let Some(close_rel) = low[after_paren..].find(')')
+        {
+            let inside = &low[after_paren..after_paren + close_rel];
+            if inside
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok.eq_ignore_ascii_case(num))
+            {
+                return true;
+            }
+        }
+        offset = after_paren;
+    }
+    false
+}
+
 /// Whether a pin row's submitted name is substantiated by `page_text`.
 pub(crate) fn row_name_printed(state: &State, row: &Seen, page_text: &str) -> bool {
     if printed(page_text, &row.name) {
+        return true;
+    }
+    if matches_number_attached_separator(page_text, &row.number, &row.name) {
+        return true;
+    }
+    if matches_printed_name_range(page_text, &row.name) {
+        return true;
+    }
+    if matches_name_with_pin_parens(page_text, &row.number, &row.name) {
         return true;
     }
     if let Some(base) = strip_overbar_markup(&row.name)
@@ -1698,11 +1899,12 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
     if image_covers_chunk && page_lacks_usable_pin_table(state, text) {
         state.pin_page_blind = false;
         state.pin_page_diagram = false;
+        state.any_pin_page_image = true;
         state.flag(
             "pin.page_image",
             None,
             format!(
-                "{} lacked a usable printed pin table; pin names were read from rendered page image (page_image).",
+                "{} lacked a usable printed pin table; pin names were read from rendered page image (page_image; unverified visual reading requires person confirmation).",
                 state.pages.pin_pages_words()
             ),
         );
@@ -2145,13 +2347,43 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
             missing.push(format!("pin {}'s type {}", row.number, row.code));
         }
     }
-    (!missing.is_empty()).then(|| {
-        format!(
+    if !missing.is_empty() {
+        return Some(format!(
             "Not printed on {} as given: {}. Give each name and type exactly as the pin table prints them.",
             state.pages.pin_pages_words(),
             missing.join(", ")
-        )
-    })
+        ));
+    }
+    // Reject ambiguous duplicate plural group labels (e.g. LM393 "Inputs A"
+    // assigned identically to both pin 2 and pin 3) when the page prints
+    // separate `+` and `-` polarity signs beside that group label.
+    let mut group_pins: BTreeMap<String, (String, Vec<String>, bool)> = BTreeMap::new();
+    for row in &state.chunk_rows {
+        let trimmed = row.name.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if !(low.starts_with("inputs ") || low.starts_with("outputs ")) {
+            continue;
+        }
+        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        let has_signs =
+            page_has_sign_token(page_text, '+') && page_has_sign_token(page_text, '-');
+        let entry = group_pins
+            .entry(low)
+            .or_insert_with(|| (trimmed.to_string(), Vec::new(), false));
+        if !entry.1.contains(&row.number) {
+            entry.1.push(row.number.clone());
+        }
+        entry.2 |= has_signs;
+    }
+    for (_, (label, nums, has_signs)) in group_pins {
+        if nums.len() >= 2 && has_signs {
+            return Some(format!(
+                "Pins {} share the group label \"{label}\" on a page with separate +/- polarity marks; include each pin's sign in its name (for example \"{label}-\" and \"{label}+\").",
+                nums.join(", ")
+            ));
+        }
+    }
+    None
 }
 
 /// Each row of the chunk as decisions: `pin/<n>`, its name and printed
@@ -2167,6 +2399,13 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
             let (ok, note) = type_check(state, row);
             let mut made = vec![pin_decision(state, row)];
             let mut dir_checks = vec![verified("type-direction", ok, &cut(note))];
+            if state.pin_page_image_read {
+                dir_checks.push(verified(
+                    "page_image",
+                    false,
+                    "read_from_page_image; unverified visual reading requires confirmation",
+                ));
+            }
             if let Some(ref erratum) = row.erratum {
                 dir_checks.push(verified(
                     "erratum_override",
@@ -2185,7 +2424,7 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
                 } else {
                     "model"
                 },
-                ok,
+                ok && !state.pin_page_image_read,
                 dir_checks,
             ));
             made
@@ -2252,9 +2491,13 @@ fn printed_evidence(state: &State, row: &Seen) -> Evidence {
 fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
     let (mut verified_list, confidence, status, by) = if state.pin_page_image_read {
         (
-            vec![verified("page_image", true, "read_from_page_image")],
-            Confidence::Medium,
-            Status::Settled,
+            vec![verified(
+                "page_image",
+                false,
+                "read_from_page_image; unverified visual reading requires confirmation",
+            )],
+            Confidence::Low,
+            Status::Unverified,
             "page_image",
         )
     } else if state.pin_page_blind {
@@ -4016,6 +4259,8 @@ pub fn cut(text: String) -> String {
 /// The table's decision: the working document's handle, with how it was
 /// held to the package.
 pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
+    let from_image = state.pin_page_image_read || state.any_pin_page_image;
+    let settled = ok && !from_image;
     decision(
         "pins/table",
         KIND_PINS,
@@ -4025,14 +4270,14 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
         ),
         Answer {
             value: state.pin_doc.clone(),
-            by: if state.pin_page_image_read {
+            by: if from_image {
                 "page_image".into()
             } else {
                 "model".into()
             },
-            why: if state.pin_page_image_read {
+            why: if from_image {
                 format!(
-                    "Read from rendered page image of {} of {} (page_image).",
+                    "Read from rendered page image of {} of {} (page_image; unverified visual reading requires confirmation).",
                     state.pages.pin_pages_words(),
                     state.pages.document
                 )
@@ -4053,15 +4298,19 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
                 } else {
                     vec![verified("pin-count", false, &cut(note.to_string()))]
                 };
-                if ok && state.pin_page_image_read {
-                    checks.push(verified("page_image", true, "read_from_page_image"));
+                if from_image {
+                    checks.push(verified(
+                        "page_image",
+                        false,
+                        "read_from_page_image; unverified visual reading requires confirmation",
+                    ));
                 }
                 if let Some(finding) = count_finding(state) {
                     checks.push(verified("package-count", ok, &finding));
                 }
                 checks
             },
-            confidence: if ok {
+            confidence: if settled {
                 Confidence::Medium
             } else {
                 Confidence::Low
@@ -4069,7 +4318,7 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
             usage: Usage::default(),
             revision: 0,
         },
-        if ok {
+        if settled {
             Status::Settled
         } else {
             Status::Unverified
@@ -7278,8 +7527,16 @@ mod nc_tests {
             })
             .collect();
         assert!(
-            decisions.iter().any(|d| d.id == "pin/1" && d.answer.as_ref().is_some_and(|a| a.by == "page_image")),
-            "pin decisions must record by: page_image (never person): {decisions:?}"
+            decisions.iter().any(|d| {
+                d.id == "pin/1"
+                    && d.status == Status::Unverified
+                    && d.answer.as_ref().is_some_and(|a| {
+                        a.by == "page_image"
+                            && a.confidence == Confidence::Low
+                            && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
+                    })
+            }),
+            "page_image pin decisions must record by: page_image, status: Unverified, ok: false: {decisions:?}"
         );
         assert!(
             decisions.iter().all(|d| d.answer.as_ref().is_none_or(|a| a.by != "person")),
@@ -7362,6 +7619,92 @@ mod nc_tests {
             st_neg.note.contains("Not printed on page 2 as given") && st_neg.note.contains("VOUT"),
             "wrong pin name VOUT must be strictly refused: {}",
             st_neg.note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rc2_b2_b3_attached_separator_name_ranges_and_duplicate_shared_inputs() -> Result<(), String> {
+        // 1. 2684 TL072CDT: `6 -Inverting input 2` (attached separator dash after pin number).
+        let mut st_2684 = crate::tests::started("STMicroelectronics TL072CDT")?;
+        st_2684.pages.pin_table = 1;
+        let tl072_p1 = "=== page 1 ===\nPin connections (top view)\n1 - Output 1\n2 - Inverting input 1\n3 - Non-inverting input 1\n4 - VCC-\n5 - Non-inverting input 2\n6 -Inverting input 2\n7 - Output 2\n8 - VCC+\n";
+        st_2684.chunk_rows = vec![
+            Seen { number: "1".into(), name: "Output 1".into(), page: Some(1), ..Default::default() },
+            Seen { number: "6".into(), name: "Inverting input 2".into(), page: Some(1), ..Default::default() },
+        ];
+        assert_eq!(
+            not_on_page(&st_2684, tl072_p1),
+            None,
+            "attached separator in `6 -Inverting input 2` must accept `Inverting input 2`"
+        );
+        // Negative control: invented name on pin 6 must still be refused!
+        st_2684.chunk_rows[1].name = "QZX7".into();
+        assert!(
+            not_on_page(&st_2684, tl072_p1).is_some(),
+            "invented pin name QZX7 must still be refused"
+        );
+
+        // 2. 2669 IS31FL3731: `7 ~ 15 CB1 ~ CB9` and `21 ~ 28 CA1 ~ CA8`.
+        let mut st_2669 = crate::tests::started("Lumissil Microsystems IS31FL3731-QFLS2-TR")?;
+        st_2669.pages.pin_table = 3;
+        let is31_p3 = "=== page 3 ===\nPIN DESCRIPTION\n7 ~ 15 CB1 ~ CB9 LED matrix B current output/input port.\n21 ~ 28 CA1 ~ CA8 LED matrix A current output/input port.\n";
+        st_2669.chunk_rows = (2..=8)
+            .map(|i| Seen {
+                number: (6 + i).to_string(),
+                name: format!("CB{i}"),
+                page: Some(3),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            not_on_page(&st_2669, is31_p3),
+            None,
+            "CB2..CB8 from printed range `CB1 ~ CB9` must be accepted"
+        );
+        // Out-of-range CB10 and CB0 must be strictly refused!
+        st_2669.chunk_rows = vec![Seen { number: "16".into(), name: "CB10".into(), page: Some(3), ..Default::default() }];
+        assert!(
+            not_on_page(&st_2669, is31_p3).is_some(),
+            "out-of-range CB10 must be refused"
+        );
+        st_2669.chunk_rows = vec![Seen { number: "6".into(), name: "CB0".into(), page: Some(3), ..Default::default() }];
+        assert!(
+            not_on_page(&st_2669, is31_p3).is_some(),
+            "out-of-range CB0 must be refused"
+        );
+
+        // 3. 2468 MOSFET parenthesized pin numbers: `S(1, 2, 3)`, `G(4)`, `D(5, 6, 7, 8)`.
+        let mut st_2468 = crate::tests::started("Example FET")?;
+        st_2468.pages.pin_table = 1;
+        let fet_p1 = "=== page 1 ===\nPinout: S(1, 2, 3) G(4) D(5, 6, 7, 8)\n";
+        st_2468.chunk_rows = vec![
+            Seen { number: "1".into(), name: "S".into(), page: Some(1), ..Default::default() },
+            Seen { number: "4".into(), name: "G".into(), page: Some(1), ..Default::default() },
+            Seen { number: "5".into(), name: "D".into(), page: Some(1), ..Default::default() },
+        ];
+        assert_eq!(not_on_page(&st_2468, fet_p1), None);
+
+        // 4. 2412 LM393NG: duplicate bare `Inputs A` on both pin 2 and pin 3 MUST be refused,
+        //    while disambiguated `Inputs A-` and `Inputs A+` MUST be accepted!
+        let mut st_2412 = crate::tests::started("onsemi LM393NG")?;
+        st_2412.pages.pin_table = 1;
+        let lm393_p1 = "=== page 1 ===\nPIN CONNECTIONS\nGND\nInputs A\nInputs B\nOutput A\nOutput B\nVCC\n−\n−\n+\n+\n1 2 3 4 8 7 6 5\n";
+        st_2412.chunk_rows = vec![
+            Seen { number: "2".into(), name: "Inputs A".into(), page: Some(1), ..Default::default() },
+            Seen { number: "3".into(), name: "Inputs A".into(), page: Some(1), ..Default::default() },
+        ];
+        let dup_err = not_on_page(&st_2412, lm393_p1);
+        assert!(
+            dup_err.as_deref().is_some_and(|e| e.contains("share the group label") && e.contains("Inputs A")),
+            "duplicate bare `Inputs A` on pins 2 and 3 must be refused: {dup_err:?}"
+        );
+        st_2412.chunk_rows[0].name = "Inputs A-".into();
+        st_2412.chunk_rows[1].name = "Inputs A+".into();
+        assert_eq!(
+            not_on_page(&st_2412, lm393_p1),
+            None,
+            "signed `Inputs A-` and `Inputs A+` must be accepted"
         );
         Ok(())
     }

@@ -628,5 +628,111 @@ fn a_page_never_borne_out_goes_to_the_person() -> Fallible {
         .and_then(|d| d.answer.as_ref())
         .map(|a| (a.value.clone(), a.by.clone()));
     assert_eq!(marking, Some(("none".into(), "person".into())));
+    assert_eq!(
+        drafted_template(&session),
+        None,
+        "confirming no marking page must clear generator default {{mpn}}"
+    );
+    Ok(())
+}
+
+/// RC2 D5 regression: answering `page: 0` ("no marking page") must clear the
+/// generator's default `{mpn}` laser text so the draft stays truly unmarked.
+#[test]
+fn rc2_d5_no_marking_page_zero_clears_default_mpn() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "unmarked", "{result}\n{}", ran.record);
+    assert_eq!(
+        drafted_template(&session),
+        None,
+        "page: 0 (no marking page) must clear default {{mpn}} from component draft"
+    );
+    Ok(())
+}
+
+/// RC2 Must-Fix #1 regression: submitting an invented marking (`ZZ9Q`)
+/// repeatedly on a text-bearing marking diagram page (2412 LM393NG p. 6 style)
+/// MUST be refused on every attempt, NEVER fall back to `page_image`, and NEVER
+/// store `ZZ9Q` in the component draft.
+#[test]
+fn rc2_repeated_wrong_marking_zz9q_is_never_stored_via_page_image() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lm393.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+                "ORDERABLE PART NUMBERS ",
+            ),
+            "MARKING DIAGRAMS\nA = Assembly Location\nWL = Wafer Lot\nYY = Year\nWW = Work Week\nEXR-6DBVR\nAWL\nYYWW\n",
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let bad = |id: &str| {
+        says(
+            id,
+            "marking",
+            json!({"lines": [{"parts": [{"text": "ZZ9Q", "kind": "text"}]}]}),
+        )
+    };
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["leave"],
+            ..Chooser::default()
+        },
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("a4"),
+            bad("m1"),
+            bad("m2"),
+            bad("m3"),
+        ],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "unmarked", "{result}\n{}", ran.record);
+    assert_eq!(
+        ran.marking_sent.len(),
+        3,
+        "all 3 attempts must stay on text verification without page_image acceptance"
+    );
+    assert!(
+        !ran.record.contains("read_from_page_image"),
+        "wrong marking ZZ9Q on text page must NEVER switch to page_image:\n{}",
+        ran.record
+    );
+    assert_ne!(drafted_template(&session).as_deref(), Some("ZZ9Q"));
+    assert_eq!(
+        drafted_template(&session),
+        None,
+        "left-unmarked draft must have no marking template (no ZZ9Q and no default {{mpn}})"
+    );
     Ok(())
 }
