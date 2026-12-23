@@ -767,27 +767,22 @@ mod tests {
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
         let dir = tempfile::tempdir()?;
-        let out1 = dir.path().join("fab-odb-1");
-        let out2 = dir.path().join("fab-odb-2");
+        let out = dir.path().join("fab-odb-1");
         let arg = |p: &std::path::Path| p.display().to_string();
-        for out in [&out1, &out2] {
-            run(&[
-                arg(&example),
-                arg(out),
-                "--odb".into(),
-                "--date".into(),
-                "none".into(),
-            ])?;
-        }
-        let a = std::fs::read(out1.join("esp32-s31-devboard-odb.tgz"))?;
-        let b = std::fs::read(out2.join("esp32-s31-devboard-odb.tgz"))?;
-        assert!(!a.is_empty());
-        assert_eq!(
-            sparksmith_io::odb_archive::sha256_hex(&a),
-            sparksmith_io::odb_archive::sha256_hex(&b),
-            "two consecutive fab --odb runs must have identical SHA-256"
+        let err = run(&[
+            arg(&example),
+            arg(&out),
+            "--odb".into(),
+            "--date".into(),
+            "none".into(),
+        ])
+        .err()
+        .ok_or("fab --odb must be refused while ODB++ export is disabled in v0.3.5")?;
+        assert!(
+            err.to_string().contains("ODB++ export is temporarily disabled"),
+            "unexpected error for fab --odb: {err}"
         );
-        assert_eq!(a, b);
+        assert!(!out.join("esp32-s31-devboard-odb.tgz").exists());
         Ok(())
     }
 
@@ -977,10 +972,26 @@ mod tests {
                 sparksmith_core::rules::fixtures::prototype()?,
             )?);
 
-        // 1. Compatible board builds a verified ZIP and formats a complete JSON receipt.
-        let (gate_ok, pkg) = super::prepare_order_package(
+        // 0. AISLER order package cleanly refuses while ODB++ export is disabled (CF-01/CF-02).
+        let aisler_err = super::prepare_order_package(
             session.engine().project(),
             super::FabProviderId::Aisler,
+            &profiles,
+            None,
+            "showcase",
+        )
+        .err()
+        .ok_or("AISLER order package must be refused while ODB++ export is disabled")?;
+        assert!(
+            aisler_err.message.contains("ODB++ export is temporarily disabled"),
+            "unexpected AISLER error: {}",
+            aisler_err.message
+        );
+
+        // 1. Compatible board builds a verified ZIP (PCBWay Gerber+Drill) and formats a complete JSON receipt.
+        let (gate_ok, pkg) = super::prepare_order_package(
+            session.engine().project(),
+            super::FabProviderId::PcbWay,
             &profiles,
             None,
             "showcase",
@@ -991,18 +1002,17 @@ mod tests {
         assert!(!pkg.file_names.is_empty());
 
         let fake_receipt = super::FabOrderReceipt {
-            provider: super::FabProviderId::Aisler,
-            checkout_url: "https://aisler.net/p/ABCDEF12".into(),
-            aisler_project_id: Some("ABCDEF12".into()),
+            provider: super::FabProviderId::PcbWay,
+            checkout_url: "https://pcbway.com/p/ABCDEF12".into(),
+            aisler_project_id: None,
             sha256: pkg.sha256.clone(),
         };
         let receipt_json = super::format_order_receipt_json(&fake_receipt, &pkg, &gate_ok);
-        assert_eq!(receipt_json["provider"], "aisler");
+        assert_eq!(receipt_json["provider"], "pcbway");
         assert_eq!(
             receipt_json["checkout_url"],
-            "https://aisler.net/p/ABCDEF12"
+            "https://pcbway.com/p/ABCDEF12"
         );
-        assert_eq!(receipt_json["aisler_project_id"], "ABCDEF12");
         assert_eq!(receipt_json["sha256"], pkg.sha256);
         assert_eq!(receipt_json["bytes"], pkg.zip_bytes.len());
         assert!(
@@ -1025,7 +1035,7 @@ mod tests {
         )?;
         let err = super::prepare_order_package(
             session.engine().project(),
-            super::FabProviderId::Aisler,
+            super::FabProviderId::PcbWay,
             &profiles,
             None,
             "showcase",
@@ -1038,7 +1048,7 @@ mod tests {
         assert!(!refusal_report.is_orderable());
         assert!(!refusal_report.violations.is_empty());
         let refusal_json =
-            super::format_gate_refusal_json(super::FabProviderId::Aisler, &refusal_report);
+            super::format_gate_refusal_json(super::FabProviderId::PcbWay, &refusal_report);
         assert_eq!(refusal_json["orderable"], false);
         assert!(
             refusal_json["matched_profile_id"]
@@ -1076,15 +1086,15 @@ mod tests {
         // clearance is wider than the board's active `prototype` profile, so
         // refilling under the target profile genuinely pulls the copper pours
         // inward while still passing DRC cleanly.
-        let mut strict_aisler = fixtures::prototype()?;
-        strict_aisler.id = "aisler-strict-edge".into();
-        strict_aisler.name = "AISLER Strict Edge".into();
-        strict_aisler.fabricator = Some("aisler".into());
-        strict_aisler.boards = Some(ProfileBoards {
+        let mut strict_pcbway = fixtures::prototype()?;
+        strict_pcbway.id = "pcbway-strict-edge".into();
+        strict_pcbway.name = "PCBWay Strict Edge".into();
+        strict_pcbway.fabricator = Some("pcbway".into());
+        strict_pcbway.boards = Some(ProfileBoards {
             copper_layers: vec![layer_count],
             source: "Test fixture.".into(),
         });
-        strict_aisler.set(
+        strict_pcbway.set(
             RuleKey::Clearance {
                 a: CopperObject::Fill,
                 b: CopperObject::BoardEdge,
@@ -1096,12 +1106,12 @@ mod tests {
         )?;
 
         // Prepare order package WITHOUT `--profile`: the gate switches to
-        // `strict_aisler` and refills pours; the uploaded ZIP MUST contain that
+        // `strict_pcbway` and refills pours; the uploaded ZIP MUST contain that
         // exact refilled copper, NOT the original looser `prototype` copper.
         let (gate_ok, pkg) = super::prepare_order_package(
             &project,
-            super::FabProviderId::Aisler,
-            std::slice::from_ref(&strict_aisler),
+            super::FabProviderId::PcbWay,
+            std::slice::from_ref(&strict_pcbway),
             None,
             "showcase",
         )
@@ -1110,16 +1120,16 @@ mod tests {
 
         // Compare against a reference package built from the original un-refilled
         // project (prototype profile) AND against a reference built from the
-        // explicitly refilled `strict_aisler` project.
+        // explicitly refilled `strict_pcbway` project.
         let orig_pkg = sparksmith_assist::fab_order::build_verified_fab_zip(
             &project,
-            super::FabProviderId::Aisler,
+            super::FabProviderId::PcbWay,
             "showcase",
         )?;
 
         let mut expected_refilled = sparksmith_core::fabrication::ProductionSnapshot::resolve(
             &project,
-            Some(&strict_aisler),
+            Some(&strict_pcbway),
         )?
         .project()
         .clone();
@@ -1134,7 +1144,7 @@ mod tests {
         }
         let expected_pkg = sparksmith_assist::fab_order::build_verified_fab_zip(
             &expected_refilled,
-            super::FabProviderId::Aisler,
+            super::FabProviderId::PcbWay,
             "showcase",
         )?;
 
