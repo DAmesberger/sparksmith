@@ -281,14 +281,43 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
     if read.ratings.is_empty() {
         return omit(state, "No unambiguous specifications were found.");
     }
-    if read.ratings.iter().any(row_has_private_use) {
-        return omit(
-            state,
-            "A rating contains an unreadable private-use font character and was refused.",
+    let mut dropped_pua: Vec<String> = Vec::new();
+    let mut clean_ratings: Vec<Rating> = Vec::with_capacity(read.ratings.len());
+    for row in read.ratings {
+        if row_has_private_use(&row) {
+            let label = if !row.field.trim().is_empty() {
+                row.field.trim().to_string()
+            } else if !row.label.trim().is_empty() {
+                row.label.trim().to_string()
+            } else {
+                "rating".to_string()
+            };
+            dropped_pua.push(label);
+        } else {
+            clean_ratings.push(row);
+        }
+    }
+    if !dropped_pua.is_empty() {
+        if clean_ratings.is_empty() {
+            return omit(
+                state,
+                "All ratings contained unreadable private-use font characters and were refused.",
+            );
+        }
+        state.flag(
+            "ratings.incomplete",
+            None,
+            format!(
+                "Dropped {} rating(s) containing unreadable private-use font characters ({}); kept {} valid rating(s).",
+                dropped_pua.len(),
+                dropped_pua.join(", "),
+                clean_ratings.len()
+            ),
         );
     }
-    if read.ratings.len() > 16
-        || read.ratings.iter().any(|r| {
+    let read_ratings = clean_ratings;
+    if read_ratings.len() > 16
+        || read_ratings.iter().any(|r| {
             r.field.len() > 64
                 || r.label.len() > 64
                 || r.location.len() > 128
@@ -318,8 +347,7 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
             "The response exceeds the rating limits or uses an unknown comparison.",
         );
     }
-    state.ratings.rows = read
-        .ratings
+    state.ratings.rows = read_ratings
         .into_iter()
         .map(|mut r| {
             r.label = collapse_inline_whitespace(&r.label);
@@ -3308,6 +3336,77 @@ Operating Industrial Plus –40 +105 °C";
         assert!(
             matches!(reqs.as_slice(), [Request::Call { entry, dry_run: true, .. }] if entry == "library.draft_part"),
             "mapped Unicode condition should proceed to library.draft_part: {reqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rc3_b9_drops_only_pua_rating_and_preserves_valid_ratings() -> Result<(), String> {
+        use crate::step;
+        use sparksmith_generator_sdk::step::wire::Event;
+        let reply = |id, view: &str| Event::Reply {
+            id,
+            handle: "h".into(),
+            view: view.into(),
+            cut: false,
+            refusal: None,
+            revision: None,
+        };
+        let mut st = crate::tests::started("TI DEMO-0814")?;
+        st.pages.document = "demo.pdf".into();
+        st.pages.ratings = vec![2];
+        st.manufacturer = "TI".into();
+        st.mpn = "DEMO-0814".into();
+        st.root_id = 31;
+        st.open.clear();
+
+        let reqs = start(&mut st);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-read".into());
+        };
+        let (st, reqs) = step(Some(st), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-model".into());
+        };
+        let pua = '\u{F06D}';
+        let answer = format!(
+            r#"{{"ratings":[
+                {{"field":"Output current","meaning":"minimum_rating","kind":"capability","page":2,"location":"Electrical Characteristics","label":"Output Current","value":"250 mA","conditions":[],"quote":"Output Current 250 mA"}},
+                {{"field":"Quiescent current","meaning":"maximum_limit","kind":"limit","page":2,"location":"Ratings","label":"IQ","value":"5 uA","conditions":[],"quote":"IQ 5 {pua}A"}}
+            ]}}"#
+        );
+        let (st, reqs) = step(
+            Some(st),
+            Event::Model {
+                id: *id,
+                answers: vec![answer],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        assert!(
+            st.review_notes
+                .iter()
+                .any(|n| n.code == "ratings.incomplete" && n.message.contains("Quiescent current")),
+            "PUA rating must be flagged in ratings.incomplete: {:?}",
+            st.review_notes
+        );
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err(format!(
+                "valid rating must proceed to ratings-cite instead of omitting all ratings: {reqs:?}"
+            ));
+        };
+        let (st, reqs) = step(
+            Some(st),
+            reply(*id, r#"{"/text":"=== page 2 ===\nOutput Current 250 mA\nIQ 5 uA"}"#),
+        )?;
+        assert_eq!(st.ratings.rows.len(), 1, "only the valid rating should remain");
+        assert_eq!(st.ratings.rows[0].field, "Output current");
+        assert!(
+            matches!(reqs.as_slice(), [Request::Call { entry, dry_run: true, .. }] if entry == "library.draft_part"),
+            "valid temperature rating must still be drafted: {reqs:?}"
         );
         Ok(())
     }

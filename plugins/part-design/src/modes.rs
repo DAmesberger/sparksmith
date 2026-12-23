@@ -553,14 +553,13 @@ pub fn modeled(
 }
 
 /// The chunk's reading held to the pin table's page and to the chunk's
-/// pins: refused back to the model, or written.
+/// pins: refused back to the model, or written. Pre-tokenizes each pin-table
+/// page ONCE per step so large 32-row chunks over 13+ page MCU tables stay well
+/// inside the WASM work limit.
 fn judged(state: &mut State, page: &str) -> Vec<Request> {
-    // Each row's page of the table, while its text is in hand: a row the
-    // model gets wrong goes to the person, cited on its page too.
     let pages = crate::rules::sections(page);
-    for row in &mut state.modes.rows {
-        row.page = printed_page(&pages, &row.printed);
-    }
+    let mut page_index = PageWordsIndex::from_sections(&pages, page);
+    let reset_words: Vec<Vec<String>> = state.modes.reset.iter().map(|p| words(p)).collect();
     // A pin outside the chunk is another chunk's: dropped, with one word
     // to the model should it be asked again, never a refusal of the rest.
     let (from, to) = span(state);
@@ -586,25 +585,27 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
             default: s.default.clone(),
         })
         .collect();
-    match judge(
-        page,
-        &state.modes.reset,
+    match judge_indexed(
+        &mut page_index,
+        &reset_words,
         &state.pages.pin_pages_words(),
         &read,
     ) {
-        Err(why) => match ignored {
-            Some(ignored) => again(state, format!("{ignored} {why}")),
-            None => again(state, why),
-        },
+        Err(why) => {
+            for row in &mut state.modes.rows {
+                row.page = page_index.find_page_for_phrase(&row.printed);
+            }
+            match ignored {
+                Some(ignored) => again(state, format!("{ignored} {why}")),
+                None => again(state, why),
+            }
+        }
         Ok(rows) if rows.is_empty() => {
             // These rows state no default: nothing to write.
             state.modes.rows.clear();
             advance(state)
         }
-        Ok(mut rows) => {
-            for row in &mut rows {
-                row.page = printed_page(&pages, &row.printed);
-            }
+        Ok(rows) => {
             let unnamed: Vec<String> = rows
                 .iter()
                 .filter(|r| r.by == "model" && r.default.is_empty())
@@ -728,9 +729,22 @@ fn advance(state: &mut State) -> Vec<Request> {
 /// The rules over the model's rows: each printed state on the page as
 /// whole words; a reset phrase is no default, by the map; a pin named
 /// twice, or a function given for words that name none, is refused.
+#[cfg(test)]
 fn judge(
     page: &str,
     reset: &[String],
+    pin_pages: &str,
+    read: &[Read],
+) -> Result<Vec<Stated>, String> {
+    let pages = crate::rules::sections(page);
+    let mut index = PageWordsIndex::from_sections(&pages, page);
+    let reset_words: Vec<Vec<String>> = reset.iter().map(|p| words(p)).collect();
+    judge_indexed(&mut index, &reset_words, pin_pages, read)
+}
+
+fn judge_indexed(
+    index: &mut PageWordsIndex<'_>,
+    reset_words: &[Vec<String>],
     pin_pages: &str,
     read: &[Read],
 ) -> Result<Vec<Stated>, String> {
@@ -742,12 +756,21 @@ fn judge(
         if rows.iter().any(|r| r.number == number) {
             return Err(format!("Pin {number} is given twice. Give each pin once."));
         }
-        if printed.is_empty() || !stated(page, printed) {
+        let printed_words = words(printed);
+        let found_page = if printed.is_empty() || printed_words.is_empty() {
+            None
+        } else {
+            index.find_words(&printed_words)
+        };
+        let Some(page_num) = found_page else {
             missing.push(format!("pin {number}'s {printed}"));
             continue;
-        }
+        };
         let default = row.default.trim();
-        let (default, by) = if reset.iter().any(|phrase| same(phrase, printed)) {
+        let (default, by) = if reset_words
+            .iter()
+            .any(|phrase| !phrase.is_empty() && phrase.as_slice() == printed_words.as_slice())
+        {
             // A state at reset: the pin has no default, whatever was named.
             (String::new(), "rule:reset-state-map")
         } else if default.is_empty() {
@@ -756,7 +779,7 @@ fn judge(
             // the reset map knows, so it is the person's to confirm
             // ([`judged`]).
             (String::new(), "model")
-        } else if same(default, printed) {
+        } else if words(default) == printed_words {
             (default.to_string(), "rule:printed-label")
         } else {
             (default.to_string(), "model")
@@ -767,7 +790,7 @@ fn judge(
             default,
             by: by.to_string(),
             read: String::new(),
-            page: 0,
+            page: page_num,
         });
     }
     if missing.is_empty() {
@@ -1060,6 +1083,91 @@ pub(crate) fn words_footnote_stripped(text: &str) -> Vec<String> {
     out
 }
 
+/// Pre-tokenized word cache for one page, lazily computing the footnote/overbar
+/// normalized token stream at most once per page.
+pub(crate) struct PageWords<'a> {
+    raw: &'a str,
+    exact: Vec<String>,
+    stripped: Option<Vec<String>>,
+}
+
+impl<'a> PageWords<'a> {
+    pub(crate) fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            exact: words(raw),
+            stripped: None,
+        }
+    }
+
+    pub(crate) fn contains_words(&mut self, phrase_words: &[String]) -> bool {
+        if phrase_words.is_empty() {
+            return false;
+        }
+        if self
+            .exact
+            .windows(phrase_words.len())
+            .any(|w| w == phrase_words)
+        {
+            return true;
+        }
+        let stripped = self
+            .stripped
+            .get_or_insert_with(|| words_footnote_stripped(self.raw));
+        stripped.windows(phrase_words.len()).any(|w| w == phrase_words)
+    }
+
+    pub(crate) fn contains_phrase(&mut self, phrase: &str) -> bool {
+        let phrase_words = words(phrase);
+        self.contains_words(&phrase_words)
+    }
+}
+
+/// Pre-tokenized word index across all pin-table page sections so each page is
+/// tokenized at most once per step (O(pages + rows) instead of O(pages * rows)).
+pub(crate) struct PageWordsIndex<'a> {
+    entries: Vec<(u32, PageWords<'a>)>,
+}
+
+impl<'a> PageWordsIndex<'a> {
+    pub(crate) fn from_sections(pages: &'a BTreeMap<u32, String>, full_text: &'a str) -> Self {
+        let entries = if pages.is_empty() {
+            vec![(0, PageWords::new(full_text))]
+        } else {
+            pages
+                .iter()
+                .map(|(&n, text)| (n, PageWords::new(text)))
+                .collect()
+        };
+        Self { entries }
+    }
+
+    /// Find the first page containing `phrase_words` (checking exact words across
+    /// all pages first, then footnote-stripped words), returning `Some(page)`
+    /// (`0` when unsectioned) or `None` if absent everywhere.
+    pub(crate) fn find_words(&mut self, phrase_words: &[String]) -> Option<u32> {
+        if phrase_words.is_empty() {
+            return None;
+        }
+        for (page, pw) in &self.entries {
+            if pw.exact.windows(phrase_words.len()).any(|w| w == phrase_words) {
+                return Some(*page);
+            }
+        }
+        for (page, pw) in &mut self.entries {
+            if pw.contains_words(phrase_words) {
+                return Some(*page);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn find_page_for_phrase(&mut self, phrase: &str) -> u32 {
+        let phrase_words = words(phrase);
+        self.find_words(&phrase_words).unwrap_or(0)
+    }
+}
+
 /// Whether `phrase` is printed in `page` as whole words, in order.
 /// Matches exact printed words first, then allows page-side trailing footnote
 /// markers (`VDD(1)` -> `VDD`, `PC14-OSC32_IN(5)` -> `PC14-OSC32_IN`,
@@ -1093,6 +1201,7 @@ fn capital(text: &str) -> String {
 }
 
 /// Whether two phrases are the same words, whatever the case.
+#[cfg(test)]
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (words(a), words(b));
     !a.is_empty() && a == b
@@ -1107,6 +1216,7 @@ fn question(state: &State) -> String {
 
 /// The pin table's page, with what it prints for a pin.
 /// The first page of `pages` that prints `printed`; 0 when none does.
+#[cfg(test)]
 fn printed_page(pages: &BTreeMap<u32, String>, printed: &str) -> u32 {
     let printed = printed.trim();
     if printed.is_empty() {
@@ -1852,5 +1962,59 @@ mod tests {
         let bmp = "T = \u{201C}K\u{201D} or \u{2018}E\u{2019}";
         assert!(stated(bmp, "K"));
         assert!(stated(bmp, "E"));
+    }
+
+    #[test]
+    fn rc3_b4_judged_32_defaults_over_13_pages_pretokenizes_once() -> Result<(), String> {
+        // Simulates STM32F405RGT6 (0166): 13-page pin table (~50 KB) with 32 defaults in one chunk.
+        let mut big_text = String::new();
+        for p in 49u32..=61u32 {
+            big_text.push_str(&format!("=== page {p} ===\nPin  Name  Type  I/O  Notes\n"));
+            for row in 1u32..=5u32 {
+                let idx = (p - 49) * 5 + row;
+                big_text.push_str(&format!(
+                    "{idx} PA{idx} I/O FT Alternate function TIM{row}_CH1 SPI1_SCK USART2_TX I2C1_SDA ADC123_IN{row}\n"
+                ));
+            }
+            for filler in 0..40 {
+                big_text.push_str(&format!(
+                    "Table note {filler}: GPIO alternate function mapping and electrical characteristics for STM32F405xx.\n"
+                ));
+            }
+        }
+        let mut st = crate::tests::started("STMicroelectronics STM32F405RGT6")?;
+        st.terminals = 64;
+        st.pages.pin_table = 49;
+        st.pages.pin_table_last = 61;
+        st.modes.from = 1;
+        st.modes.per = 40;
+        st.modes.pins = (1u32..=40u32)
+            .map(|n| crate::pins::Pin {
+                at: n,
+                row: crate::pins::row_key(&n.to_string()),
+                name: format!("PA{n}"),
+                functions: vec![format!("PA{n}")],
+                default: None,
+            })
+            .collect();
+        st.modes.rows = (1u32..=32u32)
+            .map(|n| Stated {
+                number: n.to_string(),
+                printed: format!("PA{n}"),
+                default: format!("PA{n}"),
+                by: String::new(),
+                read: String::new(),
+                page: 0,
+            })
+            .collect();
+        let reqs = super::judged(&mut st, &big_text);
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
+            "32 valid defaults across 13 pages must judge cleanly and advance to mode-edit: {reqs:?}"
+        );
+        assert_eq!(st.modes.rows.len(), 32);
+        assert_eq!(st.modes.rows[0].page, 49);
+        assert_eq!(st.modes.rows[31].page, 55);
+        Ok(())
     }
 }

@@ -1624,60 +1624,83 @@ fn page_has_ordering_heading_extended(words: &[String]) -> bool {
     })
 }
 
-/// Whether `page` carries an ordering-information / ordering-scheme context
-/// (heading or table schema plus scheme-definition attributes), preventing
-/// random words from unrelated prose pages from ever being pieced together.
-fn page_has_ordering_scheme(page: &PageTokens) -> bool {
+/// Whether a raw page line looks like an ordering-scheme code-and-meaning row
+/// (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `G: Richtek Green Policy Compliant`,
+/// `C = 48 pins`, `STM32 = ARM-based 32-bit microcontroller`), excluding
+/// ordinary prose headings/bullets like `Package: SOT23` or `Weight: 0.008 g`.
+fn is_code_meaning_line(line: &str) -> bool {
+    let norm = normalize_hyphens(line);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sep_pos = trimmed
+        .find('=')
+        .or_else(|| trimmed.find(':'));
+    let Some(pos) = sep_pos else {
+        return false;
+    };
+    let lhs = trimmed[..pos].trim();
+    let rhs = trimmed[pos + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return false;
+    }
+    // Code LHS must be a short uppercase/digit scheme token (e.g. `J5`, `33`,
+    // `G`, `RT9080`, `C`, `6`, `072`, `STM32`), never a title-case prose label
+    // like `Package`, `Weight`, `Terminals`, `Note`, `Document`.
+    if !(1..=12).contains(&lhs.len()) || lhs.contains(char::is_whitespace) {
+        return false;
+    }
+    if !lhs.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/')) {
+        return false;
+    }
+    if !lhs.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let lower_lhs = lhs.to_ascii_lowercase();
+    if matches!(
+        lower_lhs.as_str(),
+        "note" | "notes" | "page" | "rev" | "date" | "case" | "issue" | "scale" | "pin" | "pins" | "url" | "http" | "https"
+    ) {
+        return false;
+    }
+    rhs.chars().any(char::is_alphabetic)
+}
+
+/// Whether `page` carries a genuine ordering-scheme or Part-Number + Option
+/// combiner context (NOT merely a table of complete orderable part numbers).
+fn page_has_ordering_scheme(page: &PageTokens, raw: &str) -> bool {
     let has_table = page.lines.iter().any(|l| l.schema.is_some());
     let has_context = has_table || page_has_ordering_heading_extended(&page.words);
     if !has_context {
         return false;
     }
-    let mut cues: Vec<&str> = Vec::new();
-    let mut has_scheme_cue = false;
-    for w in &page.words {
-        let s = w.as_str();
-        let is_scheme_cue = matches!(
-            s,
-            "scheme"
-                | "option"
-                | "options"
-                | "temperature"
-                | "temp"
-                | "voltage"
-                | "flash"
-                | "memory"
-                | "family"
-                | "subfamily"
-                | "plating"
-                | "rohs"
-                | "green"
-                | "suffix"
-                | "prefix"
-                | "combine"
-                | "grade"
-                | "example"
-                | "legend"
-                | "code"
-        );
-        if (is_scheme_cue
-            || matches!(
-                s,
-                "package" | "pin" | "pins" | "packing" | "packaging" | "tape" | "reel" | "tube"
-                    | "tray" | "marking"
-            ))
-            && !cues.contains(&s)
-        {
-            if is_scheme_cue {
-                has_scheme_cue = true;
-            }
-            cues.push(s);
-            if has_scheme_cue && cues.len() >= 2 {
-                return true;
-            }
-        }
+    let norm = collapse_norm(raw);
+    const SCHEME_PHRASES: &[&str] = &[
+        "ordering scheme",
+        "ordering information scheme",
+        "part numbering",
+        "numbering system",
+        "order code structure",
+        "ordering key",
+        "combine with the desired option",
+        "option column",
+        "part number structure",
+        "device nomenclature",
+    ];
+    if SCHEME_PHRASES.iter().any(|p| norm.contains(p)) {
+        return true;
     }
-    false
+    // Part Number + Option combiner table (e.g. Broadcom 6N138 p. 3).
+    if page.words.iter().any(|w| matches!(w.as_str(), "option" | "options"))
+        && (norm.contains("part number") || norm.contains("device"))
+    {
+        return true;
+    }
+    // Richtek / TI / STM32 ordering key with >= 2 uppercase code-and-meaning
+    // definition rows (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `G: Green...`).
+    let code_rows = raw.lines().filter(|l| is_code_meaning_line(l)).count();
+    code_rows >= 2
 }
 
 /// Extract the raw text belonging strictly to `target_page` from `=== page N ===`
@@ -1723,15 +1746,60 @@ fn collapse_norm(s: &str) -> String {
     out
 }
 
-/// Whether `quote` appears verbatim (modulo Unicode hyphen & whitespace
-/// normalization) on `page_raw`.
-fn quote_verbatim_on_page(page_raw: &str, quote: &str) -> bool {
-    let q = collapse_norm(quote);
-    !q.is_empty() && collapse_norm(page_raw).contains(&q)
+fn is_quote_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
-/// Whether `seg_text` appears as a printed code token inside `quote` (never as
-/// an arbitrary substring buried inside a prose word like `"C"` in `"Commercial"`).
+/// Whether `quote` appears verbatim (modulo Unicode hyphen & whitespace
+/// normalization) on `page_raw` with strict word/identifier boundaries on BOTH
+/// sides so partial substrings like `"LM393N"` inside `"LM393NG"` or
+/// `"BSS138-7"` / `"-7"` inside `"BSS138-7-F"` never match.
+fn quote_verbatim_on_page(page_raw: &str, quote: &str) -> bool {
+    let q = collapse_norm(quote);
+    if q.is_empty() {
+        return false;
+    }
+    let hay = collapse_norm(page_raw);
+    let q_starts_ident = q.chars().next().is_some_and(is_quote_ident_char);
+    let q_ends_ident = q.chars().next_back().is_some_and(is_quote_ident_char);
+    let mut offset = 0usize;
+    while let Some(rel) = hay[offset..].find(&q) {
+        let start = offset + rel;
+        let end = start + q.len();
+        let left_ok = !q_starts_ident
+            || hay[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_quote_ident_char(c));
+        let right_ok = !q_ends_ident
+            || hay[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_quote_ident_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + q.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Whether the suffix after `<base>-` in a scheme template token (e.g.
+/// `RT9080-xxGJ5` or `RT9080-`) is a scheme placeholder rather than a complete
+/// orderable variant suffix (like `-7-F` in `BSS138-7-F`).
+fn is_scheme_template_suffix(suffix: &str) -> bool {
+    suffix.is_empty()
+        || suffix.contains("xx")
+        || suffix.contains("yy")
+        || suffix.contains("zz")
+        || suffix.contains("nn")
+        || suffix.contains('?')
+        || suffix.contains('*')
+}
+
+/// Whether `seg_text` appears as a whole printed code token inside `quote`
+/// (never as a substring of prose or sliced out of a complete hyphenated order
+/// code like `"BSS138-7-F"`).
 fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
     let seg = normalize_hyphens(seg_text.trim()).to_lowercase();
     if seg.is_empty() {
@@ -1767,9 +1835,75 @@ fn segment_token_in_quote(seg_text: &str, quote: &str) -> bool {
         if tok == seg {
             return true;
         }
-        if !seg.contains('-') && tok.split('-').any(|sub| !sub.is_empty() && sub == seg) {
+        // Option-column entry like `-000E (RoHS)` when segment is `000E`.
+        if !seg.starts_with('-')
+            && let Some(rest) = tok.strip_prefix('-')
+            && rest == seg
+        {
             return true;
         }
+        // Base family prefix in a scheme template like `RT9080-xxGJ5` or `RT9080-`.
+        if !seg.contains('-')
+            && let Some(rest) = tok.strip_prefix(&seg)
+            && let Some(after_dash) = rest.strip_prefix('-')
+            && is_scheme_template_suffix(after_dash)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that a non-separator segment's `quote` comes from a genuine
+/// code-and-meaning row, an option-column row, or (for the leading base device
+/// segment only) a base part-number column/template — never an isolated page
+/// number (`"7"`) or an arbitrary complete-code table row.
+fn segment_quote_is_scheme_row(seg_text: &str, quote: &str, is_first_segment: bool) -> bool {
+    let seg = normalize_hyphens(seg_text.trim()).to_lowercase();
+    let norm = normalize_hyphens(quote);
+    let trimmed = norm.trim();
+    if seg.is_empty() || trimmed.is_empty() {
+        return false;
+    }
+    // 1. Explicit code-and-meaning row: `<seg> [= : – —] <meaning>`
+    //    (e.g. `J5: TSOT-23-5`, `33 : 3.3V`, `C = 48 pins`, `STM32 = ARM-based...`).
+    if let Some(pos) = trimmed.find('=').or_else(|| trimmed.find(':')) {
+        let lhs = trimmed[..pos].trim().to_lowercase();
+        let rhs = trimmed[pos + 1..].trim();
+        if !rhs.is_empty()
+            && rhs.chars().any(char::is_alphabetic)
+            && (lhs == seg
+                || lhs.strip_prefix('-') == Some(seg.as_str())
+                || lhs
+                    .split(['/', ',', ' '])
+                    .any(|t| !t.is_empty() && (t == seg || t.strip_prefix('-') == Some(seg.as_str()))))
+        {
+            return true;
+        }
+    }
+    // 2. Option/scheme row where the leading code token IS `seg` (or `-{seg}`)
+    //    followed by descriptive option/attribute words (e.g. `-000E no option`,
+    //    `-000E (RoHS)`, `T LQFP`, `6 Industrial -40 to 85`).
+    let mut toks = trimmed.split_whitespace();
+    if let Some(first) = toks.next() {
+        let first_low = first
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
+            .to_lowercase();
+        let rest: Vec<&str> = toks.collect();
+        let leads_with_seg = first_low == seg
+            || (!seg.starts_with('-') && first_low.strip_prefix('-') == Some(seg.as_str()));
+        if leads_with_seg
+            && !rest.is_empty()
+            && rest.iter().any(|w| w.chars().any(char::is_alphabetic))
+        {
+            return true;
+        }
+    }
+    // 3. Base device family segment (first non-separator segment only):
+    //    a standalone part-number column entry (`6N138`, `6N138 / 6N139`) or
+    //    scheme template (`RT9080-xxGJ5`, `RT9080-`).
+    if is_first_segment && seg.len() >= 2 && seg.chars().any(char::is_alphabetic) {
+        return segment_token_in_quote(seg_text, quote);
     }
     false
 }
@@ -1892,7 +2026,7 @@ pub fn check_early_ordering_admissibility(state: &State, text: &str) -> EarlyOrd
     if !number_decision(state, text, page).candidates.is_empty() {
         return EarlyOrderingCheck::Admissible;
     }
-    if page_has_ordering_scheme(page_tok) {
+    if page_has_ordering_scheme(page_tok, &raw) {
         return EarlyOrderingCheck::Admissible;
     }
     // A cited ordering/packaging table page (which may list sibling orderables
@@ -4424,10 +4558,11 @@ pub fn replied(
             let page = state.number_page;
             let lines = lines_of(&text.text, page);
             if state.ordering_scheme_page == 0
+                && let Some(raw_page) = page_raw_text(&text.text, page)
                 && pages_of(&text.text)
                     .iter()
                     .find(|p| p.page == page)
-                    .is_some_and(page_has_ordering_scheme)
+                    .is_some_and(|p| page_has_ordering_scheme(p, &raw_page))
             {
                 state.ordering_scheme_page = page;
             }
@@ -5110,6 +5245,7 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
     let mut evidence: Vec<Evidence> = Vec::new();
     let mut seg_labels: Vec<String> = Vec::new();
 
+    let mut non_sep_seen = 0usize;
     for seg in &scheme.segments {
         let seg_text = normalize_hyphens(seg.text.trim());
         let seg_page = if seg.page > 0 { seg.page } else { default_page };
@@ -5119,20 +5255,20 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 format!("cited ordering-scheme page {seg_page} was not read."),
             );
         };
-        if !page_has_ordering_scheme(page_tok) {
-            return reject(
-                state,
-                format!(
-                    "page {seg_page} does not contain an ordering-information or ordering-scheme section; cannot compose order codes from unrelated prose."
-                ),
-            );
-        }
         let Some(raw) = page_raw_text(text, seg_page) else {
             return reject(
                 state,
                 format!("cited ordering-scheme page {seg_page} has no text."),
             );
         };
+        if !page_has_ordering_scheme(page_tok, &raw) {
+            return reject(
+                state,
+                format!(
+                    "page {seg_page} lists complete order codes or prose rather than an ordering scheme; cannot compose an unlisted order code there."
+                ),
+            );
+        }
         if is_literal_separator(&seg_text) {
             if !seg.quote.trim().is_empty() {
                 if !quote_verbatim_on_page(&raw, &seg.quote) {
@@ -5164,6 +5300,8 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
             seg_labels.push(seg_text);
             continue;
         }
+        let is_first_seg = non_sep_seen == 0;
+        non_sep_seen += 1;
         let quote_trim = seg.quote.trim();
         if quote_trim.is_empty() {
             return reject(
@@ -5175,7 +5313,7 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
             return reject(
                 state,
                 format!(
-                    "segment \"{seg_text}\" quote \"{quote_trim}\" is not printed verbatim on page {seg_page}."
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" is not printed verbatim at word boundaries on page {seg_page}."
                 ),
             );
         }
@@ -5184,6 +5322,14 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 state,
                 format!(
                     "segment \"{seg_text}\" does not appear as a printed code token inside quote \"{quote_trim}\"."
+                ),
+            );
+        }
+        if !segment_quote_is_scheme_row(&seg_text, quote_trim, is_first_seg) {
+            return reject(
+                state,
+                format!(
+                    "segment \"{seg_text}\" quote \"{quote_trim}\" must come from a printed code-and-meaning row or option column."
                 ),
             );
         }
@@ -7470,6 +7616,108 @@ mod review_tests {
         )]));
         let _ = replied(&mut st3, "pub-verify-scheme", "blob:p1".into(), &r_view, None, false);
         assert_eq!(st3.mpn, "RT9080-33GJ5");
+        Ok(())
+    }
+
+    #[test]
+    fn rc3_a1_refuses_lm393n7_and_bss138_7_7_complete_code_tables_and_substrings()
+    -> Result<(), String> {
+        // 1. 2412 LM393 p. 7 (complete-code ordering table; prints LM393NG, never LM393N as a word):
+        //    LM393N + 7 = LM393N7 MUST be strictly refused!
+        let lm393_p7 = page_text(
+            7,
+            "LM393, LM393E, LM293\n7\nORDERING INFORMATION\n\
+             Device Operating Temperature Range Package Shipping\n\
+             LM393DG 0 °C to +70 °C SOIC-8 98 Units / Rail\n\
+             LM393NG 0 °C to +70 °C PDIP-8 50 Units / Rail\n",
+        );
+        let mut st_lm = crate::tests::started("onsemi LM393N7")?;
+        st_lm.pages.document = "lm393.pdf".into();
+        st_lm.pages.ordering = 7;
+        st_lm.code = "PDIP-8".into();
+        st_lm.terminals = 8;
+        st_lm.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Confirm part number".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+        let lm_payload = r#"{
+            "value": "LM393N7",
+            "scheme": {
+                "segments": [
+                    {"text": "LM393N", "quote": "LM393N", "page": 7},
+                    {"text": "7", "quote": "7", "page": 7}
+                ]
+            }
+        }"#;
+        let _ = answered_by(&mut st_lm, "pub-number", lm_payload, "agent");
+        let lm_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            lm393_p7.as_str(),
+        )]));
+        let lm_reqs = replied(&mut st_lm, "pub-verify-scheme", "blob:p7".into(), &lm_view, None, false);
+        assert!(
+            st_lm.mpn.is_empty() && lm_reqs.iter().any(|r| matches!(r, Request::Decide { .. })),
+            "made-up LM393N7 from complete-code table p.7 must be refused: mpn={} reqs={lm_reqs:?}",
+            st_lm.mpn
+        );
+
+        // 2. 1479 BSS138 p. 1 (complete-code ordering table; prints BSS138-7-F, BSS138-13-F):
+        //    BSS138-7 + -7 = BSS138-7-7 MUST be strictly refused!
+        let bss_p1 = page_text(
+            1,
+            "BSS138\nMechanical Data\nPackage: SOT23\nWeight: 0.008 grams\n\
+             Ordering Information (Note 4)\n\
+             Part Number Package Packing Qty. Carrier\n\
+             BSS138-7-F SOT23 (Standard) 3000 Tape & Reel\n\
+             BSS138-13-F SOT23 (Standard) 10000 Tape & Reel\n",
+        );
+        let mut st_bss = crate::tests::started("Diodes Incorporated BSS138-7-7")?;
+        st_bss.pages.document = "bss138.pdf".into();
+        st_bss.pages.ordering = 1;
+        st_bss.code = "SOT-23".into();
+        st_bss.terminals = 3;
+        st_bss.asking = Some(Decision {
+            id: "part/number".into(),
+            kind: KIND_NUMBER.into(),
+            question: "Confirm part number".into(),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Person,
+        });
+        let bss_payload = r#"{
+            "value": "BSS138-7-7",
+            "scheme": {
+                "segments": [
+                    {"text": "BSS138-7", "quote": "BSS138-7", "page": 1},
+                    {"text": "-7", "quote": "-7", "page": 1}
+                ]
+            }
+        }"#;
+        let _ = answered_by(&mut st_bss, "pub-number", bss_payload, "agent");
+        let bss_view = crate::json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            bss_p1.as_str(),
+        )]));
+        let bss_reqs = replied(&mut st_bss, "pub-verify-scheme", "blob:p1".into(), &bss_view, None, false);
+        assert!(
+            st_bss.mpn.is_empty() && bss_reqs.iter().any(|r| matches!(r, Request::Decide { .. })),
+            "made-up BSS138-7-7 from complete-code table p.1 must be refused: mpn={} reqs={bss_reqs:?}",
+            st_bss.mpn
+        );
+
+        // 3. Even on a true scheme page, a partial substring quote ("LM393N" inside "LM393NG")
+        //    and a bare non-meaning quote ("7") MUST be rejected by quote boundaries & row check!
+        assert!(!quote_verbatim_on_page("LM393NG PDIP-8", "LM393N"));
+        assert!(!quote_verbatim_on_page("BSS138-7-F SOT23", "BSS138-7"));
+        assert!(!quote_verbatim_on_page("BSS138-7-F SOT23", "-7"));
+        assert!(quote_verbatim_on_page("-000E no option 300 mil", "-000E no option 300 mil"));
+        assert!(!segment_quote_is_scheme_row("7", "7", false));
+        assert!(segment_quote_is_scheme_row("000E", "-000E no option 300 mil", false));
+        assert!(segment_quote_is_scheme_row("J5", "J5: TSOT-23-5", false));
         Ok(())
     }
 

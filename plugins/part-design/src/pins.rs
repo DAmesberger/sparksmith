@@ -2287,18 +2287,28 @@ pub(crate) fn verify_exposed_pad_on_package_pages(
 /// Record exact EP page citations and 2-terminal polarity/bidirectional evidence
 /// onto `state` after `not_on_page` succeeds against `text`.
 pub(crate) fn record_cite_evidence(state: &mut State, text: &str) {
+    let check_two_term = state.terminals == 2;
+    let has_ep = state.chunk_rows.iter().any(is_exposed_pad_row);
+    if !check_two_term && !has_ep {
+        return;
+    }
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
     let mut polarity_note = String::new();
     let mut ep_pages: Vec<(usize, u32)> = Vec::new();
     for (idx, row) in state.chunk_rows.iter().enumerate() {
+        if !check_two_term && !is_exposed_pad_row(row) {
+            continue;
+        }
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
         if !row_name_printed(state, row, page_text) {
-            if let Some(ev) = two_terminal_evidence(state, row, page_text) {
+            if check_two_term && let Some(ev) = two_terminal_evidence(state, row, page_text) {
                 if polarity_note.is_empty() {
                     polarity_note = ev.to_string();
                 }
-            } else if let Some(ep_page) = find_exposed_pad_page(state, row, &pages, text) {
+            } else if is_exposed_pad_row(row)
+                && let Some(ep_page) = find_exposed_pad_page(state, row, &pages, text)
+            {
                 ep_pages.push((idx, ep_page));
             }
         }
@@ -2313,6 +2323,20 @@ pub(crate) fn record_cite_evidence(state: &mut State, text: &str) {
     }
 }
 
+fn printed_cached<'a>(
+    cache: &mut BTreeMap<usize, crate::modes::PageWords<'a>>,
+    pt: &'a str,
+    phrase: &str,
+) -> bool {
+    if pt.is_empty() {
+        return false;
+    }
+    cache
+        .entry(pt.as_ptr() as usize)
+        .or_insert_with(|| crate::modes::PageWords::new(pt))
+        .contains_phrase(phrase)
+}
+
 /// Why the rows of a chunk are not as the page prints them: each name and
 /// type that is not on the pin table's page (or package page for an exposed
 /// pad, or explicit polarity/bidirectional evidence for a 2-terminal device).
@@ -2321,28 +2345,32 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     let mut missing = Vec::new();
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
+    let mut cache: BTreeMap<usize, crate::modes::PageWords<'_>> = BTreeMap::new();
     for row in &state.chunk_rows {
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        let name_ok = row_name_printed(state, row, page_text)
+        let name_ok = printed_cached(&mut cache, page_text, &row.name)
+            || row_name_printed(state, row, page_text)
             || two_terminal_evidence(state, row, page_text).is_some()
             || (is_exposed_pad_row(row) && find_exposed_pad_page(state, row, &pages, text).is_some())
             || (row.page.is_none()
                 && !pages.is_empty()
                 && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
+                && pin_pages.iter().any(|p| {
+                    pages.get(p).is_some_and(|t| {
+                        printed_cached(&mut cache, t, &row.name) || row_name_printed(state, row, t)
+                    })
+                }));
         if !name_ok {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
         }
         let type_ok = no_type(&row.code)
-            || printed(page_text, &row.code)
+            || printed_cached(&mut cache, page_text, &row.code)
             || (row.page.is_none()
                 && !pages.is_empty()
                 && pin_pages.len() > 1
                 && pin_pages
                     .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
+                    .any(|p| pages.get(p).is_some_and(|t| printed_cached(&mut cache, t, &row.code))));
         if !type_ok {
             missing.push(format!("pin {}'s type {}", row.number, row.code));
         }
@@ -3143,6 +3171,13 @@ fn chunk_edit(
                 number
             ));
         }
+        let raw_name = row.name.trim();
+        let clean_name = crate::modes::strip_trailing_footnote(raw_name);
+        if !clean_name.is_empty() && clean_name != raw_name {
+            return Err(format!(
+                "Pin {number} name \"{raw_name}\" includes a datasheet footnote marker; give the clean pin name \"{clean_name}\" without the footnote mark."
+            ));
+        }
         if let Some(page) = row.page {
             let in_pin_table = (state.pages.pin_table
                 ..=state.pages.pin_table_last.max(state.pages.pin_table))
@@ -3173,6 +3208,13 @@ fn chunk_edit(
             None
         };
         for function in &row.functions {
+            let raw_label = function.label.trim();
+            let clean_label = crate::modes::strip_trailing_footnote(raw_label);
+            if !clean_label.is_empty() && clean_label != raw_label {
+                return Err(format!(
+                    "Pin {number}, function \"{raw_label}\" includes a datasheet footnote marker; give the clean function label \"{clean_label}\" without the footnote mark."
+                ));
+            }
             let direction = function.direction.trim();
             if !DIRECTIONS.contains(&direction) {
                 return Err(format!(
@@ -7706,6 +7748,64 @@ mod nc_tests {
             None,
             "signed `Inputs A-` and `Inputs A+` must be accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rc3_b3_refuses_pin_name_and_function_with_trailing_footnote_marker() -> Result<(), String> {
+        let mut st = crate::tests::started("STMicroelectronics STM32F103C8T6")?;
+        st.code = "LQFP48".into();
+        st.terminals = 48;
+        st.pages.document = "stm32f103.pdf".into();
+        st.pages.pin_table = 28;
+        // 1. Submitting `PC14-OSC32_IN(5)` with the footnote mark MUST be refused with guidance.
+        let bad_chunk = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "3",
+                "name": "PC14-OSC32_IN(5)",
+                "type": "I/O",
+                "page": 28,
+                "functions": [{"label": "PC14-OSC32_IN", "direction": "bidirectional", "signal": "digital"}]
+            }]
+        }"#;
+        let err = edit_params(&st, bad_chunk)
+            .err()
+            .ok_or("pin name with trailing footnote (5) must be refused")?;
+        assert!(
+            err.contains("footnote") && err.contains("PC14-OSC32_IN"),
+            "refusal should guide author to clean PC14-OSC32_IN: {err}"
+        );
+        // 2. Submitting footnote mark on a function label MUST also be refused.
+        let bad_fn = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "3",
+                "name": "PC14-OSC32_IN",
+                "type": "I/O",
+                "page": 28,
+                "functions": [{"label": "PC14-OSC32_IN(5)", "direction": "bidirectional", "signal": "digital"}]
+            }]
+        }"#;
+        let fn_err = edit_params(&st, bad_fn)
+            .err()
+            .ok_or("function label with trailing footnote (5) must be refused")?;
+        assert!(fn_err.contains("footnote") && fn_err.contains("PC14-OSC32_IN"), "{fn_err}");
+        // 3. Clean `PC14-OSC32_IN` parses cleanly AND matches page text printing `PC14-OSC32_IN(5)`.
+        let ok_chunk = r#"{
+            "peripherals": [],
+            "pins": [{
+                "number": "3",
+                "name": "PC14-OSC32_IN",
+                "type": "I/O",
+                "page": 28,
+                "functions": [{"label": "PC14-OSC32_IN", "direction": "bidirectional", "signal": "digital"}]
+            }]
+        }"#;
+        let edited = edit_params(&st, ok_chunk)?;
+        st.chunk_rows = edited.seen;
+        let p28 = "=== page 28 ===\nPin  Name  Type\n3  PC14-OSC32_IN(5)  I/O\n";
+        assert_eq!(not_on_page(&st, p28), None, "clean PC14-OSC32_IN must match printed PC14-OSC32_IN(5)");
         Ok(())
     }
 }

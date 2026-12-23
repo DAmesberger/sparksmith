@@ -680,6 +680,11 @@ impl ExternalDriver {
             .map_err(|failure| failure.to_string())?;
         self.attach_session_resources(desk);
 
+        // Snapshot pre-step state so a recoverable WASM work-limit/fuel
+        // exhaustion leaves the run intact and retryable instead of killing it.
+        let saved_run = self.run.clone();
+        let saved_state = self.state.clone();
+
         // Apply the validated answer to run state.
         let event = match prepared {
             ValidatedSubmit::Model {
@@ -755,6 +760,17 @@ impl ExternalDriver {
             self.fail(why);
         } else {
             self.advance_with_module(&module, desk, &narrowed);
+        }
+        if let StepOutcome::Failed { error, .. } = &self.state.outcome
+            && is_recoverable_limit_error(error)
+        {
+            let err = error.clone();
+            self.run = saved_run;
+            self.state = saved_state;
+            self.close_turn(desk, &narrowed);
+            return Err(format!(
+                "{err} (run state preserved; retry this step with a smaller answer or batch)"
+            ));
         }
         self.close_turn(desk, &narrowed);
         self.snapshot_working_pinouts(desk);
@@ -1856,6 +1872,11 @@ enum ValidatedSubmit {
     },
 }
 
+fn is_recoverable_limit_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("work limit") || lower.contains("out of fuel") || lower.contains("fuel limit")
+}
+
 fn normalize_external_actor(raw: Option<&str>) -> Result<String, String> {
     match raw.map(str::trim) {
         None | Some("") | Some("agent") => Ok("agent".into()),
@@ -2310,7 +2331,16 @@ fn sha256_path(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod actor_tests {
-    use super::normalize_external_actor;
+    use super::{is_recoverable_limit_error, normalize_external_actor};
+
+    #[test]
+    fn rc3_recoverable_limit_error_detects_work_limit_and_fuel() {
+        assert!(is_recoverable_limit_error(
+            "The generator did not finish within its work limit."
+        ));
+        assert!(is_recoverable_limit_error("wasm trapped: out of fuel"));
+        assert!(!is_recoverable_limit_error("malformed request"));
+    }
 
     #[test]
     fn d3_external_driver_actor_defaults_to_agent_and_rejects_unknown() {
