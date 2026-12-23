@@ -233,7 +233,7 @@ declare_findings! {
     FootprintMaskOpeningEmpty => ("footprint.mask_opening_empty", Error, Some(Stage::Publish), "Empty solder mask opening"),
     FootprintMaskWindowShape => ("footprint.mask_window_shape", Error, Some(Stage::Publish), "Mask window shape"),
     FootprintPasteWindow => ("footprint.paste_window", Error, Some(Stage::Publish), "Paste window"),
-    FootprintPasteWindowOutsidePad => ("footprint.paste_window_outside_pad", Error, Some(Stage::Publish), "Paste window outside pad"),
+    FootprintPasteWindowOutsidePad => ("footprint.paste_window_outside_pad", Warning, None, "Paste window outside pad"),
     FootprintPasteWindowShape => ("footprint.paste_window_shape", Error, Some(Stage::Publish), "Paste window shape"),
     FootprintPolarityMarkerUnknown => ("footprint.polarity_marker_unknown", Error, Some(Stage::Publish), "Polarity marker unknown"),
     FootprintPolarityMissing => ("footprint.polarity_missing", Warning, None, "No pin-1 marking"),

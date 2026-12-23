@@ -762,14 +762,108 @@ fn page_rotation_degrees(doc: &pdf_extract::Document, page_id: pdf_extract::Obje
     0
 }
 
+fn resolve_pdf_name<'a>(
+    obj: Option<&'a pdf_extract::Object>,
+    indirect_names: &'a BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
+) -> Option<&'a [u8]> {
+    match obj? {
+        pdf_extract::Object::Name(name) => Some(name.as_slice()),
+        pdf_extract::Object::Reference(id) => indirect_names.get(id).map(Vec::as_slice),
+        _ => None,
+    }
+}
+
+fn sanitize_pdf_dict(
+    dict: &mut pdf_extract::Dictionary,
+    indirect_names: &BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    let subtype = resolve_pdf_name(dict.get(b"Subtype").ok(), indirect_names);
+    if subtype == Some(b"Type0") {
+        if let Some(enc) = resolve_pdf_name(dict.get(b"Encoding").ok(), indirect_names)
+            && enc != b"Identity-H"
+            && enc != b"Identity-V"
+        {
+            let replacement = if enc.ends_with(b"-V") {
+                b"Identity-V".to_vec()
+            } else {
+                b"Identity-H".to_vec()
+            };
+            dict.set("Encoding", pdf_extract::Object::Name(replacement));
+        }
+        if let Some(to_unicode) = resolve_pdf_name(dict.get(b"ToUnicode").ok(), indirect_names)
+            && to_unicode != b"Identity-H"
+        {
+            dict.remove(b"ToUnicode");
+        }
+    } else if subtype == Some(b"Type1")
+        && let Some(base_font) = resolve_pdf_name(dict.get(b"BaseFont").ok(), indirect_names)
+        && (base_font == b"ZapfDingbats" || base_font.ends_with(b"+ZapfDingbats"))
+        && dict.has(b"Encoding")
+    {
+        dict.remove(b"Encoding");
+    }
+
+    for (_, value) in dict.iter_mut() {
+        sanitize_pdf_object(value, indirect_names, depth + 1);
+    }
+}
+
+fn sanitize_pdf_object(
+    obj: &mut pdf_extract::Object,
+    indirect_names: &BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    match obj {
+        pdf_extract::Object::Dictionary(dict) => sanitize_pdf_dict(dict, indirect_names, depth),
+        pdf_extract::Object::Array(items) => {
+            for item in items {
+                sanitize_pdf_object(item, indirect_names, depth + 1);
+            }
+        }
+        pdf_extract::Object::Stream(stream) => {
+            sanitize_pdf_dict(&mut stream.dict, indirect_names, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+/// Sanitize font dictionaries in `doc` to prevent known `pdf-extract 0.12`
+/// panics:
+/// - `Type0` fonts with non-Identity `/Encoding` names (e.g. `UniGB-UCS2-H`,
+///   `GBK-EUC-H`) or non-`Identity-H` `/ToUnicode` names.
+/// - `Type1` `ZapfDingbats` fonts carrying an `/Encoding` override (which
+///   causes `pdf-extract` to look up dingbat glyph names in `glyphnames`
+///   instead of `zapfglyphnames` and panic).
+fn sanitize_pdf_fonts(doc: &mut pdf_extract::Document) {
+    let indirect_names: BTreeMap<pdf_extract::ObjectId, Vec<u8>> = doc
+        .objects
+        .iter()
+        .filter_map(|(&id, obj)| match obj {
+            pdf_extract::Object::Name(name) => Some((id, name.clone())),
+            _ => None,
+        })
+        .collect();
+    for obj in doc.objects.values_mut() {
+        sanitize_pdf_object(obj, &indirect_names, 0);
+    }
+}
+
 fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
-    let doc = catch_pdf_panic("loading PDF", || {
+    let mut doc = catch_pdf_panic("loading PDF", || {
         let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|e| e.to_string())?;
         if doc.is_encrypted() {
             doc.decrypt("").map_err(|e| e.to_string())?;
         }
         Ok(doc)
     })?;
+    sanitize_pdf_fonts(&mut doc);
     let page_entries: Vec<(u32, pdf_extract::ObjectId)> = catch_pdf_panic("listing pages", || {
         Ok(doc.get_pages().into_iter().collect())
     })?;
@@ -796,10 +890,21 @@ fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, S
                 pages.push(text);
             }
             Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
+                let fallback = catch_pdf_panic(&format!("page {page_num} lopdf fallback"), || {
+                    doc.extract_text(&[page_num]).map_err(|e| e.to_string())
+                });
+                match fallback {
+                    Ok(text) if !text.trim().is_empty() => {
+                        any_ok = true;
+                        pages.push(text);
+                    }
+                    _ => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        pages.push(String::new());
+                    }
                 }
-                pages.push(String::new());
             }
         }
     }
@@ -2719,6 +2824,288 @@ ET";
             matches!(&panicked, Err(msg) if msg.contains("page 3") && msg.contains("simulated pdf-extract panic")),
             "expected clean Err from panicking extractor, got {panicked:?}"
         );
+    }
+
+    #[test]
+    fn type0_cjk_encoding_font_sanitizes_and_extracts_ascii_without_panic() -> Result<()> {
+        use pdf_extract::{Dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+
+        let fd_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"FontDescriptor".to_vec())),
+            ("FontName", Object::Name(b"SimSun".to_vec())),
+            ("Flags", Object::Integer(4)),
+            (
+                "FontBBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(-141),
+                    Object::Integer(1000),
+                    Object::Integer(859),
+                ]),
+            ),
+            ("ItalicAngle", Object::Integer(0)),
+            ("Ascent", Object::Integer(859)),
+            ("Descent", Object::Integer(-141)),
+            ("CapHeight", Object::Integer(683)),
+            ("StemV", Object::Integer(0)),
+        ])));
+
+        let cid_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
+            ("BaseFont", Object::Name(b"SimSun".to_vec())),
+            (
+                "CIDSystemInfo",
+                Object::Dictionary(Dictionary::from_iter([
+                    ("Registry", Object::string_literal("Adobe")),
+                    ("Ordering", Object::string_literal("GB1")),
+                    ("Supplement", Object::Integer(2)),
+                ])),
+            ),
+            ("FontDescriptor", Object::Reference(fd_id)),
+            ("DW", Object::Integer(1000)),
+        ])));
+
+        let type0_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("BaseFont", Object::Name(b"SimSun".to_vec())),
+            ("Encoding", Object::Name(b"UniGB-UCS2-H".to_vec())),
+            ("ToUnicode", Object::Name(b"UniGB-UCS2-H".to_vec())),
+            (
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_font_id)]),
+            ),
+        ])));
+
+        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ])));
+
+        let content_bytes = b"BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (Pin 1 VDD 3.3V) Tj ET";
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
+
+        let resources = Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([
+                ("F1", Object::Reference(helv_id)),
+                ("F2", Object::Reference(type0_font_id)),
+            ])),
+        )]);
+
+        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+            ("Contents", Object::Reference(content_id)),
+            ("Resources", Object::Dictionary(resources)),
+        ])));
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ])));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)?;
+
+        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        assert!(
+            pages[0].contains("Pin 1 VDD 3.3V"),
+            "expected ASCII text extracted after Type0 font sanitization, got:\n{}",
+            pages[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zapfdingbats_with_differences_encoding_sanitizes_and_extracts_text_without_panic()
+    -> Result<()> {
+        use pdf_extract::{Dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+
+        let zapf_encoding_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Encoding".to_vec())),
+            (
+                "Differences",
+                Object::Array(vec![Object::Integer(128), Object::Name(b"a89".to_vec())]),
+            ),
+        ])));
+
+        let zapf_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"ZapfDingbats".to_vec())),
+            ("Encoding", Object::Reference(zapf_encoding_id)),
+        ])));
+
+        let subset_zapf_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"ABCDEF+ZapfDingbats".to_vec())),
+            ("Encoding", Object::Reference(zapf_encoding_id)),
+        ])));
+
+        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ])));
+
+        let content_bytes = b"BT /F2 10 Tf 72 740 Td (\\200) Tj /F3 10 Tf 90 740 Td (\\200) Tj ET BT /F1 10 Tf 72 700 Td (BAT60JFILM SOD-323) Tj ET";
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
+
+        let resources = Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([
+                ("F1", Object::Reference(helv_id)),
+                ("F2", Object::Reference(zapf_font_id)),
+                ("F3", Object::Reference(subset_zapf_font_id)),
+            ])),
+        )]);
+
+        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+            ("Contents", Object::Reference(content_id)),
+            ("Resources", Object::Dictionary(resources)),
+        ])));
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ])));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)?;
+
+        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        assert!(
+            pages[0].contains("BAT60JFILM SOD-323"),
+            "expected ASCII text extracted after ZapfDingbats font sanitization, got:\n{}",
+            pages[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lopdf_fallback_recovers_page_text_when_pdf_extract_panics() -> Result<()> {
+        use pdf_extract::{Dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+
+        // Type0 font intentionally missing /DescendantFonts: pdf-extract panics
+        // in PdfCIDFont::new, exercising the per-page lopdf fallback.
+        let broken_type0_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("BaseFont", Object::Name(b"BrokenCID".to_vec())),
+            ("Encoding", Object::Name(b"Identity-H".to_vec())),
+        ])));
+
+        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ])));
+
+        let content_bytes = b"BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (FALLBACK TEXT 4.7uF) Tj ET";
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
+
+        let resources = Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([
+                ("F1", Object::Reference(helv_id)),
+                ("F2", Object::Reference(broken_type0_id)),
+            ])),
+        )]);
+
+        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            ),
+            ("Contents", Object::Reference(content_id)),
+            ("Resources", Object::Dictionary(resources)),
+        ])));
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ])));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)?;
+
+        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        assert!(
+            pages[0].contains("FALLBACK TEXT 4.7uF"),
+            "expected lopdf fallback to recover ASCII text, got:\n{}",
+            pages[0]
+        );
+        Ok(())
     }
 
     #[test]

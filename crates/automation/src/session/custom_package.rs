@@ -29,12 +29,11 @@ use sparksmith_core::library::pad_table::{
     self, FootprintFromPads, HoleRow, MaskWindowSpec, PadMaskSpec, PadRow, PadTableReport, SlotRow,
 };
 use sparksmith_core::library::{
-    ApertureId, BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
+    BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
     FootprintDefinition, FootprintKeepout, KeepoutScope, MAX_FOOTPRINT_KEEPOUTS, MAX_LABEL,
-    MAX_NOTE, MAX_PADS, MAX_PASTE_WINDOWS, ModelPlacement, Outline, PackageDefinition,
-    PackageLead, PackageModel, PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule,
-    PasteWindow, Terminal, TerminalClass, TerminalMap, designator_prefix_valid, package_fit,
-    symbol_blocks,
+    MAX_NOTE, MAX_PADS, ModelPlacement, Outline, PackageDefinition, PackageLead, PackageModel,
+    PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule, Terminal, TerminalClass,
+    TerminalMap, designator_prefix_valid, package_fit, symbol_blocks,
 };
 use sparksmith_core::units::{Angle, Nm, PointNm};
 use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
@@ -97,15 +96,7 @@ pub struct CustomKeepoutSpec {
     pub forbid_pads: bool,
 }
 
-/// One explicit rectangular solder-paste stencil aperture in pad-local mm.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct PasteWindowSpec {
-    /// Aperture centre `[x_mm, y_mm]` in the pad frame.
-    pub at: [f64; 2],
-    /// Aperture size `[width_x_mm, height_y_mm]`.
-    pub size: [f64; 2],
-}
+pub use sparksmith_core::library::pad_table::PasteWindowSpec;
 
 /// One custom closed-polygon copper pad (for stepped thermal flanges, etc.).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -397,39 +388,10 @@ fn build_custom_pad(
     };
     let terminal = resolve_terminal(package, &row.number, row.terminal.as_deref())?;
 
-    if row.paste_windows.len() > MAX_PASTE_WINDOWS {
-        return Err(invalid(format!(
-            "custom pad {} has {} paste_windows (at most {MAX_PASTE_WINDOWS} allowed)",
-            row.number,
-            row.paste_windows.len()
-        )));
-    }
     let paste = if row.paste_windows.is_empty() {
         PasteRule::Inherit
     } else {
-        let mut windows = Vec::with_capacity(row.paste_windows.len());
-        for (idx, w) in row.paste_windows.iter().enumerate() {
-            if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
-                return Err(invalid(format!(
-                    "custom pad {} paste window {} needs finite centre and positive finite size",
-                    row.number,
-                    idx + 1
-                )));
-            }
-            let half_x = w.size[0] / 2.0;
-            let half_y = w.size[1] / 2.0;
-            let shape = ShapeNm::from_mm_rounded(&Shape::rect(
-                [w.at[0] - half_x, w.at[1] - half_y],
-                [w.at[0] + half_x, w.at[1] + half_y],
-            ))?;
-            let ap_id = u32::try_from(idx + 1)
-                .map_err(|_| invalid("paste window index overflow"))?;
-            windows.push(PasteWindow {
-                id: ApertureId(ap_id),
-                shape,
-            });
-        }
-        PasteRule::Windows(windows)
+        pad_table::resolve_pad_paste(&row.number, Some(&row.paste_windows))?
     };
 
     let pad_shape = PadShape::Custom { outline };
@@ -1518,6 +1480,7 @@ mod tests {
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
+            paste_windows: None,
         }
     }
 
@@ -1542,6 +1505,7 @@ mod tests {
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
+            paste_windows: None,
         }
     }
 

@@ -457,6 +457,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
     params.push(sparksmith_generator_sdk::marking::param());
     params.push(sparksmith_generator_sdk::marking::height_param());
     params.push(sparksmith_generator_sdk::marking::codes_param());
+    params.push(sparksmith_generator_sdk::marking::pin1_dot_diameter_param());
     let rule = |text: &str, fields: &[&str]| Rule {
         text: text.into(),
         fields: fields.iter().map(|f| (*f).into()).collect(),
@@ -733,6 +734,8 @@ struct Dims {
     thermal_via_count: i64,
     thermal_via_drill: i64,
     thermal_via_pitch: i64,
+    /// Optional explicit pin-1 dot diameter override (0: auto).
+    pin1_dot_diameter: i64,
 }
 
 /// How the package is built (the part file it uses).
@@ -881,6 +884,9 @@ fn dims(args: &Args<'_>, estimate_lands: bool) -> Result<Dims, Vec<Problem>> {
         thermal_via_count: args.int("thermal_via_count").map_err(one)?,
         thermal_via_drill: args.int("thermal_via_drill").map_err(one)?,
         thermal_via_pitch: args.int("thermal_via_pitch").map_err(one)?,
+        pin1_dot_diameter: args
+            .int(sparksmith_generator_sdk::marking::PIN1_DOT_DIAMETER_KEY)
+            .map_err(one)?,
     };
     let mut problems = Vec::new();
     let mut rule = |ok: bool, field: &str, text: String| {
@@ -1444,6 +1450,19 @@ fn dot_radius(short: i64) -> i64 {
     }
 }
 
+/// The pin-1 dot's radius, honouring an explicit `pin1_dot_diameter` override
+/// (> 0) clamped to fit cleanly inside the body (`short / 6`).
+fn dot_radius_for(short: i64, diameter_override: i64) -> i64 {
+    if diameter_override > 0 {
+        let max_r = div_round(short, 6).unwrap_or(0).max(1);
+        div_round(diameter_override, 2)
+            .unwrap_or(1)
+            .clamp(1, max_r)
+    } else {
+        dot_radius(short)
+    }
+}
+
 /// The leadframe (or an LGA's land) thickness under a body `height` tall.
 fn frame_of(height: i64, lga: bool) -> i64 {
     let frame = if lga { LGA_LAND_NM } else { FRAME_NM };
@@ -1470,7 +1489,7 @@ mod parts {
 /// a dimple marks the pin-1 corner.
 fn model(d: &Dims) -> v1::Model {
     let [bl, bw, bh] = d.body;
-    let radius = dot_radius(bl.min(bw));
+    let radius = dot_radius_for(bl.min(bw), d.pin1_dot_diameter);
     let mut values = v1::Params::new();
     let mut set = |name: &str, v: i64| {
         values.insert(name.into(), ParamValue::Int(v));
@@ -1561,6 +1580,9 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
     let top = courtyard.iter().map(|p| p[1]).max().unwrap_or(body.max[1]);
     let mut silk = land::silk_outline(&pads, body, d.mask_expansion);
     silk.push(land::silk_designator(body, top));
+    let silk_dot_r =
+        sparksmith_generator_sdk::marking::pin1_dot_radius(&args, PIN_ONE_DOT_RADIUS_NM)
+            .map_err(|p| vec![p])?;
     if pads.len() > 2
         && let Some(first) = pads.first()
     {
@@ -1573,10 +1595,10 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
                         - div_round(width, 2).unwrap_or(0)
                         - d.mask_expansion.max(0)
                         - land::SILK_PAD_CLEARANCE_NM
-                        - 2 * PIN_ONE_DOT_RADIUS_NM,
+                        - 2 * silk_dot_r,
                     first.at[1],
                 ],
-                radius_nm: PIN_ONE_DOT_RADIUS_NM,
+                radius_nm: silk_dot_r,
             },
             stroke_nm: 0,
             fill: Fill::Solid,

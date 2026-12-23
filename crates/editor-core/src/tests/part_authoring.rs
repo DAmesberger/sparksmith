@@ -91,6 +91,7 @@ fn pad_row(number: &str, at: [f64; 2], terminal: &str) -> PadRow {
         mask: None,
         mask_expansion_mm: None,
         mask_windows: None,
+        paste_windows: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn slot_row(number: &str, at: [f64; 2], terminal: &str) -> SlotRow {
         slot: pt([0.6, 1.6]),
         land: Some(crate::units::PointMm(pt([1.0, 2.0]))),
         plated: true,
+        mechanical: false,
         terminal: Some(terminal.into()),
     }
 }

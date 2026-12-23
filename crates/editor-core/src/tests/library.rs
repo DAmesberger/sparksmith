@@ -708,10 +708,11 @@ fn each_footprint_rule_blocks_publication() -> Result<()> {
                 drill_nm: nm(0.3),
             })
         }),
-        ("footprint.paste_window_outside_pad", |fp| {
+        ("footprint.paste_window_shape", |fp| {
+            // Completely detached from the 0.6 × 0.8 pad centred at (0, 0).
             fp.pads[0].paste = PasteRule::Windows(vec![PasteWindow {
                 id: ApertureId(1),
-                shape: shape_nm(Shape::rect([-0.2, -0.2], [0.4, 0.2])),
+                shape: shape_nm(Shape::rect([1.0, 1.0], [1.4, 1.4])),
             }])
         }),
         ("footprint.paste_window_shape", |fp| {
@@ -906,6 +907,49 @@ fn each_footprint_rule_blocks_publication() -> Result<()> {
         assert!(codes.iter().any(|c| c == code), "{code}: {codes:?}");
         refused(&mut engine, f.all(), code)?;
     }
+    Ok(())
+}
+
+#[test]
+fn over_pad_paste_window_warns_while_detached_blocks() -> Result<()> {
+    // An over-printed paste opening that still overlaps its pad is an advisory
+    // warning (`footprint.paste_window_outside_pad`) and does not block publish.
+    let mut engine = Engine::default();
+    let f = draft(&mut engine, &two("OverPaste"))?;
+    with(&mut engine, f.footprint, footprint_body, |fp| {
+        fp.pads[0].paste = PasteRule::Windows(vec![PasteWindow {
+            id: ApertureId(1),
+            shape: shape_nm(Shape::rect([-0.2, -0.2], [0.4, 0.2])),
+        }]);
+    })?;
+    let advisory = footprint_codes(&engine, &f, false)?;
+    let blocking = footprint_codes(&engine, &f, true)?;
+    assert!(
+        advisory.iter().any(|c| c == "footprint.paste_window_outside_pad"),
+        "expected non-blocking warning: advisory={advisory:?} blocking={blocking:?}"
+    );
+    assert!(
+        !blocking.iter().any(|c| c == "footprint.paste_window_outside_pad"),
+        "over-pad paste window must not block publish: {blocking:?}"
+    );
+    publish(&mut engine, f.all())?;
+
+    // A completely detached paste window (zero overlap with the pad) remains a
+    // blocking error (`footprint.paste_window_shape`).
+    let mut engine2 = Engine::default();
+    let f2 = draft(&mut engine2, &two("DetachedPaste"))?;
+    with(&mut engine2, f2.footprint, footprint_body, |fp| {
+        fp.pads[0].paste = PasteRule::Windows(vec![PasteWindow {
+            id: ApertureId(1),
+            shape: shape_nm(Shape::rect([1.0, 1.0], [1.4, 1.4])),
+        }]);
+    })?;
+    let blocking2 = footprint_codes(&engine2, &f2, true)?;
+    assert!(
+        blocking2.iter().any(|c| c == "footprint.paste_window_shape"),
+        "expected blocking shape error for detached paste window: {blocking2:?}"
+    );
+    refused(&mut engine2, f2.all(), "footprint.paste_window_shape")?;
     Ok(())
 }
 

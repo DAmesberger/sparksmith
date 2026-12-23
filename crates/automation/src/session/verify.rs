@@ -219,7 +219,18 @@ fn join(chars: &[char], a: &Number, b: &Number) -> Join {
     if !gap.is_empty() && gap.chars().all(|c| c == ' ' || c == '\t') {
         Join::Column
     } else if !gap.contains('\n') && RANGE_MARKS.contains(&gap.trim()) {
-        Join::Range
+        // An asymmetric dash with leading whitespace and no trailing whitespace
+        // (e.g. `0 -8`, `0 -12` on mechanical angle callouts or negative next
+        // columns) is not a length range.
+        let trimmed = gap.trim();
+        let asymmetric_dash = matches!(trimmed, "-" | "–" | "—")
+            && gap.starts_with(char::is_whitespace)
+            && !gap.ends_with(char::is_whitespace);
+        if asymmetric_dash {
+            Join::None
+        } else {
+            Join::Range
+        }
     } else {
         Join::None
     }
@@ -250,6 +261,149 @@ pub(super) struct Hit {
     pub(super) printed: String,
     pub(super) kind: MatchKind,
     pub(super) with_unit: bool,
+    pub(super) reference_bracketed: bool,
+}
+
+/// Immediate trailing text on the same line after `end` (skipping horizontal
+/// spaces/tabs only, never newlines).
+fn rest_after(chars: &[char], end: usize) -> String {
+    chars[end..]
+        .iter()
+        .skip_while(|c| **c == ' ' || **c == '\t')
+        .take(16)
+        .collect()
+}
+
+/// Whether `rest` begins with `unit` (case-insensitive, respecting an
+/// alphanumeric word boundary when `unit` ends with a letter or digit).
+fn matches_unit(rest: &str, unit: &str) -> bool {
+    let rest_lower = rest.to_lowercase();
+    let unit_lower = unit.to_lowercase();
+    if !rest_lower.starts_with(&unit_lower) {
+        return false;
+    }
+    if unit.chars().last().is_some_and(char::is_alphanumeric) {
+        let after = rest_lower[unit_lower.len()..].chars().next();
+        if after.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a leading unit token from `rest` if it names a known physical/
+/// electrical/angular unit, so incompatible units (such as `°`, `deg`, `%`,
+/// `mil`, `in`, `V`, `A`, `Hz`, `Ω`, `°C`, `pF`, `nF`, `µF`) are rejected
+/// when searching for a different unit (such as `"mm"`).
+fn leading_unit_token(rest: &str) -> Option<&str> {
+    for sym in ["°C", "°F", "°", "%", "Ω", "\u{2126}"] {
+        if rest.starts_with(sym) {
+            return Some(sym);
+        }
+    }
+    for prefix in ["µ", "μ"] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            let alpha_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+            if alpha_len > 0 {
+                let next = after[alpha_len..].chars().next();
+                if !next.is_some_and(char::is_alphanumeric) {
+                    let lower_suffix = after[..alpha_len].to_ascii_lowercase();
+                    if matches!(
+                        lower_suffix.as_str(),
+                        "f" | "a" | "v" | "s" | "m" | "h" | "w"
+                    ) {
+                        return Some(&rest[..prefix.len() + alpha_len]);
+                    }
+                }
+            }
+        }
+    }
+    let alpha_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if alpha_len == 0 {
+        return None;
+    }
+    let next = rest[alpha_len..].chars().next();
+    if next.is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let word = &rest[..alpha_len];
+    if matches!(word, "k" | "K" | "M" | "m" | "u")
+        && let Some(ohm) = rest[alpha_len..].chars().next()
+        && matches!(ohm, 'Ω' | '\u{2126}')
+    {
+        return Some(&rest[..alpha_len + ohm.len_utf8()]);
+    }
+    // Single-letter SI units stay case-sensitive so English articles like "a"
+    // never look like Amperes.
+    if matches!(word, "V" | "A") {
+        return Some(word);
+    }
+    let lower = word.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "deg"
+            | "mil"
+            | "mils"
+            | "in"
+            | "inch"
+            | "inches"
+            | "mm"
+            | "cm"
+            | "um"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "pf"
+            | "nf"
+            | "uf"
+            | "mf"
+            | "ma"
+            | "ua"
+            | "mv"
+            | "uv"
+            | "kv"
+            | "ohm"
+            | "ohms"
+    ) {
+        return Some(word);
+    }
+    None
+}
+
+/// Whether `chars[end..]` begins with a known unit incompatible with `unit`.
+fn has_incompatible_unit(chars: &[char], end: usize, unit: Option<&str>) -> bool {
+    let Some(want) = unit else {
+        return false;
+    };
+    let rest = rest_after(chars, end);
+    if matches_unit(&rest, want) {
+        return false;
+    }
+    leading_unit_token(&rest).is_some()
+}
+
+/// If `chars[begin..end]` is directly enclosed in matching reference
+/// parentheses `(...)` or brackets `[...]`, return the character index
+/// immediately past the closing bracket.
+fn bracket_span(chars: &[char], begin: usize, end: usize) -> Option<usize> {
+    let mut open = begin;
+    while open > 0 && matches!(chars[open - 1], ' ' | '\t') {
+        open -= 1;
+    }
+    if open == 0 {
+        return None;
+    }
+    let expected_close = match chars[open - 1] {
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    let mut close = end;
+    while close < chars.len() && matches!(chars[close], ' ' | '\t') {
+        close += 1;
+    }
+    (chars.get(close) == Some(&expected_close)).then_some(close + 1)
 }
 
 /// Each place `value` is printed in `text`: a number equal to it, or a
@@ -262,12 +416,13 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
     let found = numbers(&chars);
     let mut out = Vec::new();
     let hit = |begin: usize, end: usize, kind: MatchKind| {
-        let rest: String = chars[end..]
-            .iter()
-            .skip_while(|c| **c == ' ')
-            .take(16)
-            .collect();
-        let with_unit = unit.is_some_and(|u| rest.to_lowercase().starts_with(&u.to_lowercase()));
+        let after_bracket = bracket_span(&chars, begin, end);
+        let rest_inner = rest_after(&chars, end);
+        let rest_outer = after_bracket.map(|after| rest_after(&chars, after));
+        let with_unit = unit.is_some_and(|u| {
+            matches_unit(&rest_inner, u)
+                || rest_outer.as_deref().is_some_and(|r| matches_unit(r, u))
+        });
         let from = begin.saturating_sub(CONTEXT_CHARS);
         let to = (end + CONTEXT_CHARS).min(chars.len());
         let words: String = chars[from..to].iter().collect();
@@ -276,6 +431,7 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
             printed: chars[begin..end].iter().collect(),
             kind,
             with_unit,
+            reference_bracketed: after_bracket.is_some(),
         }
     };
     let mut k = 0;
@@ -299,8 +455,14 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
             && v[0] < v[2];
         let range = group.len() == 2 && joins == [Join::Range] && v[0] < v[1];
         if row || range {
+            let after_bracket = bracket_span(&chars, first.begin, last.end);
+            let incompatible = has_incompatible_unit(&chars, first.end, unit)
+                || has_incompatible_unit(&chars, last.end, unit)
+                || after_bracket.is_some_and(|after| has_incompatible_unit(&chars, after, unit));
             let nom = row.then_some(v[1]);
-            if let Some(kind) = within([v[0], v[group.len() - 1]], nom, value) {
+            if !incompatible
+                && let Some(kind) = within([v[0], v[group.len() - 1]], nom, value)
+            {
                 out.push(hit(first.begin, last.end, kind));
             }
         } else {
@@ -309,7 +471,13 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
                 let number = if negative { -n.value } else { n.value };
                 if equal(number, value) && out.len() < MAX_MATCHES {
                     let begin = if negative { n.begin - 1 } else { n.begin };
-                    out.push(hit(begin, n.end, MatchKind::Exact));
+                    let after_bracket = bracket_span(&chars, begin, n.end);
+                    let incompatible = has_incompatible_unit(&chars, n.end, unit)
+                        || after_bracket
+                            .is_some_and(|after| has_incompatible_unit(&chars, after, unit));
+                    if !incompatible {
+                        out.push(hit(begin, n.end, MatchKind::Exact));
+                    }
                 }
             }
         }
@@ -318,24 +486,38 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
     out
 }
 
-/// `unit` printed in `text` as a word of its own, any case.
-fn unit_printed(text: &str, unit: &str) -> bool {
-    let text = text.to_lowercase();
-    let unit = unit.to_lowercase();
-    text.match_indices(&unit).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + unit.len()..].chars().next();
+fn word_printed(text_lower: &str, word: &str) -> bool {
+    text_lower.match_indices(word).any(|(at, _)| {
+        let before = text_lower[..at].chars().next_back();
+        let after = text_lower[at + word.len()..].chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
     })
+}
+
+/// `unit` printed in `text` as a word of its own, any case (including spelled-out
+/// `millimeters` / `millimetres` when `unit` is `mm`).
+fn unit_printed(text: &str, unit: &str) -> bool {
+    let text_lower = text.to_lowercase();
+    let unit_lower = unit.to_lowercase();
+    if word_printed(&text_lower, &unit_lower) {
+        return true;
+    }
+    if unit_lower == "mm" {
+        return ["millimeters", "millimetres", "millimeter", "millimetre"]
+            .iter()
+            .any(|alias| word_printed(&text_lower, alias));
+    }
+    false
 }
 
 /// The page holds the value: see [`ValueOnPageReply::found`].
 fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool) -> bool {
     match unit {
         None => !hits.is_empty(),
-        Some(_) => hits
-            .iter()
-            .any(|h| h.with_unit || (h.kind != MatchKind::Exact && unit_on_page)),
+        Some(_) => hits.iter().any(|h| {
+            h.with_unit
+                || ((h.kind != MatchKind::Exact || h.reference_bracketed) && unit_on_page)
+        }),
     }
 }
 
@@ -591,3 +773,85 @@ impl Session {
 #[cfg(test)]
 #[path = "verify_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn found_on_text(text: &str, value: f64, unit: Option<&str>) -> bool {
+        let hits = printed(text, value, unit);
+        let unit_on_page = unit.is_some_and(|u| unit_printed(text, u));
+        holds(&hits, unit, unit_on_page)
+    }
+
+    #[test]
+    fn angle_ranges_and_incompatible_units_are_rejected_for_mm() {
+        let page = "PACKAGE OUTLINE (mm)\nLEAD ANGLE 0 -8° AND 0 -12°\nBODY ANGLE 0 - 8°\nASYMMETRIC 0 -8\nTEMP -40 - 85°C\nTOL 0 - 10%";
+        for bogus_mm in [1.05, 2.105, 3.115, 4.0, 7.5] {
+            assert!(
+                !found_on_text(page, bogus_mm, Some("mm")),
+                "angle/non-mm token falsely matched {bogus_mm} mm"
+            );
+        }
+        // Genuine mm ranges on the same page still work.
+        let with_real_range = format!("{page}\nL 0.45 - 0.75");
+        assert!(found_on_text(&with_real_range, 0.60, Some("mm")));
+        // Incompatible electrical / imperial units are rejected for mm.
+        assert!(!found_on_text("ALL DIMENSIONS IN mm\nVIN 2.5 - 5.5 V", 3.3, Some("mm")));
+        assert!(!found_on_text("ALL DIMENSIONS IN mm\nPITCH 25 - 50 mil", 30.0, Some("mm")));
+        assert!(!found_on_text("ALL DIMENSIONS IN mm\nCAP 1 - 10 µF", 4.7, Some("mm")));
+        assert!(!found_on_text("ALL DIMENSIONS IN mm\nANGLE 0 - 8 deg", 3.0, Some("mm")));
+    }
+
+    #[test]
+    fn reference_bracketed_dimensions_pass_with_mm_on_page_and_fail_otherwise() {
+        let drawing_millimeters =
+            "NOTES: ALL DIMENSIONS IN MILLIMETERS\n14X (0.65)\n(5.8)\n(2.46)\n[3.55]";
+        let drawing_mm = "NOTES: DIMENSIONS IN mm\n14X (0.65)\n(5.8)\n(2.46)\n[3.55]";
+        for drawing in [drawing_millimeters, drawing_mm] {
+            for val in [0.65, 5.8, 2.46, 3.55] {
+                assert!(
+                    found_on_text(drawing, val, Some("mm")),
+                    "expected reference dimension {val} to pass on:\n{drawing}"
+                );
+            }
+        }
+
+        // Without any mm declaration on the page, standalone reference brackets fail.
+        let no_unit_page = "14X (0.65)\n(5.8)\n(2.46)\n[3.55]";
+        for val in [0.65, 5.8, 2.46, 3.55] {
+            assert!(
+                !found_on_text(no_unit_page, val, Some("mm")),
+                "reference dimension {val} must fail without mm on page"
+            );
+        }
+
+        // Direct unit after closing bracket sets with_unit = true even without mm elsewhere.
+        let direct_unit = printed("(5.8) mm", 5.8, Some("mm"));
+        assert_eq!(direct_unit.len(), 1);
+        assert!(direct_unit[0].with_unit);
+        assert!(found_on_text("(5.8) mm", 5.8, Some("mm")));
+
+        // Conflicting unit attached to reference brackets must fail even when mm is on the page.
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN MILLIMETERS\n(5.8) mil",
+            5.8,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN MILLIMETERS\n(5.8)°",
+            5.8,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN MILLIMETERS\n(5.8°)",
+            5.8,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN mm\n[5.8] in",
+            5.8,
+            Some("mm")
+        ));
+    }
+}

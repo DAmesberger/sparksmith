@@ -41,7 +41,8 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "ab8133ef4d221c0832f16442957fb5ae8ed4762660fbcdaecf9b070cd005368e"
@@ -87,7 +88,8 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "2d405205957c75f3bc8114350d6608d6228f2d5445af952ad7de6ba58466fddb"
@@ -133,7 +135,8 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "971e97ccab3e8b89478279f7aedb8ff48b123873ae2b1678f257b096be581996"
@@ -179,7 +182,8 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "59f36e68c23db4dfbd86ac3b31bdec8b081131c7f087886ecfa079473c7d8783"
@@ -225,7 +229,8 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "1d18d8cde2b1d6a92bc180fb3593c73b0f46b9de26a1511bf6d08d50b2b89856"
@@ -273,11 +278,12 @@
      "ep_body_length": 0,
      "ep_body_width": 0,
      "ep_paste_percent": 60,
-     "ep_terminal": ""
+     "ep_terminal": "",
+     "pin1_dot_diameter": 0
     }
    },
    "result": "bdbaf8b951085720a9e3cdc26e3c1a315c85db4dc91f0eb65c88a09d28f6ddbf"
   }
  ],
- "outputs": "691bbb41b7e56f97ecade1cb837f0a9d731c6b118ca3506a9f277cc50f9a87ff"
+ "outputs": "9bbba09fd8cb5eca1a0d97212d5f54eca8c6e8b6ea83800c8954269a443e6f65"
 }

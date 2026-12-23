@@ -1573,3 +1573,16 @@ fn messages_name_fields_as_the_user_sees_them() -> Fallible<()> {
     assert!(laid.findings.iter().all(|f| !f.message.contains("D72")));
     Ok(())
 }
+
+#[test]
+fn printed_label_finish_roundtrips_and_has_expected_properties() -> Fallible<()> {
+    let json = serde_json::to_string(&Finish::PrintedLabel)?;
+    assert_eq!(json, "\"printed_label\"");
+    let decoded: Finish = serde_json::from_str(&json)?;
+    assert_eq!(decoded, Finish::PrintedLabel);
+    assert_eq!(decoded.material(), crate::materials::MaterialId::MarkingInkWhite);
+    assert_eq!(decoded.colour(), None);
+    assert_eq!(decoded.label(), "Printed label");
+    assert!(decoded.lift_mm() > 0.0);
+    Ok(())
+}

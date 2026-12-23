@@ -83,6 +83,7 @@ enum FinishKind {
     Ink,
     PadPrint,
     Engraved,
+    PrintedLabel,
 }
 
 impl FinishKind {
@@ -94,6 +95,7 @@ impl FinishKind {
             Finish::Ink { .. } => Self::Ink,
             Finish::PadPrint { .. } => Self::PadPrint,
             Finish::Engraved => Self::Engraved,
+            Finish::PrintedLabel => Self::PrintedLabel,
         }
     }
 
@@ -106,6 +108,7 @@ impl FinishKind {
             Self::Ink => Finish::Ink { colour },
             Self::PadPrint => Finish::PadPrint { colour },
             Self::Engraved => Finish::Engraved,
+            Self::PrintedLabel => Finish::PrintedLabel,
         }
     }
 }
@@ -119,6 +122,7 @@ pub fn finish_rows(ui: &mut Ui, finish: &mut Finish) -> bool {
         (FinishKind::Ink, Finish::Ink { colour: [0; 3] }),
         (FinishKind::PadPrint, Finish::PadPrint { colour: [0; 3] }),
         (FinishKind::Engraved, Finish::Engraved),
+        (FinishKind::PrintedLabel, Finish::PrintedLabel),
     ]
     .into_iter()
     .map(|(k, f)| (k, f.label().to_owned()))
@@ -274,6 +278,7 @@ mod tests {
             Finish::Ink { colour: [1, 2, 3] },
             Finish::PadPrint { colour: [1, 2, 3] },
             Finish::Engraved,
+            Finish::PrintedLabel,
         ] {
             assert_eq!(FinishKind::of(finish).finish([1, 2, 3]), finish);
         }

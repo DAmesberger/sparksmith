@@ -807,3 +807,37 @@ fn c1_gull_wing_exposed_thermal_pad_drv8874pwpr_and_overlap_refusal() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn pin1_dot_diameter_overrides_silk_and_dimple_while_zero_matches_default()
+-> Result<(), Vec<Problem>> {
+    let base_params = preset("gull-wing-soic-8-3.9");
+    let default_gen = GullWing::generate(&request(Scope::Package, &base_params))?;
+
+    let mut zero_params = base_params.clone();
+    zero_params.push(kv("pin1_dot_diameter", 0));
+    let zero_gen = GullWing::generate(&request(Scope::Package, &zero_params))?;
+    assert_eq!(default_gen, zero_gen, "pin1_dot_diameter = 0 must match default");
+    let Some(v1::Model::PartFile { values: def_vals, .. }) = &default_gen.model else {
+        return Err(Vec::new());
+    };
+    assert!(!def_vals.contains_key("dimple_radius"));
+
+    // Explicit 0.8 mm diameter -> 0.4 mm radius (within 3.9 mm / 6 = 0.65 mm clamp).
+    let mut custom_params = base_params;
+    custom_params.push(kv("pin1_dot_diameter", 800_000));
+    let custom_gen = GullWing::generate(&request(Scope::Package, &custom_params))?;
+    let Some(v1::Model::PartFile { values, .. }) = &custom_gen.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(values.get("dimple_radius"), Some(&ParamValue::Int(400_000)));
+    assert!(
+        custom_gen
+            .footprint
+            .silk
+            .iter()
+            .any(|g| g.key == "pin1" && matches!(g.shape, Primitive::Circle { radius_nm: 400_000, .. })),
+        "silk pin1 dot should use overridden radius 0.4 mm"
+    );
+    Ok(())
+}

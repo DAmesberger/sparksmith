@@ -776,3 +776,77 @@ fn c1_gull_wing_ep_part_files_evaluate_cleanly_at_defaults_and_drv8874pwpr() -> 
     );
     Ok(())
 }
+
+#[test]
+fn bushing_and_stake_retention_bodies_pass_seating_while_sunken_housing_names_offender() -> Fallible {
+    for kw in ["bushing", "bushing_1", "bushings", "stake", "shell_stake_1", "stakes"] {
+        assert!(is_retention_feature_name(kw), "expected retention keyword: {kw}");
+    }
+    assert!(!is_retention_feature_name("housing"));
+
+    let bodies_ok = vec![
+        PartBody {
+            name: "housing".into(),
+            material: Some(MaterialId::Lcp),
+            appearance: Some("lcp".into()),
+            bounds_mm: [[-4.0, -4.0, 0.0], [4.0, 4.0, 3.2]],
+        },
+        PartBody {
+            name: "bushing_1".into(),
+            material: Some(MaterialId::Lcp),
+            appearance: Some("lcp".into()),
+            bounds_mm: [[-3.5, -1.0, -0.8], [-2.5, 0.0, 0.0]],
+        },
+        PartBody {
+            name: "shell_stake_1".into(),
+            material: Some(MaterialId::NickelSilver),
+            appearance: Some("nickel-silver".into()),
+            bounds_mm: [[3.5, -1.0, -1.2], [4.0, 0.0, 0.5]],
+        },
+    ];
+    assert_eq!(seated_bottom(&bodies_ok), Some(0.0));
+
+    // Sunken housing below z = 0 fails evaluation with enriched message naming `housing`
+    // and listing the retention keywords.
+    crate::ensure_engine_commands();
+    let mut s = Session::default();
+    s.execute("file.new", &json!({"name": "sunken"})).unwrap();
+    let made = s
+        .execute(
+            "solid.box",
+            &json!({
+                "corner": [-2.0, -2.0, -0.8],
+                "length": 4.0,
+                "width": 4.0,
+                "height": 3.0,
+                "name": "housing_box",
+                "body_name": "housing"
+            }),
+        )
+        .unwrap();
+    let name = made["created_bodies"][0].clone();
+    s.execute(
+        "appearance.assign",
+        &json!({"bodies": [name], "name": "lcp", "color": "#202020", "opacity": 1.0}),
+    )
+    .unwrap();
+    let bytes = solidcraft_engine::io::write_design(&s.doc).unwrap();
+    let part = evaluate(&bytes, &PartValues::new())?;
+    let seating = part
+        .findings
+        .iter()
+        .find(|f| f.code == "part_file.seating")
+        .ok_or("expected part_file.seating finding")?;
+    assert!(seating.blocking);
+    assert!(
+        seating.message.contains("housing"),
+        "seating finding must name offending body: {}",
+        seating.message
+    );
+    assert!(
+        seating.message.contains("bushing, or stake"),
+        "seating finding must instruct retention keywords: {}",
+        seating.message
+    );
+    Ok(())
+}

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::fabrication::ProfileChoice;
 use sparksmith_core::library::Pad;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The reads a session keeps at once; reading another releases the oldest.
@@ -33,6 +34,8 @@ const MAX_CHOICES: usize = 10_000;
 const IMPORT_STEP: &str = "Import a KiCad project";
 /// The lands one match may give.
 const MAX_LANDS: usize = 4_096;
+/// The parameter constraints one match may give.
+const MAX_PARAMS: usize = 64;
 
 /// KiCad projects a host attached for a run: named by title. The host
 /// alone knows where each is; a call never names a path.
@@ -214,6 +217,11 @@ pub struct MatchParams {
     /// The package's PCB mounting style (`surface_mount`, `through_hole`, or `mixed`).
     #[serde(default)]
     pub mounting: Option<MountingStyle>,
+    /// Optional generator parameter constraints (e.g. `{"sides": "four"}`):
+    /// presets declaring a contradicting value for a constrained parameter are
+    /// excluded.
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -251,8 +259,8 @@ struct MatchRow {
     preset: String,
     fits: bool,
     why: String,
-    /// The criteria asked that it fails (`terminals`, `mounting`, `pitch`,
-    /// `lands`, `package`, `part_number`); empty when it fits.
+    /// The criteria asked that it fails (`terminals`, `mounting`, `params`,
+    /// `pitch`, `lands`, `package`, `part_number`); empty when it fits.
     misses: Vec<&'static str>,
     /// The preset's actual PCB mounting style, derived from its electrical pads.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -555,11 +563,21 @@ impl Session {
                 format!("give at most {MAX_LANDS} lands"),
             ));
         }
+        if params.params.len() > MAX_PARAMS {
+            return Err(refused(
+                "kicad.match",
+                format!("give at most {MAX_PARAMS} parameter constraints"),
+            ));
+        }
         for text in [&params.package, &params.part_number, &params.prefix]
             .into_iter()
             .flatten()
         {
             named("a package, part number or prefix", text)?;
+        }
+        for (key, value) in &params.params {
+            named("a parameter name", key)?;
+            named("a parameter value", value)?;
         }
         let pitch = params.pitch.map(|p| p.0.to_mm_f64());
         if pitch.is_some_and(|p| !(p > 0.0 && p < 1e3)) {
@@ -576,6 +594,7 @@ impl Session {
             package: params.package.as_deref(),
             mpn: params.part_number.as_deref(),
             mounting: params.mounting,
+            params: (!params.params.is_empty()).then_some(&params.params),
         };
         let engine = &self.engine;
         let (rows, chosen) = self

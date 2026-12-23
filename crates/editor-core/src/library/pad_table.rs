@@ -9,10 +9,10 @@ use super::graphics::ShapeNm;
 use super::package_fit;
 use super::{
     ApertureId, CHECK_CHORD_MM, CornerMask, FootprintDefinition, Hole, HoleShape, MAX_MASK_WINDOWS,
-    MAX_PADS, MaskRule, MaskWindow, ModelPlacement, PackageDefinition, Pad, PadKind, PadShape,
-    PadSide, PasteRule,
+    MAX_PADS, MAX_PASTE_WINDOWS, MaskRule, MaskWindow, ModelPlacement, PackageDefinition, Pad,
+    PadKind, PadShape, PadSide, PasteRule, PasteWindow,
 };
-use crate::diagnostics::{Error, Finding, Result};
+use crate::diagnostics::{Error, Finding, Result, Stage};
 use crate::geometry::{Shape, size_valid};
 use crate::ids::{DefinitionId, GraphicId, MAX_LABEL, PackageTerminalId, PadId};
 use crate::rules::ProjectRules;
@@ -31,6 +31,60 @@ pub struct MaskWindowSpec {
     pub at: [f64; 2],
     /// Aperture size `[width_x_mm, height_y_mm]`.
     pub size: [f64; 2],
+}
+
+/// One explicit rectangular solder-paste stencil aperture in pad-local mm.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PasteWindowSpec {
+    /// Aperture centre `[x_mm, y_mm]` in the pad frame.
+    pub at: [f64; 2],
+    /// Aperture size `[width_x_mm, height_y_mm]`.
+    pub size: [f64; 2],
+}
+
+/// Validate and resolve optional explicit rectangular solder-paste aperture
+/// windows into a [`PasteRule`].
+pub fn resolve_pad_paste(
+    pad_label: &str,
+    paste_windows: Option<&[PasteWindowSpec]>,
+) -> Result<PasteRule> {
+    let Some(windows) = paste_windows else {
+        return Ok(PasteRule::Inherit);
+    };
+    if windows.is_empty() {
+        return Err(invalid(format!(
+            "pad {pad_label} paste_windows must not be empty; omit paste_windows to inherit default paste"
+        )));
+    }
+    if windows.len() > MAX_PASTE_WINDOWS {
+        return Err(invalid(format!(
+            "pad {pad_label} has {} paste_windows (at most {MAX_PASTE_WINDOWS} allowed)",
+            windows.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(windows.len());
+    for (idx, w) in windows.iter().enumerate() {
+        if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
+            return Err(invalid(format!(
+                "pad {pad_label} paste window {} needs finite centre and positive finite size",
+                idx + 1
+            )));
+        }
+        let half_x = w.size[0] / 2.0;
+        let half_y = w.size[1] / 2.0;
+        let shape = ShapeNm::from_mm_rounded(&Shape::rect(
+            [w.at[0] - half_x, w.at[1] - half_y],
+            [w.at[0] + half_x, w.at[1] + half_y],
+        ))?;
+        let ap_id =
+            u32::try_from(idx + 1).map_err(|_| invalid("paste window index overflow".into()))?;
+        out.push(PasteWindow {
+            id: ApertureId(ap_id),
+            shape,
+        });
+    }
+    Ok(PasteRule::Windows(out))
 }
 
 /// Per-pad solder-mask mode or structured expansion rule.
@@ -213,8 +267,8 @@ pub struct PadRow {
     /// one terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
-    /// Copper that lands no terminal on purpose (a mounting tab). Surface
-    /// lands only.
+    /// Copper that lands no terminal on purpose (a mounting tab, or a drilled
+    /// mechanical mounting pin/stake).
     #[serde(default)]
     pub mechanical: bool,
     /// Optional per-pad solder-mask mode (`inherit`, `tented`, `smd`, `nsmd`, or structured expansion).
@@ -226,6 +280,9 @@ pub struct PadRow {
     /// Optional explicit rectangular solder-mask aperture windows in pad-local mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_windows: Option<Vec<MaskWindowSpec>>,
+    /// Optional explicit rectangular solder-paste stencil apertures in pad-local mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_windows: Option<Vec<PasteWindowSpec>>,
 }
 
 /// One slot of the table: an oblong land around a milled slot.
@@ -247,7 +304,11 @@ pub struct SlotRow {
     pub land: Option<units::PointMm>,
     #[serde(default = "plated")]
     pub plated: bool,
-    /// As for [`PadRow::terminal`]; an unplated slot lands nothing.
+    /// Plated mechanical retention slot (e.g. an unnamed shell stake) that
+    /// intentionally lands no package terminal.
+    #[serde(default)]
+    pub mechanical: bool,
+    /// As for [`PadRow::terminal`]; an unplated or mechanical slot lands nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
 }
@@ -364,11 +425,23 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         }
     };
     let (kind, hole) = match (row.drill, row.mechanical) {
-        (Some(_), true) => {
-            return Err(invalid(format!(
-                "pad {} is mechanical and drilled; a plated hole lands a terminal, an unplated one is a hole row",
-                row.number
-            )));
+        (Some(diameter), true) => {
+            if row.terminal.is_some() {
+                return Err(invalid(format!(
+                    "drilled mechanical pad {} cannot land a terminal; set mechanical: false for a plated through-hole terminal",
+                    row.number
+                )));
+            }
+            (
+                PadKind::Mechanical,
+                Some(Hole {
+                    shape: HoleShape::Round {
+                        diameter_nm: diameter,
+                    },
+                    plated: true,
+                    offset: PointNm::ORIGIN,
+                }),
+            )
         }
         (Some(diameter), false) => (
             PadKind::PlatedThrough,
@@ -390,6 +463,7 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         row.mask_expansion_mm,
         row.mask_windows.as_deref(),
     )?;
+    let paste = resolve_pad_paste(&row.number, row.paste_windows.as_deref())?;
     let mut pad = Pad {
         id,
         kind,
@@ -401,7 +475,7 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         shape,
         hole,
         mask,
-        paste: PasteRule::Inherit,
+        paste,
         fiducial_role: None,
         vias: Vec::new(),
     };
@@ -428,22 +502,35 @@ fn slot_hole(slot: PointNm, plated: bool) -> Hole {
 }
 
 fn slot_pad(id: PadId, row: &SlotRow, package: &PackageDefinition) -> Result<Pad> {
-    let (kind, land) = match (row.plated, row.land) {
-        (true, Some(land)) => (PadKind::PlatedThrough, land.0),
-        (true, None) => {
+    let (kind, land) = match (row.plated, row.mechanical, row.land) {
+        (true, true, Some(land)) => (PadKind::Mechanical, land.0),
+        (true, false, Some(land)) => (PadKind::PlatedThrough, land.0),
+        (true, _, None) => {
             return Err(invalid(format!(
                 "plated slot {} needs its land size",
                 row.number
             )));
         }
-        (false, None) => (PadKind::NonPlatedHole, row.slot),
-        (false, Some(_)) => {
+        (false, true, _) => {
+            return Err(invalid(format!(
+                "unplated slot {} cannot be mechanical; omit mechanical for an unplated slot",
+                row.number
+            )));
+        }
+        (false, false, None) => (PadKind::NonPlatedHole, row.slot),
+        (false, false, Some(_)) => {
             return Err(invalid(format!(
                 "unplated slot {} has no copper, so no land",
                 row.number
             )));
         }
     };
+    if row.mechanical && row.terminal.is_some() {
+        return Err(invalid(format!(
+            "mechanical slot {} cannot land a terminal",
+            row.number
+        )));
+    }
     if !row.plated && row.terminal.is_some() {
         return Err(invalid(format!(
             "unplated slot {} cannot land a terminal",
@@ -589,7 +676,7 @@ pub fn build(
     next.local_findings(id, &mut problems);
     if let Some(problem) = problems
         .iter()
-        .find(|f| f.code != "footprint.terminal_required")
+        .find(|f| f.blocks_stage(Stage::Publish) && f.code != "footprint.terminal_required")
     {
         return Err(Error::Invalid(format!(
             "{}: {}",
@@ -609,7 +696,11 @@ pub fn build(
         .filter(|t| !next.pads.iter().any(|p| p.terminal == Some(t.id)))
         .map(|t| t.designation.clone())
         .collect();
-    let mut findings = next.lint_with(id, rules);
+    let mut findings: Vec<Finding> = problems
+        .into_iter()
+        .filter(|f| !f.blocks_stage(Stage::Publish))
+        .collect();
+    findings.extend(next.lint_with(id, rules));
     findings.extend(package_fit::placement_findings(&placed, &next, id));
     let report = PadTableReport {
         pads,
@@ -624,4 +715,228 @@ pub fn build(
         placement,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::PackageTerminal;
+    use crate::tests::support::{nm, pt};
+
+    fn package_with(designations: &[&str]) -> PackageDefinition {
+        PackageDefinition {
+            envelope_nm: [nm(10.0), nm(8.0), nm(3.0)],
+            terminals: designations
+                .iter()
+                .enumerate()
+                .map(|(idx, d)| PackageTerminal {
+                    id: PackageTerminalId(u32::try_from(idx + 1).unwrap_or(1)),
+                    designation: (*d).into(),
+                })
+                .collect(),
+            ..PackageDefinition::default()
+        }
+    }
+
+    fn base_pad(number: &str, at: [f64; 2], size: [f64; 2], terminal: Option<&str>) -> PadRow {
+        PadRow {
+            number: number.into(),
+            at: pt(at),
+            size: pt(size),
+            shape: RowShape::Rect,
+            rotation_deg: Default::default(),
+            side: PadSide::Top,
+            drill: None,
+            terminal: terminal.map(str::to_owned),
+            mechanical: false,
+            mask: None,
+            mask_expansion_mm: None,
+            mask_windows: None,
+            paste_windows: None,
+        }
+    }
+
+    #[test]
+    fn pad_row_paste_windows_support_over_pad_warning_and_reject_detached() -> Result<()> {
+        let pkg = package_with(&["1", "2"]);
+        let mut p1 = base_pad("1", [-1.0, 0.0], [0.5, 0.8], Some("1"));
+        p1.paste_windows = Some(vec![PasteWindowSpec {
+            at: [0.0, 0.0],
+            size: [0.4, 0.6],
+        }]);
+        let mut p2 = base_pad("2", [1.0, 0.0], [0.5, 0.8], Some("2"));
+        // Over-printed stencil aperture extending past the pad while overlapping it.
+        p2.paste_windows = Some(vec![PasteWindowSpec {
+            at: [0.1, 0.0],
+            size: [0.6, 0.9],
+        }]);
+        let built = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![p1, p2],
+                slots: vec![],
+                holes: vec![],
+                assign_by_number: false,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        )?;
+        assert!(matches!(built.footprint.pads[0].paste, PasteRule::Windows(ref w) if w.len() == 1));
+        assert!(matches!(built.footprint.pads[1].paste, PasteRule::Windows(ref w) if w.len() == 1));
+        assert!(
+            built
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "footprint.paste_window_outside_pad" && !f.blocks_stage(Stage::Publish)),
+            "expected advisory warning for over-printed paste window: {:?}",
+            built.report.findings
+        );
+
+        // Completely detached paste window is refused as a blocking shape error.
+        let mut detached = base_pad("1", [-1.0, 0.0], [0.5, 0.8], Some("1"));
+        detached.paste_windows = Some(vec![PasteWindowSpec {
+            at: [2.0, 0.0],
+            size: [0.3, 0.3],
+        }]);
+        let err = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![detached, base_pad("2", [1.0, 0.0], [0.5, 0.8], Some("2"))],
+                slots: vec![],
+                holes: vec![],
+                assign_by_number: false,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        );
+        assert!(
+            err.as_ref()
+                .is_err_and(|e| e.rule() == Some("footprint.paste_window_shape")),
+            "detached paste window must be refused: {err:?}"
+        );
+
+        // Empty paste_windows list is refused.
+        let mut empty = base_pad("1", [-1.0, 0.0], [0.5, 0.8], Some("1"));
+        empty.paste_windows = Some(vec![]);
+        let err = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![empty],
+                slots: vec![],
+                holes: vec![],
+                assign_by_number: false,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        );
+        assert!(err.is_err(), "empty paste_windows must be refused");
+        Ok(())
+    }
+
+    #[test]
+    fn plated_mechanical_slots_and_drilled_mechanical_pads_pass_without_terminals() -> Result<()> {
+        let pkg = package_with(&["1", "2"]);
+        let mut drilled_mech = base_pad("MT1", [0.0, 3.0], [1.6, 1.6], None);
+        drilled_mech.shape = RowShape::Circle;
+        drilled_mech.drill = Some(nm(1.0));
+        drilled_mech.mechanical = true;
+
+        let slots: Vec<SlotRow> = [
+            ("MP1", [-4.32, -1.5]),
+            ("MP2", [4.32, -1.5]),
+            ("MP3", [-4.32, 1.5]),
+            ("MP4", [4.32, 1.5]),
+        ]
+        .into_iter()
+        .map(|(num, at)| SlotRow {
+            number: num.into(),
+            at: pt(at),
+            slot: pt([0.6, 1.6]),
+            land: Some(units::PointMm(pt([1.2, 2.2]))),
+            plated: true,
+            mechanical: true,
+            terminal: None,
+        })
+        .collect();
+
+        let built = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![
+                    base_pad("1", [-1.0, 0.0], [0.5, 0.8], Some("1")),
+                    base_pad("2", [1.0, 0.0], [0.5, 0.8], Some("2")),
+                    drilled_mech,
+                ],
+                slots,
+                holes: vec![],
+                assign_by_number: true,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        )?;
+        assert!(built.report.unassigned.is_empty());
+        assert!(built.report.unlanded.is_empty());
+        let mt1 = &built.footprint.pads[2];
+        assert_eq!(mt1.kind, PadKind::Mechanical);
+        assert_eq!(mt1.terminal, None);
+        assert!(mt1.hole.is_some_and(|h| h.plated));
+
+        for mp in &built.footprint.pads[3..7] {
+            assert_eq!(mp.kind, PadKind::Mechanical);
+            assert_eq!(mp.terminal, None);
+            assert!(mp.hole.is_some_and(|h| h.plated));
+        }
+
+        let mut local = Vec::new();
+        built.footprint.local_findings(DefinitionId(1), &mut local);
+        assert!(
+            local.iter().all(|f| !f.blocks_stage(Stage::Publish)),
+            "mechanical stakes and drilled tabs must pass footprint checks: {local:?}"
+        );
+
+        // Refuse mechanical: true with a terminal on a slot.
+        let bad_slot_term = SlotRow {
+            number: "MP1".into(),
+            at: pt([-4.32, -1.5]),
+            slot: pt([0.6, 1.6]),
+            land: Some(units::PointMm(pt([1.2, 2.2]))),
+            plated: true,
+            mechanical: true,
+            terminal: Some("1".into()),
+        };
+        assert!(slot_pad(PadId(1), &bad_slot_term, &pkg).is_err());
+
+        // Refuse mechanical: true with plated: false on a slot.
+        let bad_slot_unplated = SlotRow {
+            number: "MP1".into(),
+            at: pt([-4.32, -1.5]),
+            slot: pt([0.6, 1.6]),
+            land: None,
+            plated: false,
+            mechanical: true,
+            terminal: None,
+        };
+        assert!(slot_pad(PadId(1), &bad_slot_unplated, &pkg).is_err());
+
+        // Refuse drilled mechanical pad with a terminal.
+        let mut bad_drilled = base_pad("MT1", [0.0, 3.0], [1.6, 1.6], Some("1"));
+        bad_drilled.shape = RowShape::Circle;
+        bad_drilled.drill = Some(nm(1.0));
+        bad_drilled.mechanical = true;
+        assert!(row_pad(PadId(1), &bad_drilled, &pkg).is_err());
+        Ok(())
+    }
 }

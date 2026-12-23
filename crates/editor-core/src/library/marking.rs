@@ -235,6 +235,10 @@ pub enum Finish {
     /// Engraved: no material of its own; the face's own look with its
     /// walls shaded by tilted normals (bump only, no geometry).
     Engraved,
+    /// Printed adhesive label (paper or polyimide barcode/part label
+    /// affixed to a module or relay): `MarkingInkWhite`'s matte optics,
+    /// raised slightly above the face.
+    PrintedLabel,
 }
 
 impl Finish {
@@ -245,7 +249,7 @@ impl Finish {
         match self {
             Self::LaserEtch | Self::Engraved => MaterialId::EpoxyLaserMarked,
             Self::LaserEtchMetal => MaterialId::MetalLaserMarked,
-            Self::InkWhite | Self::Ink { .. } => MaterialId::MarkingInkWhite,
+            Self::InkWhite | Self::Ink { .. } | Self::PrintedLabel => MaterialId::MarkingInkWhite,
             Self::PadPrint { .. } => MaterialId::PadPrintInk,
         }
     }
@@ -261,12 +265,14 @@ impl Finish {
     /// How far the decal stands off its face, mm: an etch or engraving
     /// is drawn just clear of it (no depth of its own, 5 µm), screen ink
     /// on a raised layer of a typical legend thickness (est. 15 µm), pad
-    /// print thinner (est. 8 µm).
+    /// print thinner (est. 8 µm), printed adhesive label slightly thicker
+    /// (est. 25 µm).
     pub fn lift_mm(self) -> f64 {
         match self {
             Self::LaserEtch | Self::LaserEtchMetal | Self::Engraved => 0.005,
             Self::InkWhite | Self::Ink { .. } => 0.015,
             Self::PadPrint { .. } => 0.008,
+            Self::PrintedLabel => 0.025,
         }
     }
 
@@ -279,6 +285,7 @@ impl Finish {
             Self::Ink { .. } => "Ink",
             Self::PadPrint { .. } => "Pad print",
             Self::Engraved => "Engraved",
+            Self::PrintedLabel => "Printed label",
         }
     }
 }

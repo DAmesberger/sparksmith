@@ -1124,3 +1124,42 @@ fn c2_fine_pitch_gang_mask_allows_zero_mask_web_and_refuses_shorting_copper()
     );
     Ok(())
 }
+
+#[test]
+fn pin1_dot_diameter_overrides_model_and_silk_while_zero_matches_default()
+-> Result<(), Vec<Problem>> {
+    let base_params = preset("no-lead-qfn-16-3x3-0.5");
+    let default_gen = sdk::generate::<NoLead>(&request(Scope::Package, &base_params))?;
+
+    let mut zero_params = base_params.clone();
+    zero_params.push(kv("pin1_dot_diameter", 0));
+    let zero_gen = sdk::generate::<NoLead>(&request(Scope::Package, &zero_params))?;
+    assert_eq!(default_gen, zero_gen, "pin1_dot_diameter = 0 must match default");
+
+    // Explicit 0.6 mm diameter -> 0.3 mm radius (within 3.0 mm / 6 = 0.5 mm clamp).
+    let mut custom_params = base_params.clone();
+    custom_params.push(kv("pin1_dot_diameter", 600_000));
+    let custom_gen = sdk::generate::<NoLead>(&request(Scope::Package, &custom_params))?;
+    let Some(v1::Model::PartFile { values, .. }) = &custom_gen.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(values.get("mark_radius"), Some(&ParamValue::Int(300_000)));
+    assert!(
+        custom_gen
+            .footprint
+            .silk
+            .iter()
+            .any(|g| g.key == "pin1" && matches!(g.shape, Primitive::Circle { radius_nm: 300_000, .. })),
+        "silk pin1 dot should use overridden radius 0.3 mm"
+    );
+
+    // Oversized 4.0 mm diameter on 3.0 mm body clamps model mark_radius to body / 6 = 0.5 mm.
+    let mut huge_params = base_params;
+    huge_params.push(kv("pin1_dot_diameter", 4_000_000));
+    let huge_gen = sdk::generate::<NoLead>(&request(Scope::Package, &huge_params))?;
+    let Some(v1::Model::PartFile { values: huge_vals, .. }) = &huge_gen.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(huge_vals.get("mark_radius"), Some(&ParamValue::Int(500_000)));
+    Ok(())
+}

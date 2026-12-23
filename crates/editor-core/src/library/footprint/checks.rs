@@ -278,11 +278,20 @@ fn containment_findings(id: DefinitionId, pad: &Pad, out: &mut Vec<Finding>) {
                     ),
                     pad_object(id, pad),
                 ));
-            } else if !ring_within(&ring, &land, tol) {
+            } else if !crate::geometry::polygons_overlap(&ring, &land) {
                 out.push(issue(
+                    FindingCode::FootprintPasteWindowShape,
+                    format!(
+                        "A paste window of pad {} does not overlap its pad.",
+                        pad_label(pad)
+                    ),
+                    pad_object(id, pad),
+                ));
+            } else if !ring_within(&ring, &land, tol) {
+                out.push(Finding::new(
                     FindingCode::FootprintPasteWindowOutsidePad,
                     format!(
-                        "A paste window of pad {} is not inside the pad.",
+                        "A paste window of pad {} extends beyond its pad.",
                         pad_label(pad)
                     ),
                     pad_object(id, pad),

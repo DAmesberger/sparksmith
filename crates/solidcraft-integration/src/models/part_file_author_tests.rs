@@ -370,7 +370,9 @@ fn authors_ti_lm2596s_ddpak_to263_5_with_extrude_polygon() {
             SolidOp::ExtrudePolygon {
                 name: "tab_flange".into(),
                 body_name: Some("tab".into()),
+                plane: None,
                 z: 0.0,
+                offset: None,
                 points: vec![
                     [-5.08, -2.0],
                     [5.08, -2.0],
@@ -399,7 +401,9 @@ fn authors_ti_lm2596s_ddpak_to263_5_with_extrude_polygon() {
             SolidOp::ExtrudePolygon {
                 name: "mold_crown".into(),
                 body_name: None,
+                plane: None,
                 z: 3.85,
+                offset: None,
                 points: vec![[-4.80, -4.30], [4.80, -4.30], [4.80, 3.70], [-4.80, 3.70]],
                 height: 0.72,
                 operation: BoolOp::Join,
@@ -694,7 +698,9 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
         operations: vec![SolidOp::ExtrudePolygon {
             name: "bad".into(),
             body_name: None,
+            plane: None,
             z: 0.0,
+            offset: None,
             points: vec![[0.0, 0.0], [1.0, 0.0]],
             height: 1.0,
             operation: BoolOp::New,
@@ -703,4 +709,67 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
         }],
     };
     assert!(build_and_check(&bad_poly).is_err());
+}
+
+/// F13b (`1424`): sloped-rear trapezoidal housing extruded along the `YZ` and `XZ`
+/// sketch planes evaluates cleanly with valid bounds seated at `z = 0`.
+#[test]
+fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
+    let _ctx = crate::looks::test_context().map(|c| c.enter());
+
+    // Trapezoidal side profile on YZ plane (y in [-4.0, 4.0], z in [0.0, 5.0] with
+    // sloped rear from (y=4.0, z=2.5) to (y=1.5, z=5.0)), extruded across x in [-5.0, +5.0].
+    let yz_spec = PartFileSpec {
+        title: "Sloped-Rear Housing YZ".into(),
+        parameters: vec![],
+        operations: vec![SolidOp::ExtrudePolygon {
+            name: "housing_profile".into(),
+            body_name: Some("housing".into()),
+            plane: Some(SketchPlane::YZ),
+            z: 0.0,
+            offset: Some(-5.0),
+            points: vec![
+                [-4.0, 0.0],
+                [4.0, 0.0],
+                [4.0, 2.5],
+                [1.5, 5.0],
+                [-4.0, 5.0],
+            ],
+            height: 10.0,
+            operation: BoolOp::New,
+            targets: vec![],
+            material: Some("pbt".into()),
+        }],
+    };
+    let yz = build_and_check(&yz_spec).expect("YZ sloped-rear housing builds cleanly");
+    assert!(
+        yz.report.ok,
+        "unexpected blocking findings: {:?}",
+        yz.report.findings
+    );
+    assert_bounds_close(yz.report.bounds_mm, [[-5.0, -4.0, 0.0], [5.0, 4.0, 5.0]], 1e-3);
+
+    // Also verify XZ plane (note SolidCraft XZ local v runs along -Z) via JSON deserialization
+    // so both `"plane": "XZ"` + `"offset"` and backwards-compatible `"z"` JSON are covered.
+    let xz_json = serde_json::json!({
+        "title": "Sloped-Rear Housing XZ",
+        "operations": [{
+            "op": "extrude_polygon",
+            "name": "housing_xz",
+            "body_name": "housing",
+            "plane": "XZ",
+            "offset": -3.0,
+            "points": [[-4.0, 0.0], [4.0, 0.0], [3.0, -4.0], [-4.0, -4.0]],
+            "height": 6.0,
+            "material": "lcp"
+        }]
+    });
+    let xz_spec: PartFileSpec = serde_json::from_value(xz_json).expect("XZ JSON deserializes");
+    let xz = build_and_check(&xz_spec).expect("XZ trapezoidal housing builds cleanly");
+    assert!(
+        xz.report.ok,
+        "unexpected blocking findings: {:?}",
+        xz.report.findings
+    );
+    assert_bounds_close(xz.report.bounds_mm, [[-4.0, -3.0, 0.0], [4.0, 3.0, 4.0]], 1e-3);
 }

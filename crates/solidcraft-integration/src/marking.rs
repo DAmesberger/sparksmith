@@ -415,7 +415,7 @@ fn artwork_groups(
 ) -> Result<Vec<Group>> {
     let coloured = matches!(
         finish,
-        Finish::InkWhite | Finish::Ink { .. } | Finish::PadPrint { .. }
+        Finish::InkWhite | Finish::Ink { .. } | Finish::PadPrint { .. } | Finish::PrintedLabel
     );
     let mut out = Vec::new();
     let mut layer: u8 = 0;

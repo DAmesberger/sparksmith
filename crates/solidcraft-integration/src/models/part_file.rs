@@ -318,8 +318,9 @@ pub fn material_of(appearance: &str) -> Option<MaterialId> {
 }
 
 /// Whether `name` explicitly names a mechanical board-retention feature
-/// (locating peg, snap-in clip, mounting boss, or alignment post) that
-/// legitimately extends below the `z = 0` seating plane into a board hole.
+/// (locating peg, snap-in clip, mounting boss, alignment post, bushing, or
+/// shell stake) that legitimately extends below the `z = 0` seating plane
+/// into a board hole.
 pub fn is_retention_feature_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
@@ -342,37 +343,63 @@ pub fn is_retention_feature_name(name: &str) -> bool {
                 | "locating"
                 | "snap"
                 | "snaps"
+                | "bushing"
+                | "bushings"
+                | "stake"
+                | "stakes"
         )
     });
     let has_pin_loc = tokens.windows(2).any(|w| w[0] == "pin" && w[1] == "loc");
     has_token || has_pin_loc
 }
 
-/// The bottom of the part as it sits on the board: the lowest body, a
-/// lead counting from the seating plane at the lowest (since a lead of a
-/// lead material may reach below it, as a through-hole post or wire does),
-/// and explicitly named mechanical board-retention features (pegs, clips,
-/// bosses, locating posts) excluded from the seating-plane minimum provided
-/// at least one non-retention body exists. `None` without bodies.
-pub fn seated_bottom(bodies: &[PartBody]) -> Option<f64> {
+/// Like [`seated_bottom`], also returning the body name(s) that produced the
+/// lowest `z` (for enriched seating diagnostics).
+fn seated_bottom_with_name(bodies: &[PartBody]) -> Option<(f64, Vec<&str>)> {
     if bodies.is_empty() {
         return None;
     }
-    let non_retention = bodies
+    let considered: Vec<(f64, &str)> = bodies
         .iter()
         .filter(|b| {
             role_of(b.material) == BodyRole::Termination || !is_retention_feature_name(&b.name)
         })
         .map(|b| {
             let bottom = b.bounds_mm[0][2];
-            if role_of(b.material) == BodyRole::Termination {
+            let effective = if role_of(b.material) == BodyRole::Termination {
                 bottom.max(0.0)
             } else {
                 bottom
-            }
+            };
+            (effective, b.name.as_str())
         })
-        .reduce(f64::min);
-    non_retention.or_else(|| bodies.iter().map(|b| b.bounds_mm[0][2]).reduce(f64::min))
+        .collect();
+    let entries: Vec<(f64, &str)> = if considered.is_empty() {
+        bodies
+            .iter()
+            .map(|b| (b.bounds_mm[0][2], b.name.as_str()))
+            .collect()
+    } else {
+        considered
+    };
+    let low = entries.iter().map(|(z, _)| *z).reduce(f64::min)?;
+    let names: Vec<&str> = entries
+        .iter()
+        .filter(|(z, _)| (*z - low).abs() <= 1e-6)
+        .map(|(_, name)| *name)
+        .collect();
+    Some((low, names))
+}
+
+/// The bottom of the part as it sits on the board: the lowest body, a
+/// lead counting from the seating plane at the lowest (since a lead of a
+/// lead material may reach below it, as a through-hole post or wire does),
+/// and explicitly named mechanical board-retention features (pegs, clips,
+/// bosses, locating posts, bushings, stakes) excluded from the seating-plane
+/// minimum provided at least one non-retention body exists. `None` without
+/// bodies.
+pub fn seated_bottom(bodies: &[PartBody]) -> Option<f64> {
+    seated_bottom_with_name(bodies).map(|(low, _)| low)
 }
 
 /// A part-file body's role, from its material: a body plated or made in a
@@ -711,13 +738,25 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
             format!("the part file has {count} bodies; at most {MAX_PART_BODIES}"),
         ));
     } else {
-        let low = seated_bottom(&bodies).unwrap_or(bounds_mm[0][2]);
+        let (low, offenders) = seated_bottom_with_name(&bodies)
+            .unwrap_or_else(|| (bounds_mm[0][2], Vec::new()));
         if low.abs() > SEATING_TOLERANCE_MM {
+            let who = if offenders.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<&str> = offenders.iter().copied().take(4).collect();
+                format!(" (body: {})", shown.join(", "))
+            };
+            let hint = if low < -SEATING_TOLERANCE_MM {
+                " If this is a below-board mechanical retention feature, model it as a separate body named with a retention keyword (peg, clip, boss, post, locating, snap, bushing, or stake)."
+            } else {
+                ""
+            };
             findings.push(finding(
                 "part_file.seating",
                 true,
                 format!(
-                    "the lowest geometry (a lead from the seating plane down not counted) is at z = {low:.3} mm; the seating plane is z = 0 (±{SEATING_TOLERANCE_MM} mm)"
+                    "the lowest geometry{who} (a lead from the seating plane down not counted) is at z = {low:.3} mm; the seating plane is z = 0 (±{SEATING_TOLERANCE_MM} mm).{hint}"
                 ),
             ));
         }

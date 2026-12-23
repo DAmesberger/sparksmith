@@ -14,10 +14,14 @@ pub const KEY: &str = "marking";
 pub const DOT_KEY: &str = "marking_pin1_dot";
 /// The text height parameter's key.
 pub const HEIGHT_KEY: &str = "marking_height";
+/// The explicit pin-1 dot diameter parameter's key.
+pub const PIN1_DOT_DIAMETER_KEY: &str = "pin1_dot_diameter";
 
 /// The tallest marking text height a part may ask for: 5 mm, beyond any
 /// component's print.
 pub const MAX_HEIGHT_NM: i64 = 5_000_000;
+/// The largest explicit pin-1 dot diameter a part may ask for: 5 mm.
+pub const MAX_PIN1_DOT_DIAMETER_NM: i64 = 5_000_000;
 
 /// Most characters in one line: a top mark of a few short codes.
 pub const LINE_CHARS: u32 = 32;
@@ -149,6 +153,40 @@ pub fn codes(args: &Args<'_>) -> Result<BTreeMap<String, String>, Problem> {
 /// The text height `marking_height` asks for: `None` at 0 (fit the area).
 pub fn height(args: &Args<'_>) -> Result<Option<i64>, Problem> {
     Ok(Some(args.int(HEIGHT_KEY)?).filter(|h| *h > 0))
+}
+
+/// The `pin1_dot_diameter` parameter: explicit pin-1 indicator dot diameter
+/// in nanometres; 0 (the default) uses the generator's automatic size.
+pub fn pin1_dot_diameter_param() -> Param {
+    Param {
+        key: PIN1_DOT_DIAMETER_KEY.into(),
+        label: "Pin-1 dot diameter".into(),
+        help: Some(
+            "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size."
+                .into(),
+        ),
+        ty: ParamType::Length {
+            min_nm: 0,
+            max_nm: MAX_PIN1_DOT_DIAMETER_NM,
+            step_nm: None,
+        },
+        default: ParamValue::Int(0),
+        group: Some("marking".into()),
+        context: None,
+        tier: sparksmith_generator_abi::v1::ParamTier::Advanced,
+        ..Param::BLANK
+    }
+}
+
+/// The silkscreen pin-1 dot radius `pin1_dot_diameter` asks for, or
+/// `default_radius_nm` when the parameter is 0 (auto).
+pub fn pin1_dot_radius(args: &Args<'_>, default_radius_nm: i64) -> Result<i64, Problem> {
+    let diam = args.int(PIN1_DOT_DIAMETER_KEY)?;
+    if diam > 0 {
+        Ok((diam / 2).max(1))
+    } else {
+        Ok(default_radius_nm)
+    }
 }
 
 /// The marking the parameters ask for: the non-blank lines of `marking`

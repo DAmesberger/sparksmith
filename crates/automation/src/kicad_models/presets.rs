@@ -270,6 +270,7 @@ pub(crate) struct Ask<'a> {
     pub(crate) package: Option<&'a str>,
     pub(crate) mpn: Option<&'a str>,
     pub(crate) mounting: Option<MountingStyle>,
+    pub(crate) params: Option<&'a BTreeMap<String, String>>,
 }
 
 /// One preset against an [`Ask`].
@@ -281,7 +282,8 @@ pub(crate) struct Assessed {
     pub(crate) fits: bool,
     pub(crate) why: String,
     /// The criteria asked that it fails, each once, in the order checked:
-    /// `terminals`, `mounting`, `pitch`, `lands`, `package`, `part_number`.
+    /// `terminals`, `mounting`, `params`, `pitch`, `lands`, `package`,
+    /// `part_number`.
     pub(crate) misses: Vec<&'static str>,
     /// No preset fits, and this one misses a single criterion other than
     /// the terminal count or mounting style while the code or the part
@@ -901,9 +903,10 @@ impl Presets {
         let named = |candidate: &Candidate| {
             asked.as_ref().is_some_and(|asked| {
                 asked.iter().any(|a| {
+                    let plain_a = plain(a);
                     candidate.spelled.iter().any(|n| {
                         n == a || (n.starts_with(a.as_str()) && n[a.len()..].starts_with('-'))
-                    })
+                    }) || candidate.names.iter().any(|n| n == &plain_a)
                 })
             })
         };
@@ -964,6 +967,24 @@ impl Presets {
                     ),
                 };
                 why.push(explanation);
+            }
+            if let Some(asked_params) = ask.params {
+                let mut param_missed = false;
+                for (key, expected) in asked_params {
+                    if let Some(actual) = candidate.params.get(key)
+                        && !param_matches(actual, expected)
+                    {
+                        fits = false;
+                        param_missed = true;
+                        why.push(format!(
+                            "{key} is {}, not {expected}",
+                            format_param_value(actual)
+                        ));
+                    }
+                }
+                if param_missed {
+                    misses.push("params");
+                }
             }
             if let Some(pitch) = ask.pitch_mm {
                 // A drawing prints the lead pitch (e), which on a package with
@@ -1039,7 +1060,7 @@ impl Presets {
                     && (assessed.fits
                         || matches!(
                             assessed.misses.as_slice(),
-                            [one] if *one != "terminals" && *one != "mounting"
+                            [one] if *one != "terminals" && *one != "mounting" && *one != "params"
                         ))
             });
         let longest = candidates
@@ -1089,7 +1110,7 @@ impl Presets {
                 assessed.near = !assessed.fits
                     && matches!(
                         assessed.misses.as_slice(),
-                        [one] if *one != "terminals" && *one != "mounting"
+                        [one] if *one != "terminals" && *one != "mounting" && *one != "params"
                     )
                     && ((ask.package.is_some() && named(candidate)) || by_mpn(candidate) > 0);
                 (
@@ -1116,7 +1137,8 @@ impl Presets {
                 if ask.package.is_some()
                     || ask.terminals.is_some()
                     || ask.mpn.is_some()
-                    || ask.mounting.is_some() =>
+                    || ask.mounting.is_some()
+                    || ask.params.is_some_and(|p| !p.is_empty()) =>
             {
                 let fitting: Vec<&Assessed> = out.iter().filter(|a| a.fits).collect();
                 match fitting.as_slice() {
@@ -1745,6 +1767,29 @@ fn lead_pitch_mm(params: &v1::Params) -> Option<f64> {
     match params.get("pitch")? {
         v1::ParamValue::Int(nm) if *nm > 0 => Some(*nm as f64 / 1e6),
         _ => None,
+    }
+}
+
+/// Whether a preset parameter value matches a caller-supplied text constraint.
+fn param_matches(actual: &v1::ParamValue, expected: &str) -> bool {
+    match actual {
+        v1::ParamValue::Text(s) => s.eq_ignore_ascii_case(expected),
+        v1::ParamValue::Int(n) => expected.trim().parse::<i64>().is_ok_and(|want| want == *n),
+        v1::ParamValue::Bool(b) => match expected.trim().to_ascii_lowercase().as_str() {
+            "true" => *b,
+            "false" => !*b,
+            _ => false,
+        },
+        v1::ParamValue::List(_) => false,
+    }
+}
+
+fn format_param_value(val: &v1::ParamValue) -> String {
+    match val {
+        v1::ParamValue::Text(s) => s.clone(),
+        v1::ParamValue::Int(n) => n.to_string(),
+        v1::ParamValue::Bool(b) => b.to_string(),
+        v1::ParamValue::List(_) => "[…]".to_owned(),
     }
 }
 
@@ -2640,6 +2685,130 @@ mod tests {
                 choice.notes
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lqfp48_plain_code_matches_lqfp_not_tssop_and_params_filter_sides() -> Fallible {
+        let (mut presets, engine) = setup()?;
+
+        // 1. Plain alphanumeric code "LQFP48" with 48 pins and 0.5 mm pitch
+        // must match gull-wing-lqfp-48-7x7-0.5 (not tssop-48).
+        let (rows, chosen) = presets.assess(
+            &engine,
+            &Ask {
+                terminals: Some(48),
+                pitch_mm: Some(0.5),
+                package: Some("LQFP48"),
+                ..Ask::default()
+            },
+        )?;
+        assert_eq!(
+            chosen.as_deref(),
+            Ok("gull-wing/gull-wing-lqfp-48-7x7-0.5"),
+            "LQFP48 should choose gull-wing-lqfp-48-7x7-0.5, got {chosen:?}"
+        );
+        let lqfp = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-lqfp-48-7x7-0.5")
+            .ok_or("missing lqfp-48 row")?;
+        assert!(lqfp.fits, "expected lqfp-48 to fit: {}", lqfp.why);
+        assert!(
+            lqfp.why.contains("named LQFP48"),
+            "expected lqfp-48 to be a named match: {}",
+            lqfp.why
+        );
+        let tssop = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-tssop-48-6.1")
+            .ok_or("missing tssop-48 row")?;
+        assert!(
+            !tssop.fits,
+            "tssop-48 must not fit when LQFP48 is requested: {}",
+            tssop.why
+        );
+
+        // 2. Explicit params constraint `sides = "four"` strictly excludes
+        // two-sided gull-wing-tssop-48-6.1.
+        let mut sides_four = BTreeMap::new();
+        sides_four.insert("sides".to_owned(), "four".to_owned());
+        let (rows, _) = presets.assess(
+            &engine,
+            &Ask {
+                terminals: Some(48),
+                pitch_mm: Some(0.5),
+                params: Some(&sides_four),
+                ..Ask::default()
+            },
+        )?;
+        let tssop = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-tssop-48-6.1")
+            .ok_or("missing tssop-48 row")?;
+        assert!(
+            !tssop.fits && tssop.misses.contains(&"params"),
+            "expected sides=four to exclude tssop-48: {tssop:?}"
+        );
+        let lqfp = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-lqfp-48-7x7-0.5")
+            .ok_or("missing lqfp-48 row")?;
+        assert!(lqfp.fits, "expected sides=four to keep lqfp-48: {lqfp:?}");
+
+        // 3. Guard: "SO-8" matches "SO-8" and still NEVER matches "SO-80".
+        let mut synthetic = loaded()?;
+        let base = synthetic
+            .candidates
+            .as_ref()
+            .and_then(|all| all.iter().find(|c| c.preset == "gull-wing-soic-8-3.9"))
+            .ok_or("soic-8 preset")?;
+        let make_so = |preset: &str, plain_alias: &str, spelled_alias: &str| Candidate {
+            bundle: base.bundle.clone(),
+            shape: base.shape.clone(),
+            generator: base.generator.clone(),
+            preset: preset.into(),
+            scope: base.scope,
+            params: base.params.clone(),
+            lands: Lands::new(&base.shape.pads, |label| {
+                base.shape.polarity.get(label).copied()
+            }),
+            tolerance_nm: base.tolerance_nm,
+            name: format!("gull-wing/{preset}"),
+            names: vec![plain(preset), plain_alias.into()],
+            spelled: vec![spell(preset), spelled_alias.into()],
+            departures: Vec::new(),
+        };
+        let so8_clone = make_so("gull-wing-so-8", "SO8", "SO-8");
+        let so80_clone = make_so("gull-wing-so-80", "SO80", "SO-80");
+        if let Some(cands) = synthetic.candidates.as_mut() {
+            cands.push(so8_clone);
+            cands.push(so80_clone);
+        }
+        let (rows, chosen) = synthetic.assess(
+            &engine,
+            &Ask {
+                terminals: Some(8),
+                package: Some("SO-8"),
+                ..Ask::default()
+            },
+        )?;
+        assert_eq!(chosen.as_deref(), Ok("gull-wing/gull-wing-so-8"));
+        let so8_row = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-so-8")
+            .ok_or("missing synthetic so-8 row")?;
+        assert!(
+            so8_row.fits && so8_row.why.contains("named SO-8"),
+            "SO-8 must match SO-8: {so8_row:?}"
+        );
+        let so80_row = rows
+            .iter()
+            .find(|r| r.preset == "gull-wing-so-80")
+            .ok_or("missing synthetic so-80 row")?;
+        assert!(
+            !so80_row.fits && so80_row.why.contains("not named SO-8"),
+            "SO-8 must never match SO-80: {so80_row:?}"
+        );
         Ok(())
     }
 }

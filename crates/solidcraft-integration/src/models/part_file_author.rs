@@ -99,6 +99,28 @@ impl BoolOp {
     }
 }
 
+/// Sketch plane for [`SolidOp::ExtrudePolygon`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum SketchPlane {
+    #[default]
+    #[serde(alias = "xy")]
+    XY,
+    #[serde(alias = "xz")]
+    XZ,
+    #[serde(alias = "yz")]
+    YZ,
+}
+
+impl SketchPlane {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::XY => "XY",
+            Self::XZ => "XZ",
+            Self::YZ => "YZ",
+        }
+    }
+}
+
 fn default_z_axis() -> [f64; 3] {
     [0.0, 0.0, 1.0]
 }
@@ -142,8 +164,12 @@ pub enum SolidOp {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<SketchPlane>,
         #[serde(default)]
         z: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<f64>,
         points: Vec<[f64; 2]>,
         height: f64,
         #[serde(default)]
@@ -445,7 +471,9 @@ fn validate_op(
         SolidOp::ExtrudePolygon {
             name,
             body_name,
+            plane: _,
             z,
+            offset,
             points,
             height,
             operation,
@@ -457,6 +485,14 @@ fn validate_op(
                 check_label(bn, MAX_NAME_LEN, &format!("{ctx}.body_name"))?;
             }
             check_coord(*z, &format!("{ctx}.z"))?;
+            if let Some(off) = offset {
+                check_coord(*off, &format!("{ctx}.offset"))?;
+                if z.abs() > 1e-12 {
+                    return Err(Error::Invalid(format!(
+                        "part_file_author.{ctx}: cannot specify both non-zero z ({z}) and offset ({off})"
+                    )));
+                }
+            }
             validate_polygon(points, &ctx)?;
             check_pos_dim(*height, &format!("{ctx}.height"))?;
             validate_bool_targets(*operation, targets, &ctx)?;
@@ -721,18 +757,22 @@ fn execute_op(session: &mut Session, idx: usize, op: &SolidOp) -> Result<()> {
         SolidOp::ExtrudePolygon {
             name,
             body_name,
+            plane,
             z,
+            offset,
             points,
             height,
             operation,
             targets,
             material,
         } => {
+            let sketch_plane = plane.unwrap_or_default();
+            let effective_offset = offset.unwrap_or(*z);
             let sketch_name = format!("{name} sketch #{idx}");
             let mut sketch_params = Map::new();
-            sketch_params.insert("plane".into(), json!("XY"));
-            if z.abs() > 1e-12 {
-                sketch_params.insert("offset".into(), json!(z));
+            sketch_params.insert("plane".into(), json!(sketch_plane.as_str()));
+            if effective_offset.abs() > 1e-12 {
+                sketch_params.insert("offset".into(), json!(effective_offset));
             }
             sketch_params.insert("name".into(), json!(sketch_name));
             exec(session, "sketch.create", Value::Object(sketch_params))?;

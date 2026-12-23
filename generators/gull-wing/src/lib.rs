@@ -458,6 +458,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
     ];
     params.push(sparksmith_generator_sdk::marking::param());
     params.push(sparksmith_generator_sdk::marking::height_param());
+    params.push(sparksmith_generator_sdk::marking::pin1_dot_diameter_param());
     let rule = |text: &str, fields: &[&str]| Rule {
         text: text.into(),
         fields: fields.iter().map(|f| (*f).into()).collect(),
@@ -552,6 +553,8 @@ struct Dims {
     ep_paste_percent: i64,
     /// Explicit exposed pad terminal designation (empty: `pins + 1`).
     ep_terminal: String,
+    /// Optional explicit pin-1 dot diameter override (0: auto).
+    pin1_dot_diameter: i64,
 }
 
 type Point2 = [i64; 2];
@@ -720,6 +723,9 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         ep_body_width: args.int("ep_body_width").map_err(one)?,
         ep_paste_percent: args.int("ep_paste_percent").map_err(one)?,
         ep_terminal: args.text("ep_terminal").map_err(one)?.to_string(),
+        pin1_dot_diameter: args
+            .int(sparksmith_generator_sdk::marking::PIN1_DOT_DIAMETER_KEY)
+            .map_err(one)?,
     };
     let mut problems = Vec::new();
     let mut rule = |ok: bool, field: &str, message: String| {
@@ -1205,6 +1211,14 @@ fn model(d: &Dims) -> v1::Model {
         set("ep_body_length", ep_bx);
         set("ep_body_width", ep_by);
     }
+    if d.pin1_dot_diameter > 0 {
+        let short = d.body_length.min(d.body_width);
+        let max_r = div_round(short, 6).unwrap_or(0).max(1);
+        let r = div_round(d.pin1_dot_diameter, 2)
+            .unwrap_or(1)
+            .clamp(1, max_r);
+        set("dimple_radius", r);
+    }
     let asset = match (d.four, d.bevel, d.has_ep()) {
         (true, _, false) => parts::GULL_WING_FOUR_SIDED,
         (true, _, true) => parts::GULL_WING_FOUR_SIDED_EP,
@@ -1317,6 +1331,9 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         .unwrap_or(outline.max[1]);
     let mut silk = land::silk_outline(&pads, outline, mask_expansion);
     silk.push(land::silk_designator(outline, top));
+    let silk_dot_r =
+        sparksmith_generator_sdk::marking::pin1_dot_radius(&args, PIN_ONE_DOT_RADIUS_NM)
+            .map_err(|p| vec![p])?;
     if d.leads() > 2
         && let Some(first) = pads.first()
     {
@@ -1329,10 +1346,10 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
                         - half
                         - mask_expansion.max(0)
                         - land::SILK_PAD_CLEARANCE_NM
-                        - 2 * PIN_ONE_DOT_RADIUS_NM,
+                        - 2 * silk_dot_r,
                     first.at[1],
                 ],
-                radius_nm: PIN_ONE_DOT_RADIUS_NM,
+                radius_nm: silk_dot_r,
             },
             stroke_nm: 0,
             fill: Fill::Solid,
