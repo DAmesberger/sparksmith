@@ -371,7 +371,9 @@ fn leading_unit_token(rest: &str) -> Option<&str> {
     None
 }
 
-/// Whether `chars[end..]` begins with a known unit incompatible with `unit`.
+/// Whether `chars[end..]` begins with a known unit incompatible with `unit`,
+/// or continues directly into an asymmetric negative-number callout with an
+/// incompatible unit (e.g. `0 -8°`, `0 -10°`, `0 -8 deg`).
 fn has_incompatible_unit(chars: &[char], end: usize, unit: Option<&str>) -> bool {
     let Some(want) = unit else {
         return false;
@@ -380,7 +382,43 @@ fn has_incompatible_unit(chars: &[char], end: usize, unit: Option<&str>) -> bool
     if matches_unit(&rest, want) {
         return false;
     }
-    leading_unit_token(&rest).is_some()
+    if leading_unit_token(&rest).is_some() {
+        return true;
+    }
+    if let Some(after_dash) = rest
+        .strip_prefix('-')
+        .or_else(|| rest.strip_prefix('–'))
+        .or_else(|| rest.strip_prefix('—'))
+        .or_else(|| rest.strip_prefix('−'))
+    {
+        let bytes = after_dash.as_bytes();
+        let mut idx = 0;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                idx += 1;
+            } else if matches!(b, b'.' | b',')
+                && !saw_dot
+                && saw_digit
+                && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit)
+            {
+                saw_dot = true;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if saw_digit {
+            let tail = after_dash[idx..].trim_start_matches([' ', '\t']);
+            if !matches_unit(tail, want) && leading_unit_token(tail).is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// If `chars[begin..end]` is directly enclosed in matching reference
@@ -494,29 +532,116 @@ fn word_printed(text_lower: &str, word: &str) -> bool {
     })
 }
 
+fn linear_unit_aliases(unit_lower: &str) -> Option<&'static [&'static str]> {
+    match unit_lower {
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(&[
+            "mm",
+            "millimeters",
+            "millimetres",
+            "millimeter",
+            "millimetre",
+        ]),
+        "in" | "inch" | "inches" => Some(&["in", "inch", "inches"]),
+        "mil" | "mils" => Some(&["mil", "mils"]),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(&[
+            "cm",
+            "centimeters",
+            "centimetres",
+            "centimeter",
+            "centimetre",
+        ]),
+        "um" | "µm" | "μm" | "micrometer" | "micrometers" | "micrometre" | "micrometres"
+        | "micron" | "microns" => Some(&[
+            "um",
+            "µm",
+            "μm",
+            "micrometers",
+            "micrometres",
+            "micrometer",
+            "micrometre",
+            "microns",
+            "micron",
+        ]),
+        _ => None,
+    }
+}
+
+fn phrase_with_trailing_boundary(text_lower: &str, phrase: &str) -> bool {
+    text_lower.match_indices(phrase).any(|(at, _)| {
+        let after = text_lower[at + phrase.len()..].chars().next();
+        !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Whether any line of `text` explicitly declares a drawing-wide linear unit
+/// matching `unit` (case-insensitive), such as `"All linear dimensions are in
+/// millimeters."`, `"PACKAGE OUTLINE (mm)"`, `"UNITS: mm"`, or `"DIMENSIONS [mm]"`.
+fn page_declares_unit(text: &str, unit: &str) -> bool {
+    const CONTEXT_WORDS: [&str; 8] = [
+        "dimension",
+        "dimensions",
+        "unit",
+        "units",
+        "scale",
+        "outline",
+        "layout",
+        "drawing",
+    ];
+    let unit_lower = unit.to_lowercase();
+    let Some(aliases) = linear_unit_aliases(&unit_lower) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let collapsed: String = line
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !CONTEXT_WORDS
+            .iter()
+            .any(|kw| word_printed(&collapsed, kw))
+        {
+            return false;
+        }
+        aliases.iter().any(|alias| {
+            let in_phrase = format!("in {alias}");
+            let colon_spaced = format!(": {alias}");
+            let colon_tight = format!(":{alias}");
+            let paren = format!("({alias})");
+            let bracket = format!("[{alias}]");
+            word_printed(&collapsed, &in_phrase)
+                || phrase_with_trailing_boundary(&collapsed, &colon_spaced)
+                || phrase_with_trailing_boundary(&collapsed, &colon_tight)
+                || collapsed.contains(&paren)
+                || collapsed.contains(&bracket)
+        })
+    })
+}
+
 /// `unit` printed in `text` as a word of its own, any case (including spelled-out
-/// `millimeters` / `millimetres` when `unit` is `mm`).
+/// aliases for linear units such as `millimeters` / `millimetres` for `mm`).
 fn unit_printed(text: &str, unit: &str) -> bool {
     let text_lower = text.to_lowercase();
     let unit_lower = unit.to_lowercase();
     if word_printed(&text_lower, &unit_lower) {
         return true;
     }
-    if unit_lower == "mm" {
-        return ["millimeters", "millimetres", "millimeter", "millimetre"]
-            .iter()
-            .any(|alias| word_printed(&text_lower, alias));
+    if let Some(aliases) = linear_unit_aliases(&unit_lower) {
+        return aliases.iter().any(|alias| word_printed(&text_lower, alias));
     }
     false
 }
 
 /// The page holds the value: see [`ValueOnPageReply::found`].
-fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool) -> bool {
+fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool, page_declares_unit: bool) -> bool {
     match unit {
         None => !hits.is_empty(),
         Some(_) => hits.iter().any(|h| {
             h.with_unit
-                || ((h.kind != MatchKind::Exact || h.reference_bracketed) && unit_on_page)
+                || ((h.kind != MatchKind::Exact
+                    || h.reference_bracketed
+                    || page_declares_unit)
+                    && unit_on_page)
         }),
     }
 }
@@ -718,9 +843,10 @@ impl Session {
         };
         let unit = params.unit.as_deref();
         let on_page = |text: &str| unit.is_some_and(|u| unit_printed(text, u));
+        let declares = |text: &str| unit.is_some_and(|u| page_declares_unit(text, u));
         let hits = printed(text, value, unit);
         let unit_on_page = on_page(text);
-        let found = holds(&hits, unit, unit_on_page);
+        let found = holds(&hits, unit, unit_on_page, declares(text));
         let page_chars = text.chars().filter(|c| !c.is_whitespace()).count();
         let page_text = match page_chars {
             0 => PageText::None,
@@ -743,7 +869,7 @@ impl Session {
             pages
                 .iter()
                 .filter(|(n, _)| *n != params.page)
-                .filter(|(_, t)| holds(&printed(t, value, unit), unit, on_page(t)))
+                .filter(|(_, t)| holds(&printed(t, value, unit), unit, on_page(t), declares(t)))
                 .map(|(n, _)| *n)
                 .take(MAX_ELSEWHERE)
                 .collect()
@@ -781,7 +907,8 @@ mod unit_tests {
     fn found_on_text(text: &str, value: f64, unit: Option<&str>) -> bool {
         let hits = printed(text, value, unit);
         let unit_on_page = unit.is_some_and(|u| unit_printed(text, u));
-        holds(&hits, unit, unit_on_page)
+        let declares_unit = unit.is_some_and(|u| page_declares_unit(text, u));
+        holds(&hits, unit, unit_on_page, declares_unit)
     }
 
     #[test]
@@ -853,5 +980,45 @@ mod unit_tests {
             5.8,
             Some("mm")
         ));
+    }
+
+    #[test]
+    fn ti_drawing_unit_declaration_accepts_bare_linear_dimensions_and_rejects_angles_and_prose() {
+        let ti_page =
+            "1. All linear dimensions are in millimeters.\n1.3\nB\n1.1\n0.6 MAX\n2X 0 -10°";
+        assert!(page_declares_unit(ti_page, "mm"));
+        for valid_mm in [1.3, 1.1, 0.6] {
+            assert!(
+                found_on_text(ti_page, valid_mm, Some("mm")),
+                "expected {valid_mm} mm to pass on TI drawing"
+            );
+        }
+        // Asymmetric angle callout `0 -10°` must stay strictly rejected as mm.
+        for angle_val in [0.0, 8.0, 10.0, -10.0] {
+            assert!(
+                !found_on_text(ti_page, angle_val, Some("mm")),
+                "angle value {angle_val} must not match as mm on TI drawing"
+            );
+        }
+        assert!(!found_on_text(
+            "PACKAGE OUTLINE (mm)\nLEAD ANGLE 0 -8° AND 0 -8 deg",
+            0.0,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "PACKAGE OUTLINE (mm)\nLEAD ANGLE 0 -8° AND 0 -8 deg",
+            8.0,
+            Some("mm")
+        ));
+
+        // Bare numbers on prose pages without an explicit drawing-wide unit declaration stay refused.
+        let prose_with_mm = "The device comes in a compact 3 mm x 3 mm package.\nPin 1 is VIN and section 1.3 describes startup.\n1.1";
+        assert!(!page_declares_unit(prose_with_mm, "mm"));
+        assert!(!found_on_text(prose_with_mm, 1.3, Some("mm")));
+        assert!(!found_on_text(prose_with_mm, 1.1, Some("mm")));
+        // Even if the word "drawing" and "mm" both appear in prose without a declaration phrase.
+        let prose_drawing = "See the package drawing for the 5 mm standoff height.\n1.3";
+        assert!(!page_declares_unit(prose_drawing, "mm"));
+        assert!(!found_on_text(prose_drawing, 1.3, Some("mm")));
     }
 }

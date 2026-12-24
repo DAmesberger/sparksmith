@@ -35,9 +35,31 @@ pub fn split_inline_conditions(raw: &str) -> (&str, Vec<String>) {
     (head.trim(), conditions)
 }
 
+/// Replace `from` with `to` whenever `from` is not immediately followed by an
+/// ASCII alphabetic character, so SI-prefixed tokens like `kOhm` or `mVdc`
+/// normalize cleanly without corrupting longer words.
+fn replace_unit_token(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(from) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + from.len()..];
+        let continues_word = after.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+        if continues_word {
+            out.push_str(from);
+        } else {
+            out.push_str(to);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Normalize printed datasheet unit notations to the canonical symbols of
-/// `kind` (Unicode minus, Celsius spacing, and compound slash units such as
-/// `V/µs` -> `V·µs⁻¹` when the quantity kind defines the reciprocal symbol).
+/// `kind` (Unicode minus, Celsius spacing, AC/DC/RMS/peak voltage and current
+/// suffixes, frequency/resistance case variants, and compound slash units such
+/// as `V/µs` -> `V·µs⁻¹` when the quantity kind defines the reciprocal symbol).
 fn normalize_unit_text(text: &str, kind: &QuantityKind) -> String {
     let mut normalized = text.trim().replace('\u{2212}', "-");
     if kind.units.resolve("°C").is_some() {
@@ -46,6 +68,34 @@ fn normalize_unit_text(text: &str, kind: &QuantityKind) -> String {
             .replace("ºC", "°C")
             .replace("º C", "°C")
             .replace("deg C", "°C");
+    }
+    if kind.units.resolve("V").is_some() {
+        for from in ["Vrms", "VRMS", "Vdc", "VDC", "Vac", "VAC", "Vpk"] {
+            normalized = replace_unit_token(&normalized, from, "V");
+        }
+    }
+    if kind.units.resolve("A").is_some() {
+        for from in ["Arms", "ARMS", "Adc", "ADC", "Aac", "AAC"] {
+            normalized = replace_unit_token(&normalized, from, "A");
+        }
+    }
+    for (from, to) in [
+        ("KHZ", "kHz"),
+        ("Khz", "kHz"),
+        ("MHZ", "MHz"),
+        ("Mhz", "MHz"),
+        ("GHZ", "GHz"),
+        ("Ghz", "GHz"),
+        ("HZ", "Hz"),
+    ] {
+        if kind.units.resolve(to).is_some() {
+            normalized = replace_unit_token(&normalized, from, to);
+        }
+    }
+    if kind.units.resolve("Ω").is_some() {
+        for from in ["OHM", "Ohm", "ohm"] {
+            normalized = replace_unit_token(&normalized, from, "Ω");
+        }
     }
     if let Some((before, denom)) = normalized.rsplit_once('/') {
         let denom = denom.trim();
@@ -175,9 +225,10 @@ pub fn parse_printed_value(
                     min: low_parsed.si,
                     max: high_parsed.si,
                 }
-            } else if normalized.starts_with(['+', '-']) {
-                // Single explicitly signed quantity (e.g. `+200 mA` source-only
-                // or `-200 mA` sink-only) stored as a degenerate signed range.
+            } else {
+                // Single quantity (explicitly signed like `+200 mA` / `-200 mA`
+                // or unsigned positive like `48 mA` / `8 mA`) with an explicit
+                // unit, stored as a degenerate range.
                 let parsed =
                     quantity::parse(&normalized, &kind_ref.units, &kind_ref.default_unit)?;
                 if !has_explicit_unit(&parsed, kind_ref) {
@@ -189,10 +240,6 @@ pub fn parse_printed_value(
                     min: parsed.si,
                     max: parsed.si,
                 }
-            } else {
-                return Err(Error::Invalid(format!(
-                    "‘{trimmed}’ is not a range or signed quantity with a unit"
-                )));
             };
             fields::check_value(&value, value_type, kind)?;
             Ok(value)
@@ -334,7 +381,7 @@ pub(crate) fn apply_datasheet(
     if sheet
         .ratings
         .iter()
-        .any(|r| std_fields.local(&document.project.library, &r.field).is_none())
+        .any(|r| !std_fields.has_latest(&document.project.library, &r.field))
     {
         import_bundle(document, &standard_fields::bundle()?)?;
     }
@@ -1636,6 +1683,147 @@ mod tests {
         )?;
         assert_eq!(part_ok.specs.len(), 1);
         assert_eq!(part_ok.specs[0].conditions, vec!["For VR ≥ 2.5V"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unit_suffix_normalization_unsigned_range_and_rev2_negative_voltages() -> Result<()> {
+        let (mut engine, comp) = demo_drafted_component()?;
+        let (part_id, part) = draft_part_with_ratings(
+            &mut engine,
+            comp,
+            "Alpha & Omega",
+            "AO3401A",
+            "AO3401A.pdf",
+            vec![
+                PrintedRating {
+                    field: "Rated voltage".into(),
+                    value: "12 Vdc".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "1.0 KHZ".into(),
+                    meaning: SpecMeaning::Typical,
+                    kind: Some(RatingKind::Typical),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Output current".into(),
+                    value: "48 mA".into(),
+                    meaning: SpecMeaning::MinimumRating,
+                    kind: Some(RatingKind::Capability),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Drain-source voltage (VDS)".into(),
+                    value: "-20V".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Forward voltage".into(),
+                    value: "-0.83 V".into(),
+                    meaning: SpecMeaning::Typical,
+                    kind: Some(RatingKind::Typical),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+            ],
+        )?;
+
+        let vrated = spec_by_name(&engine, &part, "Rated voltage")
+            .ok_or_else(|| Error::NotFound("Rated voltage".into()))?;
+        assert!(matches!(&vrated.value, FieldValue::Quantity { si, .. } if si.to_string() == "12"));
+
+        let freq = spec_by_name(&engine, &part, "Frequency")
+            .ok_or_else(|| Error::NotFound("Frequency".into()))?;
+        assert!(matches!(&freq.value, FieldValue::Quantity { si, .. } if si.to_string() == "1000"));
+
+        let iout = spec_by_name(&engine, &part, "Output current")
+            .ok_or_else(|| Error::NotFound("Output current".into()))?;
+        assert!(matches!(
+            &iout.value,
+            FieldValue::Range { min, max } if min.to_string() == "0.048" && max.to_string() == "0.048"
+        ));
+
+        let vds = spec_by_name(&engine, &part, "Drain-source voltage (VDS)")
+            .ok_or_else(|| Error::NotFound("Drain-source voltage (VDS)".into()))?;
+        assert_eq!(vds.field.revision, crate::ids::Revision(2));
+        assert!(matches!(&vds.value, FieldValue::Quantity { si, .. } if si.to_string() == "-20"));
+
+        let vf = spec_by_name(&engine, &part, "Forward voltage")
+            .ok_or_else(|| Error::NotFound("Forward voltage".into()))?;
+        assert_eq!(vf.field.revision, crate::ids::Revision(2));
+        assert!(matches!(&vf.value, FieldValue::Quantity { si, .. } if si.to_string() == "-0.83"));
+
+        // Bare unitless numbers are still rejected on Range fields.
+        let _ctx = standards::Context::fixture()?.enter();
+        let std_fields = &standards::get()?.fields;
+        let out_field = std_fields
+            .local(&engine.project().library, "Output current")
+            .ok_or_else(|| Error::NotFound("Output current field".into()))?;
+        let out_view = engine
+            .project()
+            .library
+            .field_view(out_field)
+            .ok_or_else(|| Error::NotFound("Output current view".into()))?;
+        assert!(
+            parse_printed_value("48", &out_view.field.definition.value_type, out_view.kind_body())
+                .is_err()
+        );
+
+        // Additional normalized unit variants (VAC/Vrms/Vpk/Adc/Arms/MHZ/GHZ/HZ/OHM/Ohm).
+        let v_field = std_fields
+            .local(&engine.project().library, "Rated voltage")
+            .ok_or_else(|| Error::NotFound("Rated voltage field".into()))?;
+        let v_view = engine
+            .project()
+            .library
+            .field_view(v_field)
+            .ok_or_else(|| Error::NotFound("Rated voltage view".into()))?;
+        for (raw, expected) in [
+            ("24 VDC", "24"),
+            ("120 Vrms", "120"),
+            ("240 VAC", "240"),
+            ("5 Vpk", "5"),
+        ] {
+            let parsed = parse_printed_value(raw, &v_view.field.definition.value_type, v_view.kind_body())?;
+            assert!(
+                matches!(&parsed, FieldValue::Quantity { si, .. } if si.to_string() == expected),
+                "unexpected parse for {raw}: {parsed:?}"
+            );
+        }
+        let r_field = std_fields
+            .local(&engine.project().library, "Resistance")
+            .ok_or_else(|| Error::NotFound("Resistance field".into()))?;
+        let r_view = engine
+            .project()
+            .library
+            .field_view(r_field)
+            .ok_or_else(|| Error::NotFound("Resistance view".into()))?;
+        for (raw, expected) in [("100 OHM", "100"), ("10 kOhm", "10000"), ("4.7 kohm", "4700")] {
+            let parsed = parse_printed_value(raw, &r_view.field.definition.value_type, r_view.kind_body())?;
+            assert!(
+                matches!(&parsed, FieldValue::Quantity { si, .. } if si.to_string() == expected),
+                "unexpected parse for {raw}: {parsed:?}"
+            );
+        }
+
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![comp, part_id],
+                close: true,
+            }),
+        )?;
         Ok(())
     }
 }

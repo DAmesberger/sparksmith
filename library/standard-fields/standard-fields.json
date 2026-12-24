@@ -1257,6 +1257,138 @@
           "lineage": "b386e5af192c440d86f1a4d379e216c4"
         }
       ]
+    },
+    {
+      "lineage": "0eeb669094bf434ab801ff44513db708",
+      "revision": 2,
+      "kind": "field",
+      "meta": {
+        "name": "Forward voltage",
+        "description": "Built-in field: an LED's or diode's forward voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": null,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "1f4a82c9e6d347b1a50c8e2d749f6b31",
+      "revision": 2,
+      "kind": "field",
+      "meta": {
+        "name": "Output voltage",
+        "description": "Built-in field: a regulator's or converter's regulated output voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": null,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "6e31905ac4d74fb8b1ac5f8e249d6175",
+      "revision": 2,
+      "kind": "field",
+      "meta": {
+        "name": "Gate threshold voltage (VGS(th))",
+        "description": "Built-in field: a MOSFET's gate-source threshold voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": null,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "7f42a16bd5e840c9c2bd609f35ae7284",
+      "revision": 2,
+      "kind": "field",
+      "meta": {
+        "name": "Drain-source voltage (VDS)",
+        "description": "Built-in field: a MOSFET's maximum drain-source breakdown voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": null,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
     }
   ],
   "assets": []

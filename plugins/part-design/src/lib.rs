@@ -72,12 +72,12 @@ impl State {
             return;
         }
         let note = match self.review_notes.len() {
-            0..=7 => ReviewNote {
+            0..=15 => ReviewNote {
                 code: code.into(),
                 pin,
-                message: cut_to(&message, 160),
+                message: cut_to(&message, 384),
             },
-            8 => ReviewNote {
+            16 => ReviewNote {
                 code: "review.truncated".into(),
                 pin: None,
                 message: "Additional concerns were found. Inspect the full workflow and drafts."
@@ -867,6 +867,9 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
+    /// Compact cross-chunk non-exempt pin tracker: `(pin_number, name, is_active_low)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_pins: Vec<(String, String, bool)>,
     /// How many of the package's terminals the rows written so far number,
     /// as the engine counts them after each edit: once they reach the
     /// package's count, the pin table has ended.
@@ -2005,7 +2008,7 @@ pub fn report(state: &mut State, stage: &str, status: &str, reason: &str) {
 
 /// `text` cut to at most `max` bytes on a character boundary, with an
 /// ellipsis where it was cut.
-fn cut_to(text: &str, max: usize) -> String {
+pub(crate) fn cut_to(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.into();
     }
@@ -3313,6 +3316,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_cited: 0,
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
+                committed_pins: Vec::new(),
                 numbered: 0,
                 ep_terminals: 0,
                 chunk_attempt: 0,
@@ -3902,6 +3906,21 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         Some(_) => Page::default(),
                     };
                     match pins::verify_exposed_pad_on_package_pages(&mut state, &page.text) {
+                        Some(why) if state.host_vision => {
+                            let mut pkg_pages = state.pages.package_page_list();
+                            pkg_pages.truncate(4);
+                            if pkg_pages.is_empty() {
+                                pins::refused(&mut state, why)
+                            } else {
+                                state.note = format!(
+                                    "The exposed pad could not be verified in extracted text of the package drawing pages ({why}). Confirm the exposed pad visually from the rendered package page image(s)."
+                                );
+                                state.pin_image_pages = pkg_pages;
+                                state.pin_images.clear();
+                                state.pin_page_image_read = false;
+                                ask(&mut state, "pin-page-image", Phase::PinText)
+                            }
+                        }
                         Some(why) => pins::refused(&mut state, why),
                         None => pins::check_errata_and_advance(&mut state, &page.text),
                     }
@@ -4552,13 +4571,35 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         state.code.clear();
                         refused(&mut state, "package", Phase::Package, limit, why)
                     } else {
-                        // A text too long for one look leaves the code
-                        // unverified, and says so.
+                        // A text too long for one look, sparse drawing text, or
+                        // image-only pages leave the code unverified, and say so.
                         let status = if found {
                             Status::Settled
                         } else {
                             Status::Unverified
                         };
+                        let has_text = searchable(&text.text);
+                        let unverified_note = match (found, cut, has_text) {
+                            (true, _, _) => "",
+                            (false, true, _) => "the pages' text was too long to search whole",
+                            (false, false, true) => {
+                                "the pages have sparse searchable text and the package code was not printed in text; requires visual confirmation"
+                            }
+                            (false, false, false) => {
+                                "the pages are drawings with no text to search"
+                            }
+                        };
+                        if !found {
+                            state.flag(
+                                "package.code_unverified",
+                                None,
+                                format!(
+                                    "Package code \"{}\" could not be verified in extracted text on pages {} ({unverified_note}).",
+                                    state.code,
+                                    pages_to_read(&state.pages)
+                                ),
+                            );
+                        }
                         let mut settled = decision(
                             "package/code",
                             KIND_CODE,
@@ -4567,19 +4608,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 &state.code,
                                 "model",
                                 format!("Read from pages {}.", pages_to_read(&state.pages)),
-                                vec![verified(
-                                    "written-on-page",
-                                    found,
-                                    match (found, cut) {
-                                        (true, _) => "",
-                                        (false, true) => {
-                                            "the pages' text was too long to search whole"
-                                        }
-                                        (false, false) => {
-                                            "the pages are drawings with no text to search"
-                                        }
-                                    },
-                                )],
+                                vec![verified("written-on-page", found, unverified_note)],
                                 if found {
                                     Confidence::High
                                 } else {
@@ -5876,9 +5905,7 @@ fn handle_pages_revise(
     };
     let Some((first, last)) = range else {
         state.page_revise_invalid = state.page_revise_invalid.saturating_add(1);
-        if parsed.value.trim().eq_ignore_ascii_case("revise_pages")
-            || state.page_revise_invalid >= 2
-        {
+        if state.page_revise_invalid >= 2 {
             return pins::give_up_after_revise(state);
         }
         state.note =
@@ -5928,6 +5955,7 @@ fn handle_pages_revise(
     state.pin_page_image_read = false;
     state.any_pin_page_image = false;
     state.pin_polarity_evidence.clear();
+    state.committed_pins.clear();
     let by = respondent(actor);
     let settled = decision(
         "pages/revise",
@@ -8014,6 +8042,176 @@ mod tests {
             recommended.is_empty(),
             "unnamed multi-choice match must leave recommended empty: {recommended:?} ({decision:?})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rc2_pages_revise_ep_image_fallback_1955_code_flag_and_flag_caps() -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            refusal: None,
+            revision: None,
+        };
+
+        // 1. `pages/revise`: clicking `"revise_pages"` without a page range re-asks on first click
+        //    (does NOT immediately give up), keeps candidate title with format hint, and gives up on 2nd invalid click.
+        let mut st_rev = started("ST LSM6DS3")?;
+        st_rev.sheets = vec![Sheet {
+            title: "lsm.pdf".into(),
+            pages: 50,
+        }];
+        st_rev.pages.document = "lsm.pdf".into();
+        st_rev.pages.pin_table = 10;
+        st_rev.note = "A very long verification failure message ".repeat(6);
+        st_rev.open.clear();
+        let rev_reqs = ask(&mut st_rev, "pages-revise", Phase::Pins);
+        let [Request::Decide { id: rev_id, decision: rev_dec, .. }] = rev_reqs.as_slice() else {
+            return Err(format!("expected pages-revise Decide: {rev_reqs:?}"));
+        };
+        assert!(
+            rev_dec
+                .candidates
+                .iter()
+                .any(|c| c.value == "revise_pages" && c.title.contains("18-20")),
+            "revise_pages candidate title must carry format hint: {:?}",
+            rev_dec.candidates
+        );
+        let (st_rev1, reqs_rev1) = step(
+            Some(st_rev),
+            Event::Answer {
+                id: *rev_id,
+                action: "choose".into(),
+                values: r#"{"value":"revise_pages"}"#.into(),
+                actor: "person".into(),
+            },
+        )?;
+        let [Request::Decide { id: rev_id2, decision: rev_dec2, .. }] = reqs_rev1.as_slice() else {
+            return Err(format!("first revise_pages click must re-ask, not give up: {reqs_rev1:?}"));
+        };
+        assert_eq!(rev_dec2.id, "pages/revise");
+        assert_eq!(st_rev1.page_revise_invalid, 1);
+        let (st_rev2, _) = step(
+            Some(st_rev1),
+            Event::Answer {
+                id: *rev_id2,
+                action: "choose".into(),
+                values: r#"{"value":"revise_pages"}"#.into(),
+                actor: "person".into(),
+            },
+        )?;
+        assert!(!st_rev2.gave_up.is_empty(), "2nd invalid revise click must gracefully give up");
+
+        // 2. F9 EP `pin-ep-cite` -> `pin-page-image` (`2189`): package drawing without text triggers
+        //    `pin-page-image` for drawing page(s), and return in `handle_cite` keeps normal rows
+        //    Settled while marking EP Unverified / page_image!
+        let mut st_ep = started("TI DRV8874")?;
+        st_ep.host_vision = true;
+        st_ep.terminals = 5;
+        st_ep.pages = Pages {
+            document: "drv.pdf".into(),
+            pin_table: 3,
+            drawing: 22,
+            land_pattern: 23,
+            ..Pages::default()
+        };
+        let mk_seen = |num: &str, name: &str, code: &str, page: u32| {
+            let mut s = pins::Seen::default();
+            s.number = num.into();
+            s.name = name.into();
+            s.code = code.into();
+            s.directions = vec!["power_input".into()];
+            s.page = Some(page);
+            s
+        };
+        st_ep.chunk_rows = vec![
+            mk_seen("1", "VIN", "P", 3),
+            mk_seen("2", "GND", "P", 3),
+            mk_seen("EP", "EP", "", 22),
+        ];
+        st_ep.open.clear();
+        let ep_entry = open(&mut st_ep, "pin-ep-cite", 0);
+        let (mut st_ep, ep_reqs) = step(
+            Some(st_ep),
+            reply_ok(ep_entry.id, r#"{"/text":"=== page 22 ===\nOutline figure only\n=== page 23 ===\nLand figure only\n"}"#),
+        )?;
+        assert!(
+            ep_reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "failed pin-ep-cite on vision host must request pin-page-image: {ep_reqs:?}"
+        );
+        assert_eq!(st_ep.pin_image_pages, vec![22, 23]);
+        st_ep.pin_images = vec!["blob:img22".into(), "blob:img23".into()];
+        st_ep.pin_page_image_read = true;
+        let pin_page = "=== page 3 ===\nPin  Name  Type  Description\n1  VIN  P  Main power supply input\n2  GND  P  Power ground return\n";
+        let cite_reqs = pins::handle_cite(&mut st_ep, pin_page, true);
+        let decs: Vec<_> = cite_reqs
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .collect();
+        let d_vin = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
+        let d_ep = decs.iter().find(|d| d.id == "pin/EP").ok_or("missing pin/EP")?;
+        assert_eq!(d_vin.status, Status::Settled);
+        assert_eq!(d_vin.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
+        assert_eq!(d_ep.status, Status::Unverified);
+        assert_eq!(d_ep.answer.as_ref().map(|a| a.by.as_str()), Some("page_image"));
+
+        // 3. `1955` `package/code` unverified warning: distinguishes sparse-searchable text from
+        //    image-only page and emits `package.code_unverified` flag!
+        let mut st_1955 = started("Nexperia BAT54K")?;
+        st_1955.host_vision = true;
+        st_1955.pages = Pages {
+            document: "bat54.pdf".into(),
+            pin_table: 2,
+            drawing: 5,
+            ..Pages::default()
+        };
+        st_1955.code = "SOT883".into();
+        st_1955.terminals = 2;
+        st_1955.attempts_code = 3;
+        st_1955.attempt = 1;
+        st_1955.open.clear();
+        let v_entry = open(&mut st_1955, "verify", 0);
+        let sparse_drawing =
+            "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
+        let view = json(&BTreeMap::from([("/text", sparse_drawing)]));
+        let (st_after, reqs) = step(Some(st_1955), reply_ok(v_entry.id, &view))?;
+        let recorded = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected package/code decision")?;
+        assert!(
+            recorded.answer.as_ref().is_some_and(|a| a
+                .verified
+                .iter()
+                .any(|c| c.by == "written-on-page" && !c.ok && c.note.contains("sparse searchable text"))),
+            "sparse-searchable drawing must be distinguished from image-only page: {recorded:?}"
+        );
+        assert!(
+            st_after
+                .review_notes
+                .iter()
+                .any(|n| n.code == "package.code_unverified" && n.message.contains("SOT883")),
+            "unverified package/code must emit package.code_unverified flag: {:?}",
+            st_after.review_notes
+        );
+
+        // 4. `State::flag` caps raised to 16 entries (17th is `review.truncated`) and 384-byte message.
+        let mut st_cap = started("CapPart")?;
+        let msg_300 = "x".repeat(300);
+        for i in 0..18 {
+            st_cap.flag("test.note", Some(i.to_string()), msg_300.clone());
+        }
+        assert_eq!(st_cap.review_notes.len(), 17);
+        assert_eq!(st_cap.review_notes[0].message.len(), 300);
+        assert_eq!(st_cap.review_notes[16].code, "review.truncated");
         Ok(())
     }
 }

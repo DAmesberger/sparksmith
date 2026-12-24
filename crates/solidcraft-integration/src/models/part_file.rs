@@ -706,8 +706,27 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
     let mut bodies = Vec::with_capacity(state.bodies.len());
     let mut union: Option<[[f64; 3]; 2]> = None;
     for body in &state.bodies {
-        let b = body.outline_bounds();
-        let bounds = [arr(b.min), arr(b.max)];
+        let mesh = body.mesh();
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for p in &mesh.positions {
+            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                lo[0] = lo[0].min(p.x);
+                lo[1] = lo[1].min(p.y);
+                lo[2] = lo[2].min(p.z);
+                hi[0] = hi[0].max(p.x);
+                hi[1] = hi[1].max(p.y);
+                hi[2] = hi[2].max(p.z);
+                any = true;
+            }
+        }
+        let bounds = if any {
+            [lo, hi]
+        } else {
+            let b = body.outline_bounds();
+            [arr(b.min), arr(b.max)]
+        };
         union = Some(match union {
             None => bounds,
             Some([l, h]) => [
@@ -1395,4 +1414,74 @@ fn marking_cylinder(
         description: format!("the part file's marking cylinder {name}"),
         geometry: SurfaceGeometry::Cylinder(area),
     })
+}
+
+#[cfg(test)]
+mod round_body_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn horizontal_cylinder_seated_at_zero_uses_tight_mesh_bounds()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        crate::ensure_engine_commands();
+        let mut s = Session::default();
+        s.execute("file.new", &json!({"name": "round_body"}))
+            .map_err(|e| format!("{e:?}"))?;
+        let made = s
+            .execute(
+                "solid.cylinder",
+                &json!({
+                    "name": "barrel",
+                    "body_name": "barrel",
+                    "base": [-4.0, 0.0, 2.5],
+                    "axis": [1.0, 0.0, 0.0],
+                    "radius": 2.5,
+                    "height": 8.0,
+                    "operation": "new",
+                }),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let body_name = made["created_bodies"][0].clone();
+        s.execute(
+            "appearance.assign",
+            &json!({"bodies": [body_name], "name": "epoxy-mould", "color": "#202020", "opacity": 1.0}),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let bytes = solidcraft_engine::io::write_design(&s.doc).map_err(|e| format!("{e:?}"))?;
+
+        let evaluated = evaluate(&bytes, &PartValues::new())?;
+        assert!(
+            !evaluated.blocked(),
+            "horizontal cylinder seated at z = 0 must not be blocked: {:?}",
+            evaluated.findings
+        );
+        assert!(
+            evaluated
+                .findings
+                .iter()
+                .all(|f| f.code != "part_file.seating"),
+            "unexpected seating finding: {:?}",
+            evaluated.findings
+        );
+        let (low, names) =
+            seated_bottom_with_name(&evaluated.bodies).ok_or("expected seated bottom")?;
+        assert_eq!(names, vec!["barrel"]);
+        assert!(
+            low.abs() <= SEATING_TOLERANCE_MM,
+            "expected seated bottom near 0.0 mm, got {low} mm"
+        );
+        let derived_part = derived(&evaluated)?;
+        let z_min_mm = derived_part.bounds_nm[0][2].to_mm_f64();
+        let z_max_mm = derived_part.bounds_nm[1][2].to_mm_f64();
+        assert!(
+            z_min_mm.abs() <= SEATING_TOLERANCE_MM,
+            "expected tight z_min ~ 0.0 mm, got {z_min_mm} mm"
+        );
+        assert!(
+            (z_max_mm - 5.0).abs() <= SEATING_TOLERANCE_MM,
+            "expected tight z_max ~ 5.0 mm, got {z_max_mm} mm"
+        );
+        Ok(())
+    }
 }

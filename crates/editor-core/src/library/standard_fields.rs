@@ -113,12 +113,25 @@ impl StandardFields {
                                 record.meta.name
                             ))
                         })?;
-                    units.push((record.meta.name.clone(), set));
+                    if let Some(existing) =
+                        units.iter_mut().find(|(name, _)| *name == record.meta.name)
+                    {
+                        existing.1 = set;
+                    } else {
+                        units.push((record.meta.name.clone(), set));
+                    }
                 }
-                ValueType::Enum { choices: list } => choices.push((
-                    record.meta.name.clone(),
-                    list.iter().map(|c| c.label.clone()).collect(),
-                )),
+                ValueType::Enum { choices: list } => {
+                    let labels: Vec<String> = list.iter().map(|c| c.label.clone()).collect();
+                    if let Some(existing) = choices
+                        .iter_mut()
+                        .find(|(name, _)| *name == record.meta.name)
+                    {
+                        existing.1 = labels;
+                    } else {
+                        choices.push((record.meta.name.clone(), labels));
+                    }
+                }
                 _ => {}
             }
         }
@@ -155,18 +168,49 @@ impl StandardFields {
         self.local_of(library, self.lineage(field)?)
     }
 
-    /// The project's copy of the standard field of `lineage`.
+    /// The project's copy of the standard field of `lineage` (highest revision).
     fn local_of(&self, library: &Library, lineage: SourceLineageId) -> Option<FieldRef> {
         let source = self.library();
         library
             .origins
             .iter()
-            .find(|o| {
+            .filter(|o| {
                 o.local.kind == DefinitionKind::Field
                     && o.origin.library == source
                     && o.origin.lineage == lineage
             })
+            .max_by_key(|o| o.local.revision)
             .map(|o| FieldRef::new(o.local.id, o.local.revision))
+    }
+
+    /// Whether `library` already holds the bundle's latest source revision of
+    /// the standard field named `field`.
+    pub fn has_latest(&self, library: &Library, field: &str) -> bool {
+        let Some(lineage) = self.lineage(field) else {
+            return false;
+        };
+        let Some(latest_source) = self
+            .bundle
+            .records
+            .iter()
+            .filter(|r| r.kind == DefinitionKind::Field && r.lineage == lineage)
+            .map(|r| r.revision)
+            .max()
+        else {
+            return false;
+        };
+        let source = self.library();
+        library
+            .origins
+            .iter()
+            .filter(|o| {
+                o.local.kind == DefinitionKind::Field
+                    && o.origin.library == source
+                    && o.origin.lineage == lineage
+            })
+            .map(|o| o.origin.revision)
+            .max()
+            .is_some_and(|rev| rev >= latest_source)
     }
 
     /// The project's copy of the part value field
@@ -257,4 +301,77 @@ pub fn library_id() -> Option<LibraryId> {
 /// installed, which the program refuses to start without.
 pub fn is_value_field(library: &Library, field: FieldRef) -> bool {
     standards::get().is_ok_and(|s| s.fields.is_value_field(library, field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{DefinitionId, Revision};
+    use crate::library::import;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn units_are_deduplicated_and_local_picks_highest_revision() -> Result<()> {
+        let _ctx = standards::Context::fixture()?.enter();
+        let std_fields = &standards::get()?.fields;
+        let names: Vec<&str> = std_fields.units.iter().map(|(n, _)| n.as_str()).collect();
+        let unique: BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), unique.len(), "duplicate units entries found");
+
+        // Import rev 1 only first, then import full bundle (rev 1 + rev 2).
+        let mut rev1_bundle = std_fields.bundle().clone();
+        rev1_bundle.records.retain(|r| r.revision == Revision(1));
+        let mut library = Library::default();
+        let mut next_id = 1u64;
+        import::import(&mut library, &rev1_bundle, &mut || {
+            let id = DefinitionId(next_id);
+            next_id += 1;
+            Ok(id)
+        })?;
+        for signed_field in [
+            "Drain-source voltage (VDS)",
+            "Forward voltage",
+            "Gate threshold voltage (VGS(th))",
+            "Output voltage",
+        ] {
+            assert!(
+                !std_fields.has_latest(&library, signed_field),
+                "{signed_field} should be outdated at rev 1"
+            );
+            assert_eq!(
+                std_fields.local(&library, signed_field).map(|f| f.revision),
+                Some(Revision(1))
+            );
+        }
+
+        // Re-importing full bundle upgrades to rev 2 while preserving rev 1.
+        import::import(&mut library, std_fields.bundle(), &mut || {
+            let id = DefinitionId(next_id);
+            next_id += 1;
+            Ok(id)
+        })?;
+        for signed_field in [
+            "Drain-source voltage (VDS)",
+            "Forward voltage",
+            "Gate threshold voltage (VGS(th))",
+            "Output voltage",
+        ] {
+            assert!(
+                std_fields.has_latest(&library, signed_field),
+                "{signed_field} should be at latest revision after upgrade"
+            );
+            let field_ref = std_fields
+                .local(&library, signed_field)
+                .ok_or_else(|| Error::NotFound(signed_field.into()))?;
+            assert_eq!(field_ref.revision, Revision(2));
+            let view = library
+                .field_view(field_ref)
+                .ok_or_else(|| Error::NotFound(signed_field.into()))?;
+            assert!(
+                matches!(view.field.definition.value_type, ValueType::Quantity { min: None, .. }),
+                "{signed_field} rev 2 should allow negative values (min: None)"
+            );
+        }
+        Ok(())
+    }
 }

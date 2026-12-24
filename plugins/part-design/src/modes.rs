@@ -863,6 +863,17 @@ pub(crate) fn is_edge_punct(c: char) -> bool {
     )
 }
 
+fn normalize_word_piece(piece: &str) -> String {
+    let mut s = String::with_capacity(piece.len());
+    for ch in piece.chars() {
+        match ch {
+            '\u{2212}' | '\u{2013}' => s.push('-'),
+            _ => s.push(ch.to_ascii_lowercase()),
+        }
+    }
+    s
+}
+
 /// The words of `text`, lower case: split at white space, "/", CJK/fullwidth
 /// punctuation, and transitions between CJK script characters and non-CJK
 /// characters (keeping ASCII-to-ASCII boundaries intact so `IN` never matches
@@ -884,7 +895,7 @@ pub(crate) fn words(text: &str) -> Vec<String> {
             {
                 let piece = raw[start..idx].trim_matches(is_edge_punct);
                 if !piece.is_empty() {
-                    out.push(piece.to_ascii_lowercase());
+                    out.push(normalize_word_piece(piece));
                 }
                 start = idx;
             }
@@ -892,7 +903,7 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         }
         let tail = raw[start..].trim_matches(is_edge_punct);
         if !tail.is_empty() {
-            out.push(tail.to_ascii_lowercase());
+            out.push(normalize_word_piece(tail));
         }
     }
     out
@@ -1190,7 +1201,7 @@ pub(crate) fn words_footnote_stripped(text: &str) -> Vec<String> {
             {
                 let piece = strip_trailing_footnote(&raw[start..idx]).trim_matches(is_edge_punct);
                 if !piece.is_empty() {
-                    out.push(piece.to_ascii_lowercase());
+                    out.push(normalize_word_piece(piece));
                 }
                 start = idx;
             }
@@ -1198,7 +1209,7 @@ pub(crate) fn words_footnote_stripped(text: &str) -> Vec<String> {
         }
         let tail = strip_trailing_footnote(&raw[start..]).trim_matches(is_edge_punct);
         if !tail.is_empty() {
-            out.push(tail.to_ascii_lowercase());
+            out.push(normalize_word_piece(tail));
         }
     }
     out
@@ -2162,5 +2173,11 @@ mod tests {
         }
         assert_eq!(split_trailing_footnote("CS*"), None);
         assert_eq!(split_trailing_footnote("NC*"), None);
+
+        // RC2 (1525): U+2212 minus and U+2013 en-dash normalize to ASCII `-` in words().
+        assert_eq!(words("2 \u{2212}In 3 +In"), vec!["2", "-in", "3", "+in"]);
+        assert_eq!(words("2 \u{2013}In"), vec!["2", "-in"]);
+        assert!(stated("2 \u{2212}In Inverting input", "-In"));
+        assert!(stated("2 \u{2013}In Inverting input", "-In"));
     }
 }

@@ -268,6 +268,15 @@ fn description_with(presets: Vec<Preset>) -> Description {
         )
         .derived_from(&["style", "pitch"]),
         helped(
+            length("body_width", "Body width", 0, 30 * MM, 0, "body"),
+            "Moulded body width across the rows; 0 uses rows × row_pitch.",
+        ),
+        helped(
+            length("drill", "Drill diameter", 0, 5 * MM, 0, "lands"),
+            "Plated hole diameter; 0 estimates from post diagonal + 0.1 mm.",
+        )
+        .visible_unless("style", &[SMD_BOTTOM]),
+        helped(
             length(
                 "land_length",
                 "Land length across the rows",
@@ -396,6 +405,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "pin_above",
             "pin_below",
             "body_height",
+            "body_width",
+            "drill",
             "land_length",
             "land_width",
             "land_span",
@@ -414,6 +425,8 @@ struct Dims {
     pitch: i64,
     row_pitch: i64,
     body_height: i64,
+    body_width: i64,
+    drill: i64,
     pin_side: i64,
     pin_above: i64,
     pin_below: i64,
@@ -430,13 +443,18 @@ impl Dims {
         self.rows * self.columns
     }
 
-    /// The moulded base: one pitch per pin long, one row pitch per row
-    /// wide, centred.
+    fn body_width_nm(&self) -> i64 {
+        if self.body_width > 0 {
+            self.body_width
+        } else {
+            self.rows * self.row_pitch
+        }
+    }
+
+    /// The moulded base: one pitch per pin long, `body_width` (or one row
+    /// pitch per row when `body_width == 0`) wide, centred.
     fn body(&self) -> Box2 {
-        Box2::centred(
-            [0, 0],
-            [self.columns * self.pitch, self.rows * self.row_pitch],
-        )
+        Box2::centred([0, 0], [self.columns * self.pitch, self.body_width_nm()])
     }
 
     /// The centre of pin `k` (from 0, across the rows first).
@@ -472,6 +490,8 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         pitch: args.int("pitch").map_err(one)?,
         row_pitch: args.int("row_pitch").map_err(one)?,
         body_height: args.int("body_height").map_err(one)?,
+        body_width: args.int("body_width").map_err(one)?,
+        drill: args.int("drill").map_err(one)?,
         pin_side: args.int("pin_side").map_err(one)?,
         pin_above: args.int("pin_above").map_err(one)?,
         pin_below: args.int("pin_below").map_err(one)?,
@@ -495,6 +515,20 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
                     "Pins of {} mm side do not fit a {what} of {} mm.",
                     mm(d.pin_side),
                     mm(pitch)
+                ),
+            ));
+        }
+    }
+    if d.body_width > 0 {
+        let min_width = (d.rows - 1) * d.row_pitch + d.pin_side;
+        if d.body_width <= min_width {
+            problems.push(problem(
+                "param.inconsistent",
+                "body_width",
+                format!(
+                    "Body width {} mm must exceed {} mm to enclose the pins.",
+                    mm(d.body_width),
+                    mm(min_width)
                 ),
             ));
         }
@@ -523,22 +557,48 @@ fn style_problem(d: &Dims) -> Option<(&'static str, String)> {
         ))
     };
     match d.style {
-        Style::Pin | Style::Socket if d.land_length > 0 => {
-            let land = drill_and_land(d).1;
-            if d.land_length < land {
-                return Some((
-                    "land_length",
-                    format!(
-                        "An oval land {} mm long is shorter than its {} mm width.",
-                        mm(d.land_length),
-                        mm(land)
-                    ),
-                ));
+        Style::Pin | Style::Socket => {
+            if d.drill > 0 {
+                let diag = diagonal(d.pin_side);
+                if d.drill <= diag {
+                    return Some((
+                        "drill",
+                        format!(
+                            "Drill {} mm is too small for a {} mm square post (diagonal {} mm).",
+                            mm(d.drill),
+                            mm(d.pin_side),
+                            mm(diag)
+                        ),
+                    ));
+                }
+                let pitch = tighter_pitch(d);
+                if d.drill + 2 * MIN_ANNULAR_RING_NM >= pitch {
+                    return Some((
+                        "drill",
+                        format!(
+                            "Drill {} mm leaves no annular ring at a pitch of {} mm.",
+                            mm(d.drill),
+                            mm(pitch)
+                        ),
+                    ));
+                }
+            }
+            if d.land_length > 0 {
+                let land = drill_and_land(d).1;
+                if d.land_length < land {
+                    return Some((
+                        "land_length",
+                        format!(
+                            "An oval land {} mm long is shorter than its {} mm width.",
+                            mm(d.land_length),
+                            mm(land)
+                        ),
+                    ));
+                }
             }
         }
-        Style::Pin | Style::Socket => {}
         Style::SocketSmdBottom => {
-            let width = d.rows * d.row_pitch;
+            let width = d.body_width_nm();
             let pitch = d.pitch.min(d.row_pitch);
             if d.rows != 2 {
                 return Some((
@@ -678,7 +738,15 @@ fn diagonal(side: i64) -> i64 {
 
 /// The drill and land diameters.
 fn drill_and_land(d: &Dims) -> (i64, i64) {
-    drill_and_land_at(d.pin_side, tighter_pitch(d))
+    let pitch = tighter_pitch(d);
+    if d.drill > 0 {
+        let drill = d.drill;
+        let preferred_land = (drill + LAND_EXTRA_NM - DRILL_EXTRA_NM).min(pitch - LAND_GAP_NM);
+        let min_land = drill + 2 * MIN_ANNULAR_RING_NM;
+        let land = preferred_land.max(min_land);
+        return (drill, land);
+    }
+    drill_and_land_at(d.pin_side, pitch)
 }
 
 /// [`drill_and_land`] for posts of `pin_side` at a tighter pitch of
@@ -1153,7 +1221,7 @@ fn mating_port(d: &Dims) -> MatingPort {
         })
         .collect();
 
-    let aperture = [d.columns * d.pitch, d.rows * d.row_pitch];
+    let aperture = [d.columns * d.pitch, d.body_width_nm()];
     ports::pin_header(PinHeaderSpec {
         name: "mating".into(),
         frame: ports::frame([0, 0, origin_z], mating_axis_ppm, ports::POS_X),
@@ -1226,9 +1294,9 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             envelope_nm: [
                 d.columns * d.pitch,
                 if d.style == Style::SocketSmdBottom {
-                    d.tail_span.max(d.rows * d.row_pitch)
+                    d.tail_span.max(d.body_width_nm())
                 } else {
-                    d.rows * d.row_pitch
+                    d.body_width_nm()
                 },
                 d.body_height
                     + if d.style == Style::Pin {
@@ -1321,3 +1389,108 @@ impl Generator for Header {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod custom_param_tests {
+    use super::*;
+
+    fn req_with(overrides: &[(&str, ParamValue)]) -> Request {
+        let mut params = v1::Params::new();
+        for param in description().params() {
+            params.insert(param.key.clone(), param.default.clone());
+        }
+        for (k, v) in overrides {
+            params.insert((*k).into(), v.clone());
+        }
+        Request {
+            abi: v1::ABI,
+            scope: Scope::Component,
+            params,
+        }
+    }
+
+    #[test]
+    fn custom_drill_and_body_width_override_defaults_cleanly() -> Result<(), Vec<Problem>> {
+        // Default drill=0 and body_width=0 match existing 1x4 2.54 mm behavior.
+        let default_gen = Header::generate(&req_with(&[
+            ("rows", ParamValue::Int(1)),
+            ("columns", ParamValue::Int(4)),
+            ("pitch", ParamValue::Int(2_540_000)),
+            ("row_pitch", ParamValue::Int(2_540_000)),
+        ]))?;
+        assert_eq!(default_gen.package.geometry.envelope_nm[1], 2_540_000);
+        for pad in &default_gen.footprint.pads {
+            assert_eq!(
+                pad.hole.as_ref().map(|h| &h.shape),
+                Some(&HoleShape::Round {
+                    diameter_nm: 1_005_097
+                })
+            );
+        }
+
+        // Explicit drill = 1.02 mm and body_width = 2.50 mm produce exact values.
+        let custom_gen = Header::generate(&req_with(&[
+            ("rows", ParamValue::Int(1)),
+            ("columns", ParamValue::Int(4)),
+            ("pitch", ParamValue::Int(2_540_000)),
+            ("row_pitch", ParamValue::Int(2_540_000)),
+            ("drill", ParamValue::Int(1_020_000)),
+            ("body_width", ParamValue::Int(2_500_000)),
+        ]))?;
+        assert_eq!(custom_gen.package.geometry.envelope_nm[1], 2_500_000);
+        // Assembly rectangle spans [-1_250_000, +1_250_000] in Y (exact 2.50 mm).
+        let mut y_min = i64::MAX;
+        let mut y_max = i64::MIN;
+        for g in &custom_gen.footprint.assembly {
+            if let Primitive::Rect { min, max } = g.shape {
+                y_min = y_min.min(min[1]);
+                y_max = y_max.max(max[1]);
+            }
+        }
+        assert_eq!(y_max - y_min, 2_500_000);
+        for pad in &custom_gen.footprint.pads {
+            assert_eq!(
+                pad.hole.as_ref().map(|h| &h.shape),
+                Some(&HoleShape::Round {
+                    diameter_nm: 1_020_000
+                })
+            );
+            let pad_dia = match &pad.shape {
+                PadShape::Circle { diameter_nm } => *diameter_nm,
+                PadShape::Rect { size } => size[0].min(size[1]),
+                other => {
+                    return Err(vec![problem(
+                        "test.unexpected",
+                        "pad",
+                        format!("unexpected pad shape: {other:?}"),
+                    )]);
+                }
+            };
+            assert!(
+                (pad_dia - 1_020_000) / 2 >= MIN_ANNULAR_RING_NM,
+                "annular ring too small for 1.02 mm drill: pad_dia={pad_dia}"
+            );
+        }
+
+        // Validation: drill <= post diagonal is refused.
+        let too_small_drill = Header::generate(&req_with(&[
+            ("pin_side", ParamValue::Int(640_000)),
+            ("drill", ParamValue::Int(900_000)),
+        ]));
+        assert!(too_small_drill
+            .err()
+            .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("drill"))));
+
+        // Validation: body_width <= (rows - 1) * row_pitch + pin_side is refused.
+        let too_narrow_body = Header::generate(&req_with(&[
+            ("rows", ParamValue::Int(2)),
+            ("row_pitch", ParamValue::Int(2_540_000)),
+            ("pin_side", ParamValue::Int(640_000)),
+            ("body_width", ParamValue::Int(3_180_000)),
+        ]));
+        assert!(too_narrow_body
+            .err()
+            .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("body_width"))));
+        Ok(())
+    }
+}
