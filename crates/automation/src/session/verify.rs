@@ -374,7 +374,12 @@ fn leading_unit_token(rest: &str) -> Option<&str> {
 /// Whether `chars[end..]` begins with a known unit incompatible with `unit`,
 /// or continues directly into an asymmetric negative-number callout with an
 /// incompatible unit (e.g. `0 -8°`, `0 -10°`, `0 -8 deg`).
-fn has_incompatible_unit(chars: &[char], end: usize, unit: Option<&str>) -> bool {
+fn has_incompatible_unit(
+    chars: &[char],
+    end: usize,
+    unit: Option<&str>,
+    declared_linear: bool,
+) -> bool {
     let Some(want) = unit else {
         return false;
     };
@@ -382,8 +387,16 @@ fn has_incompatible_unit(chars: &[char], end: usize, unit: Option<&str>) -> bool
     if matches_unit(&rest, want) {
         return false;
     }
-    if leading_unit_token(&rest).is_some() {
-        return true;
+    if let Some(tok) = leading_unit_token(&rest) {
+        // On a mechanical drawing declaring its linear unit (e.g. "All linear
+        // dimensions are in millimeters"), a space-separated uppercase `A` is
+        // GD&T Datum A (e.g. `B 1.3 1.1 A 2.2 2.0`), not Amperes.
+        let is_gdt_datum_a = declared_linear
+            && tok == "A"
+            && chars.get(end).is_some_and(|c| matches!(*c, ' ' | '\t'));
+        if !is_gdt_datum_a {
+            return true;
+        }
     }
     if let Some(after_dash) = rest
         .strip_prefix('-')
@@ -452,6 +465,7 @@ fn bracket_span(chars: &[char], begin: usize, end: usize) -> Option<usize> {
 pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
     let chars: Vec<char> = text.chars().collect();
     let found = numbers(&chars);
+    let declared_linear = unit.is_some_and(|u| page_declares_unit(text, u));
     let mut out = Vec::new();
     let hit = |begin: usize, end: usize, kind: MatchKind| {
         let after_bracket = bracket_span(&chars, begin, end);
@@ -494,9 +508,11 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
         let range = group.len() == 2 && joins == [Join::Range] && v[0] < v[1];
         if row || range {
             let after_bracket = bracket_span(&chars, first.begin, last.end);
-            let incompatible = has_incompatible_unit(&chars, first.end, unit)
-                || has_incompatible_unit(&chars, last.end, unit)
-                || after_bracket.is_some_and(|after| has_incompatible_unit(&chars, after, unit));
+            let incompatible = has_incompatible_unit(&chars, first.end, unit, declared_linear)
+                || has_incompatible_unit(&chars, last.end, unit, declared_linear)
+                || after_bracket.is_some_and(|after| {
+                    has_incompatible_unit(&chars, after, unit, declared_linear)
+                });
             let nom = row.then_some(v[1]);
             if !incompatible
                 && let Some(kind) = within([v[0], v[group.len() - 1]], nom, value)
@@ -510,9 +526,10 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
                 if equal(number, value) && out.len() < MAX_MATCHES {
                     let begin = if negative { n.begin - 1 } else { n.begin };
                     let after_bracket = bracket_span(&chars, begin, n.end);
-                    let incompatible = has_incompatible_unit(&chars, n.end, unit)
-                        || after_bracket
-                            .is_some_and(|after| has_incompatible_unit(&chars, after, unit));
+                    let incompatible = has_incompatible_unit(&chars, n.end, unit, declared_linear)
+                        || after_bracket.is_some_and(|after| {
+                            has_incompatible_unit(&chars, after, unit, declared_linear)
+                        });
                     if !incompatible {
                         out.push(hit(begin, n.end, MatchKind::Exact));
                     }
@@ -1010,6 +1027,20 @@ mod unit_tests {
             8.0,
             Some("mm")
         ));
+
+        // TI inline datum callout `B 1.3 1.1 A 2.2 2.0`: space-separated `A` is GD&T Datum A,
+        // not Amperes, while attached `1.1A` and electrical-spec `2 A` remain rejected.
+        let ti_datum = "1. All linear dimensions are in millimeters.\nB 1.3 1.1 A 2.2 2.0";
+        assert!(found_on_text(ti_datum, 1.3, Some("mm")));
+        assert!(found_on_text(ti_datum, 1.1, Some("mm")));
+        assert!(found_on_text(ti_datum, 2.2, Some("mm")));
+        assert!(found_on_text(ti_datum, 2.0, Some("mm")));
+        assert!(!found_on_text(
+            "1. All linear dimensions are in millimeters.\n1.1A MAX",
+            1.1,
+            Some("mm")
+        ));
+        assert!(!found_on_text("Output current 2 A typical", 2.0, Some("mm")));
 
         // Bare numbers on prose pages without an explicit drawing-wide unit declaration stay refused.
         let prose_with_mm = "The device comes in a compact 3 mm x 3 mm package.\nPin 1 is VIN and section 1.3 describes startup.\n1.1";
