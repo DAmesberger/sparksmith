@@ -16870,6 +16870,41 @@
           ]
         },
         {
+          "key": "body_width",
+          "label": "Body width",
+          "help": "Moulded body width across the rows; 0 uses rows × row_pitch.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "drill",
+          "label": "Drill diameter",
+          "help": "Plated hole diameter; 0 estimates from post diagonal + 0.1 mm.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "style",
+            "values": [
+              "socket_smd_bottom"
+            ]
+          }
+        },
+        {
           "key": "land_length",
           "label": "Land length across the rows",
           "help": "Through-hole: 0 is a round land, a longer one an oval across the rows. SMD socket: the tail's land, required.",
@@ -18447,6 +18482,8 @@
       "generator/header#pin_above",
       "generator/header#pin_below",
       "generator/header#body_height",
+      "generator/header#body_width",
+      "generator/header#drill",
       "generator/header#land_length",
       "generator/header#land_width",
       "generator/header#land_span",
@@ -18524,6 +18561,35 @@
     ]
   },
   {
+    "id": "generator/header#body_width",
+    "title": "Body width",
+    "summary": "Moulded body width across the rows; 0 uses rows × row_pitch.",
+    "since": "0.3.6",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_width",
+          "label": "Body width",
+          "help": "Moulded body width across the rows; 0 uses rows × row_pitch.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/header"
+    ]
+  },
+  {
     "id": "generator/header#columns",
     "title": "Pins per row",
     "summary": "Pins per row",
@@ -18542,6 +18608,42 @@
           },
           "default": 5,
           "group": "pins"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/header"
+    ]
+  },
+  {
+    "id": "generator/header#drill",
+    "title": "Drill diameter",
+    "summary": "Plated hole diameter; 0 estimates from post diagonal + 0.1 mm.",
+    "since": "0.3.6",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "drill",
+          "label": "Drill diameter",
+          "help": "Plated hole diameter; 0 estimates from post diagonal + 0.1 mm.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "style",
+            "values": [
+              "socket_smd_bottom"
+            ]
+          }
         }
       ],
       "presets": []
