@@ -3,7 +3,7 @@
   "covers": {
     "entry/instance.set_properties": "7c8e1a4e6a53618d",
     "entry/library.search": "92afe8b7670199ce",
-    "entry/project.preview_update": "d292c5389865fca2",
+    "entry/project.preview_update": "a832aff75b06071e",
     "term/component-definition": "594eab48265807fa15f099e00c5985ec68a0abf0a3855318bc81f041adbb346a"
   },
   "id": "guide/libraries",

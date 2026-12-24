@@ -2781,8 +2781,8 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "error",
-      "blocks": "publish",
+      "severity": "warning",
+      "blocks": null,
       "group": "Paste window outside pad",
       "fix": "",
       "fixed_by": [],

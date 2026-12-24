@@ -583,7 +583,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "f269a6bb74f81272",
+      "schema_digest": "e31d9e77f4b641ec",
       "examples": []
     }
   },
@@ -1490,7 +1490,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2c0794104adc2725",
+      "schema_digest": "c4321b26ba79c45d",
       "examples": []
     }
   },
@@ -2639,7 +2639,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "37a72eadb09c15c4",
+      "schema_digest": "b1a86f2be361ad95",
       "examples": []
     }
   },
@@ -2737,7 +2737,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "fddff66fdf12cea7",
+      "schema_digest": "faa97edc38b54d54",
       "examples": []
     }
   },
@@ -2830,7 +2830,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2487cdcfe39bda0c",
+      "schema_digest": "421058b6aad74d30",
       "examples": []
     }
   },
@@ -2844,7 +2844,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "05fcb31c33902d2e",
+      "schema_digest": "2200b63a9ed4fd0f",
       "examples": []
     }
   },
@@ -2956,7 +2956,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dd7e8f38f5f66bbf",
+      "schema_digest": "665b3881c5f3f217",
       "examples": []
     }
   },
@@ -3026,7 +3026,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "05fcb31c33902d2e",
+      "schema_digest": "2200b63a9ed4fd0f",
       "examples": []
     }
   },
@@ -3166,7 +3166,7 @@
       "module": "generators",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "a069870c5304a258",
+      "schema_digest": "85a1ebfde99569d8",
       "examples": []
     }
   },
@@ -3208,7 +3208,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "13baf9bd39d8cee5",
+      "schema_digest": "632e9ad74b50b1c3",
       "examples": []
     }
   },
@@ -3236,7 +3236,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0d5d9ec15345ccb3",
+      "schema_digest": "73a4be76a04c8c86",
       "examples": []
     }
   },
@@ -3320,7 +3320,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8f5ab24b07495d7a",
+      "schema_digest": "a033dd69e1d01061",
       "examples": []
     }
   },
@@ -3544,7 +3544,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "da3a639a426d2d9e",
+      "schema_digest": "5b4f937a6c95f2b8",
       "examples": []
     }
   },
@@ -4188,7 +4188,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8356099784b3eb36",
+      "schema_digest": "a2ed4d93d7a1127d",
       "examples": []
     }
   },
@@ -4202,7 +4202,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "eab5a37c5f4c1374",
+      "schema_digest": "9021b3ae26dfb58d",
       "examples": []
     }
   },
@@ -4216,7 +4216,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "143bef3e5e92d052",
+      "schema_digest": "7ed19862951541f9",
       "examples": []
     }
   },
@@ -4384,7 +4384,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "d292c5389865fca2",
+      "schema_digest": "a832aff75b06071e",
       "examples": []
     }
   },
@@ -4924,7 +4924,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "42b03f40684f8169",
+      "schema_digest": "a5569af336c45889",
       "examples": []
     }
   },

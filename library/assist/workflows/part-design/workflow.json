@@ -11,10 +11,10 @@
   ],
   "offer_when": [{"attachment": "application/pdf"}],
   "needs": [
-    {"module": "project", "major": 4, "minor": 0},
-    {"module": "library", "major": 5, "minor": 0},
-    {"module": "layout", "major": 5, "minor": 0},
-    {"module": "generators", "major": 5, "minor": 0},
+    {"module": "project", "major": 5, "minor": 0},
+    {"module": "library", "major": 6, "minor": 0},
+    {"module": "layout", "major": 6, "minor": 0},
+    {"module": "generators", "major": 6, "minor": 0},
     {"module": "assist", "major": 1, "minor": 0}
   ],
   "reach": {"project": "read", "library": "ask", "layout": "ask", "generators": "edit", "assist": "read"},
@@ -50,7 +50,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "94ac88d2ee0490c76ff6565450cc2ea1833ab5ed687f2fa4eecf87ad24f9c9f1"
+    "sha256": "7fcb534343002d7165a0f49513fc8204600ca3c54fa811780b9da2b074018356"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

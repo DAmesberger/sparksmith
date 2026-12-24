@@ -13773,6 +13773,20 @@
           "tier": "advanced"
         },
         {
+          "key": "pin1_dot_diameter",
+          "label": "Pin-1 dot diameter",
+          "help": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "marking",
+          "tier": "advanced"
+        },
+        {
           "key": "land_pattern",
           "label": "Land pattern",
           "help": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
@@ -15420,6 +15434,7 @@
       "generator/gull-wing#pin1_bevel",
       "generator/gull-wing#marking",
       "generator/gull-wing#marking_height",
+      "generator/gull-wing#pin1_dot_diameter",
       "generator/gull-wing#land_pattern",
       "generator/gull-wing#pin_table",
       "generator/gull-wing#part_numbers"
@@ -16350,6 +16365,35 @@
               "two"
             ]
           }
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#pin1_dot_diameter",
+    "title": "Pin-1 dot diameter",
+    "summary": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+    "since": "0.3.6",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "pin1_dot_diameter",
+          "label": "Pin-1 dot diameter",
+          "help": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "marking",
+          "tier": "advanced"
         }
       ],
       "presets": []
@@ -26995,6 +27039,20 @@
           "tier": "advanced"
         },
         {
+          "key": "pin1_dot_diameter",
+          "label": "Pin-1 dot diameter",
+          "help": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "marking",
+          "tier": "advanced"
+        },
+        {
           "key": "land_pattern",
           "label": "Land pattern",
           "help": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
@@ -28751,6 +28809,7 @@
       "generator/no-lead#marking",
       "generator/no-lead#marking_height",
       "generator/no-lead#marking_codes",
+      "generator/no-lead#pin1_dot_diameter",
       "generator/no-lead#land_pattern",
       "generator/no-lead#pin_table",
       "generator/no-lead#part_numbers"
@@ -29820,6 +29879,35 @@
           },
           "default": [],
           "group": "ordering",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#pin1_dot_diameter",
+    "title": "Pin-1 dot diameter",
+    "summary": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+    "since": "0.3.6",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "pin1_dot_diameter",
+          "label": "Pin-1 dot diameter",
+          "help": "Override the pin-1 indicator dot diameter (silkscreen and package top mark when supported). 0 uses the automatic size.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "marking",
           "tier": "advanced"
         }
       ],

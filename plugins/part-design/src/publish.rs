@@ -292,8 +292,6 @@ const ORDERING_SCHEME_LOCATION: &str =
     "ordering scheme on page (submit scheme segments to verify composed code)";
 const PARTIAL_CODE_LOCATION: &str =
     "partial match on page (other digit-bearing tokens unmatched; confirm identity)";
-const UNPRINTED_NUMBER_LOCATION: &str =
-    "part number not found verbatim (submit printed code, scheme segments, or stop)";
 
 fn is_review_only_location(location: &str) -> bool {
     matches!(
@@ -306,7 +304,6 @@ fn is_review_only_location(location: &str) -> bool {
             | FALLBACK_REVIEW_LOCATION
             | ORDERING_SCHEME_LOCATION
             | PARTIAL_CODE_LOCATION
-            | UNPRINTED_NUMBER_LOCATION
     ) || location.contains("visual review")
 }
 
@@ -4619,24 +4616,16 @@ fn ask_unprinted_number(state: &mut State) -> Vec<Request> {
         id: "part/number".into(),
         kind: KIND_NUMBER.into(),
         question: crate::pins::cut(format!(
-            "No verbatim part number for \"{}\" was found on {pages} of {}. Submit a verified printed order code, `scheme.segments` from an ordering scheme, or choose `stop` to keep as drafts unpublished.",
+            "No verbatim part number for \"{}\" was found on {pages} of {}. Submit a verified printed order code, `scheme.segments` from an ordering scheme, or submit `stop` to keep as drafts unpublished.",
             state.part,
             state.pages.ordering_doc()
         )),
-        candidates: vec![Candidate {
-            value: "stop".into(),
-            title: "Stop — keep as drafts unpublished".into(),
-            evidence: vec![on_page(
-                state,
-                first,
-                UNPRINTED_NUMBER_LOCATION,
-                "no verbatim printed match found",
-            )],
-        }],
+        candidates: Vec::new(),
         answer: None,
         status: Status::Person,
     };
-    put(state, "pub-number", Phase::PartNumber, decision, "")
+    state.asking = Some(decision);
+    ask(state, "pub-number", Phase::PartNumber)
 }
 
 /// Keep the engine's exact finding code and affected draft. The message is
@@ -5760,7 +5749,8 @@ fn settle_number(state: &mut State, mut decision: Decision) -> Vec<Request> {
         requests.extend(ask(state, "pub-reread", Phase::Manufacturer));
         return requests;
     }
-    put(state, "pub-number", Phase::PartNumber, decision, "")
+    state.asking = Some(decision);
+    ask(state, "pub-number", Phase::PartNumber)
 }
 
 /// Settle `part/manufacturer` automatically when it has one verified
@@ -7182,6 +7172,34 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
             return ask(state, "pub-verify-scheme", Phase::PartNumber);
         }
     }
+    // Explicit stop (or empty choice) on an unprinted-number decision (no candidates)
+    // ends unpublished cleanly without manufacturing a fake candidate.
+    if what == "pub-number"
+        && asked.candidates.is_empty()
+        && (chosen_norm.is_empty() || chosen_norm.eq_ignore_ascii_case("stop"))
+    {
+        let mut settled = asked;
+        settled.answer = Some(answer(
+            "stop",
+            by,
+            format!(
+                "{} chose to stop without publishing an unprinted part number.",
+                crate::actor_phrase(by)
+            ),
+            Vec::new(),
+            Confidence::High,
+        ));
+        settled.status = Status::Settled;
+        state.asking = None;
+        let mut requests = vec![Request::Record {
+            decisions: vec![settled],
+        }];
+        requests.extend(unpublished(
+            state,
+            &format!("{} stopped at part number confirmation", crate::actor_phrase(by)),
+        ));
+        return requests;
+    }
     // Not one of the listed candidates: for `pub-number`, allow submitting an
     // exact printed order code and verify it strictly against the ordering page.
     let Some(taken) = asked
@@ -7224,36 +7242,6 @@ pub fn answered_by(state: &mut State, what: &str, values: &str, actor: &str) -> 
         }
         state.note = "Composed order codes require `scheme.segments` citing each printed segment quote on the ordering page.".into();
         return ask(state, "pub-number", Phase::PartNumber);
-    }
-    // Explicit stop choice on an unprinted-number decision ends unpublished cleanly.
-    if what == "pub-number"
-        && taken.value == "stop"
-        && taken
-            .evidence
-            .iter()
-            .any(|e| e.location == UNPRINTED_NUMBER_LOCATION)
-    {
-        let mut settled = asked;
-        settled.answer = Some(answer(
-            "stop",
-            by,
-            format!(
-                "{} chose to stop without publishing an unprinted part number.",
-                crate::actor_phrase(by)
-            ),
-            Vec::new(),
-            Confidence::High,
-        ));
-        settled.status = Status::Settled;
-        state.asking = None;
-        let mut requests = vec![Request::Record {
-            decisions: vec![settled],
-        }];
-        requests.extend(unpublished(
-            state,
-            &format!("{} stopped at part number confirmation", crate::actor_phrase(by)),
-        ));
-        return requests;
     }
     state.early_ordering_invalid = 0;
     // The folder: recorded once the write answers, with what it wrote; or

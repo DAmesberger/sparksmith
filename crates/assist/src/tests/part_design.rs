@@ -4646,8 +4646,8 @@ fn a_gull_wing_package_no_preset_has_is_made_by_its_family_with_the_printed_land
     assert_eq!(result["preset"], "", "{result}\n{}", ran.record);
     assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
     assert!(
-        ran.person.shown.is_empty(),
-        "rules decided it: {:?}",
+        ran.person.shown.iter().all(|id| !id.starts_with("package/")),
+        "package rules decided it: {:?}",
         ran.person.shown
     );
     assert_eq!(

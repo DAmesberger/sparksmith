@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "ffc-zif.wasm",
-    "sha256": "2385d814cb4f3ceb4a7e721c1b9d88dd20e3debaa5e5b4d209b39e36e239ce9a"
+    "sha256": "22c047f4559b12de6911c35ef687ce17130572f766e500867fcb66e7d229be17"
   },
   "name": "ffc-zif",
   "parts": [

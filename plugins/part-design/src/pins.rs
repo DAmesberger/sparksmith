@@ -2189,6 +2189,28 @@ fn structured_pin_table_row_numbers(page_text: &str, terminal_count: u32) -> Vec
             distinct_nums.push(num);
         }
     }
+    if distinct_nums.len() < 2 {
+        // Some PDF extractors flatten a pin table onto one line (e.g.
+        // `PIN NAME TYPE 1 IN P 2 GND P ...` or `PIN 1 IN PIN 2 GND ...`).
+        // Detect inline `PIN <num> <ident>` or sequential `<num> <ident>`
+        // tuples while rejecting prose/URL lines and `"N of M"` headers.
+        for line in page_text.lines() {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() < 4 || is_prose_or_url_line(&toks, 0) {
+                continue;
+            }
+            for i in 0..toks.len().saturating_sub(2) {
+                if toks[i].eq_ignore_ascii_case("pin")
+                    && !toks.get(i + 2).is_some_and(|w| w.eq_ignore_ascii_case("of"))
+                    && let Some(num) = parse_small_pin_num(toks[i + 1], max_pin)
+                    && looks_like_pin_ident(toks[i + 2])
+                    && !distinct_nums.contains(&num)
+                {
+                    distinct_nums.push(num);
+                }
+            }
+        }
+    }
     distinct_nums
 }
 
@@ -2208,8 +2230,8 @@ fn page_names_terminal_number(page_text: &str, number: &str, terminal_count: u32
 }
 
 /// Per-table / per-figure usability check: returns `true` ONLY when the cited
-/// pin page's extracted text lacks structured pin-table rows AND at least 1
-/// submitted distinct (non-unnamed) pin name is missing from the page text.
+/// pin page's extracted text lacks structured pin-table rows AND too few
+/// submitted distinct (non-unnamed) pin names appear in the page text.
 pub fn page_lacks_usable_pin_table(state: &State, text: &str) -> bool {
     if state.chunk_rows.is_empty() {
         return false;
@@ -2249,7 +2271,19 @@ pub fn page_lacks_usable_pin_table(state: &State, text: &str) -> bool {
         }
     }
     let total = distinct_names.len();
-    total > 0 && matched_distinct < total
+    if total == 0 {
+        return false;
+    }
+    // Small 2–3 pin devices (diodes, transistors, LDOs) often print one word
+    // like "GND" or "Cathode" in prose while the other labels appear only in
+    // the drawing. Larger tables where at least half of distinct pin names are
+    // already printed have a usable text layer: a single missing/invented name
+    // must be refused rather than accepted through page_image.
+    if total <= 3 {
+        matched_distinct < total
+    } else {
+        matched_distinct * 2 < total
+    }
 }
 
 pub(crate) fn pages_to_render_for_chunk(state: &State) -> Vec<u32> {
@@ -2422,7 +2456,8 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
         && !state.pin_images.is_empty()
         && needed_pages.iter().all(|p| state.pin_image_pages.contains(p));
 
-    if image_covers_chunk && page_lacks_usable_pin_table(state, text) {
+    let ep_only_missing = !allow_ep_fallback && missing_only_exposed_pad(state, text);
+    if image_covers_chunk && (page_lacks_usable_pin_table(state, text) || ep_only_missing) {
         // Record per-row text verification so rows that ARE printed in text
         // stay `Settled` while drawing-only rows stay `Unverified` / `page_image`.
         let pages = crate::rules::sections(text);
@@ -2490,9 +2525,24 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 );
                 return check_errata_and_advance(state, text);
             }
-            if page_lacks_usable_pin_table(state, text) && state.host_vision {
+            if (page_lacks_usable_pin_table(state, text)
+                || (!allow_ep_fallback && missing_only_exposed_pad(state, text)))
+                && state.host_vision
+            {
                 state.note = why;
-                state.pin_image_pages = needed_pages;
+                state.pin_image_pages = if !allow_ep_fallback
+                    && missing_only_exposed_pad(state, text)
+                    && state.pages.drawing > 0
+                {
+                    let mut pages = needed_pages;
+                    if !pages.contains(&state.pages.drawing) {
+                        pages.push(state.pages.drawing);
+                    }
+                    pages.truncate(4);
+                    pages
+                } else {
+                    needed_pages
+                };
                 state.pin_images.clear();
                 state.pin_page_image_read = false;
                 return ask(state, "pin-page-image", Phase::PinText);

@@ -2,9 +2,9 @@
 {
   "cause": "A solder-paste stencil opening overlaps its pad while extending beyond the pad boundary.",
   "covers": {
-    "finding/footprint.paste_window_outside_pad": "d90339eafcacd9c044cee0ebcb00c2db38fa3000321eb3c23fe4e44d698011b2"
+    "finding/footprint.paste_window_outside_pad": "71472479b764ce4fea3976023ab221b87fe3eb61d938b244ccf82533fd22f711"
   },
-  "fix": "Confirm the over-printed or offset stencil aperture matches the manufacturer's recommended stencil drawing, or shrink/recenter it to lie inside the pad",
+  "fix": "Confirm against the datasheet drawing or fit inside the pad",
   "fixed_by": [
     "entry/library.edit_footprint"
   ],
