@@ -93,6 +93,7 @@ mod blueprints;
 mod custom_pkg;
 mod devmodes;
 mod forms;
+#[allow(dead_code)]
 mod lengths;
 mod marking;
 mod modes;
@@ -683,9 +684,9 @@ pub struct State {
     pub values_text: String,
     /// The generator's parameters a drawing states, one line each with the
     /// preset's value, for the values request; and which are lengths.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub param_list: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lengths: Vec<String>,
     /// The model's values in the generator's units, converted by the
     /// plugin from what it read as printed.
@@ -709,14 +710,22 @@ pub struct State {
     pub on_page: String,
     /// The engine's words for each stated length the page does not print,
     /// and for each that could not be checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_printed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<String>,
     /// By compared value: the page's words around a stated length.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub printed: BTreeMap<String, String>,
     /// Length parameters read off the drawing (when made from a family with
     /// no preset), in nanometres, to hold against the drawing page.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drawn_check: Vec<(String, i64)>,
+    /// Printed `[min, max]` bounds (in nanometres) for range-only length
+    /// parameters with no printed nominal, so `drawn_check` verifies the
+    /// printed endpoints rather than the unprinted midpoint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drawn_bounds: BTreeMap<String, [i64; 2]>,
     /// Whether the person is asked when the made lands differ from what
     /// the land pattern states (the values' policy: `unverified` is `ask`).
     pub ask_lands: bool,
@@ -800,7 +809,7 @@ pub struct State {
     #[serde(default, skip_serializing_if = "is_false")]
     pub number_page_blind: bool,
     /// The parameters of the next `assist.pinout_edit`, while it is out.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pin_edit: String,
     /// A row too large for one edit: the handle of the model's answer it
     /// came in, read again for each edit that adds the rest of its
@@ -849,23 +858,23 @@ pub struct State {
     #[serde(default)]
     pub counted: bool,
     /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub type_map: BTreeMap<String, Vec<String>>,
     /// The map's strict reading of a function's own printed type.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fn_map: BTreeMap<String, Vec<String>>,
     /// The handles of the function tables' text, a document each; empty
     /// for one that could not be read.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_texts: Vec<String>,
     /// Of those, how many the chunk's functions have been held to.
     #[serde(default)]
     pub fn_cited: u32,
     /// Each function type of the chunk found on a function table so far.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_found: Vec<bool>,
     /// The rows of the chunk being checked against its page.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_rows: Vec<pins::Seen>,
     /// Compact cross-chunk non-exempt pin tracker: `(pin_number, name, is_active_low)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -902,7 +911,7 @@ pub struct State {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub conflicts: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
     /// The made component's draft, which the pins are imported onto.
     #[serde(default)]
@@ -2141,6 +2150,7 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     if past(Stage::Rules) {
         state.rules.pins.clear();
         state.rules.rules.clear();
+        state.rules.templates.clear();
     }
     for stage in STAGES.iter().skip(from) {
         match stage {
@@ -2996,6 +3006,8 @@ fn refused(state: &mut State, what: &str, phase: Phase, limit: u32, why: String)
 /// the model while attempts remain. Then, with the `ask` policy, the
 /// person decides; never a failed run while the person can still answer.
 fn values_refused(state: &mut State, why: String) -> Vec<Request> {
+    state.drawn_check.clear();
+    state.drawn_bounds.clear();
     // The person's own values: the generator's words go back to them.
     if !state.person_params.is_empty() {
         return values::checked(state, Some(&why));
@@ -3268,6 +3280,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 unchecked: Vec::new(),
                 printed: BTreeMap::new(),
                 drawn_check: Vec::new(),
+                drawn_bounds: BTreeMap::new(),
                 preset_only: false,
                 values_by_generator: false,
                 person_params: BTreeMap::new(),
@@ -4122,12 +4135,28 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None if !cut => crate::decoded(&view, "the engine's reply")?,
                         _ => View::default(),
                     };
-                    match lengths::convert(&given.params, &state.lengths) {
+                    match lengths::convert_with_trace(&given.params, &state.lengths) {
                         Err(why) => {
                             state.values_by_generator = false;
+                            state.drawn_bounds.clear();
                             values_refused(&mut state, why)
                         }
-                        Ok(mut params) => {
+                        Ok(lengths::ConvertedParams {
+                            mut params, bounds, ..
+                        }) => {
+                            state.drawn_bounds = bounds
+                                .iter()
+                                .filter_map(|(k, b)| match b {
+                                    lengths::Bounds {
+                                        min: Some(lo),
+                                        nom: None,
+                                        max: Some(hi),
+                                    } if lo != hi && state.lengths.iter().any(|l| l == k) => {
+                                        Some((k.clone(), [*lo, *hi]))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
                             match values::apply_module_keepout(
                                 &state.generator,
                                 &mut params,
@@ -4135,6 +4164,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             ) {
                                 Err(why) => {
                                     state.values_by_generator = false;
+                                    state.drawn_bounds.clear();
                                     let requests = values_refused(&mut state, why);
                                     return Ok((state, requests));
                                 }
@@ -4152,6 +4182,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 let missing = forms::missing(family, &params);
                                 if !missing.is_empty() {
                                     state.values_by_generator = false;
+                                    state.drawn_bounds.clear();
                                     let why = format!(
                                         "No preset makes this package, so these values must come from the drawing, and the answer leaves them out: {}. Give each as the drawing prints it.",
                                         missing.join(", ")
@@ -4266,18 +4297,17 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         Some(_) => BTreeMap::new(),
                     };
                     if state.family.is_some() {
-                        state.drawn_check = state
-                            .read_params
-                            .iter()
-                            .filter_map(|(k, v)| match v {
-                                lengths::Param::Whole(nm)
-                                    if state.lengths.iter().any(|l| l == k) =>
-                                {
-                                    Some((k.clone(), *nm))
-                                }
-                                _ => None,
-                            })
-                            .collect();
+                        for (k, v) in &state.read_params {
+                            if !state.lengths.iter().any(|l| l == k) {
+                                continue;
+                            }
+                            if let Some(&[lo, hi]) = state.drawn_bounds.get(k) {
+                                state.drawn_check.push((k.clone(), lo));
+                                state.drawn_check.push((k.clone(), hi));
+                            } else if let lengths::Param::Whole(nm) = v {
+                                state.drawn_check.push((k.clone(), *nm));
+                            }
+                        }
                         from_land_pattern(&mut state, &numbers);
                     }
                     if forms::apply_gull_wing_exposed_pad(
@@ -4333,23 +4363,37 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         elsewhere: Vec<u32>,
                     }
                     let is_drawn = entry.what == "drawn";
-                    let (what, name) = if is_drawn {
-                        let key = state
+                    let (what, name, drawn_nm) = if is_drawn {
+                        let (key, nm) = state
                             .drawn_check
                             .get(entry.sheet as usize)
-                            .map_or("", |(k, _)| k.as_str());
-                        (key, key)
+                            .map_or(("", None), |(k, nm)| (k.as_str(), Some(*nm)));
+                        (key, key, nm)
                     } else {
                         let (what, _, name) = STATED
                             .get(entry.sheet as usize)
                             .copied()
                             .unwrap_or_default();
-                        (what, name)
+                        (what, name, None)
+                    };
+                    let format_missing = |words: &str| {
+                        if let Some(nm) = drawn_nm
+                            && state.drawn_bounds.contains_key(what)
+                        {
+                            let shown = values::mm(nm);
+                            if !words.contains(&shown) {
+                                return format!("{name} ({shown} mm): {words}");
+                            }
+                        }
+                        format!("{name}: {words}")
                     };
                     match refusal {
                         // The engine could not take the value as a number.
                         Some(refusal) => {
-                            state.unchecked.push(format!("{name}: {}", refusal.message))
+                            let msg = format_missing(&refusal.message);
+                            if !state.unchecked.contains(&msg) {
+                                state.unchecked.push(msg);
+                            }
                         }
                         None => {
                             let on: OnPage = crate::decoded(&view, "the engine's reply")?;
@@ -4385,9 +4429,15 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     state.printed.entry(what.to_string()).or_insert(words);
                                 }
                             } else if on.page_text == "text" {
-                                state.not_printed.push(format!("{name}: {}", on.words));
+                                let msg = format_missing(&on.words);
+                                if !state.not_printed.contains(&msg) {
+                                    state.not_printed.push(msg);
+                                }
                             } else {
-                                state.unchecked.push(format!("{name}: {}", on.words));
+                                let msg = format_missing(&on.words);
+                                if !state.unchecked.contains(&msg) {
+                                    state.unchecked.push(msg);
+                                }
                             }
                         }
                     }
@@ -4404,6 +4454,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             // The model read a value the page does not
                             // print: it reads again, with the page's say.
                             state.attempt += 1;
+                            state.drawn_check.clear();
+                            state.drawn_bounds.clear();
                             let page = stated_page(&state.pages);
                             let where_pages = if state.pages.land_pattern > 0
                                 && state.pages.land_pattern != state.pages.drawing
@@ -8212,6 +8264,210 @@ mod tests {
         assert_eq!(st_cap.review_notes.len(), 17);
         assert_eq!(st_cap.review_notes[0].message.len(), 300);
         assert_eq!(st_cap.review_notes[16].code, "review.truncated");
+        Ok(())
+    }
+
+    #[test]
+    fn rc3_2_drawn_check_verifies_printed_bounds_and_state_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.to_string(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. Must Fix #1: min/max range without printed nominal checks printed endpoints
+        //    (1.1 mm and 1.3 mm, NOT midpoint 1.2 mm), while `2.5 ± 0.1 mm` checks 2.5 mm.
+        let mut st = started("BoundsPart")?;
+        st.pages = Pages {
+            document: "bounds.pdf".into(),
+            drawing: 5,
+            ..Pages::default()
+        };
+        st.generator = "no-lead".into();
+        st.values = "blob:vals".into();
+        st.lengths = vec!["body_width".into(), "body_length".into()];
+        st.family = Some(forms::Family {
+            generator: "no-lead".into(),
+            required: vec!["body_width".into(), "body_length".into()],
+            ..forms::Family::default()
+        });
+        st.attempts_values = 3;
+        st.attempt = 1;
+        st.open.clear();
+        let params_entry = open(&mut st, "params", 0);
+        let params_view = r#"{"/params":{
+            "body_width": {"min": "1.1 mm", "max": "1.3 mm"},
+            "body_length": "2.5 ± 0.1 mm"
+        }}"#;
+        let (st, reqs) = step(Some(st), reply_ok(params_entry.id, params_view))?;
+        assert_eq!(
+            st.read_params.get("body_width"),
+            Some(&lengths::Param::Whole(1_200_000)),
+            "midpoint still sent to generator"
+        );
+        assert_eq!(
+            st.drawn_bounds.get("body_width"),
+            Some(&[1_100_000, 1_300_000]),
+            "range without nominal must record printed [min, max] bounds"
+        );
+        assert!(
+            !st.drawn_bounds.contains_key("body_length"),
+            "± tolerance has printed nominal and must not enter drawn_bounds"
+        );
+        let stated_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected stated Data request: {reqs:?}"))?;
+        let (st, reqs) = step(Some(st), reply_ok(stated_id, r#"{"/stated":{}}"#))?;
+        assert!(
+            st.drawn_check.contains(&("body_width".into(), 1_100_000))
+                && st.drawn_check.contains(&("body_width".into(), 1_300_000)),
+            "drawn_check must check printed min and max endpoints: {:?}",
+            st.drawn_check
+        );
+        assert!(
+            !st.drawn_check.contains(&("body_width".into(), 1_200_000)),
+            "drawn_check must NOT check unprinted midpoint 1.2 mm: {:?}",
+            st.drawn_check
+        );
+        assert!(
+            st.drawn_check.contains(&("body_length".into(), 2_500_000)),
+            "± tolerance must check printed nominal 2.5 mm: {:?}",
+            st.drawn_check
+        );
+        let drawn_ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn_ids.len(), 3, "expected 3 drawn value_on_page calls");
+        // Fail both endpoints of body_width with identical generic words and pass body_length:
+        // messages must distinguish both endpoints without duplicate lines and retry clears drawn state.
+        let mut cur = st;
+        let mut last_reqs = Vec::new();
+        for call_id in drawn_ids {
+            let is_body_length = cur
+                .open
+                .iter()
+                .find(|o| o.id == call_id)
+                .and_then(|o| cur.drawn_check.get(o.sheet as usize))
+                .is_some_and(|(k, _)| k == "body_length");
+            let reply = if is_body_length {
+                r#"{"/found":true,"/page_text":"text","/matches/*/words":["2.5"]}"#
+            } else {
+                r#"{"/found":false,"/page_text":"text","/words":"not on page 5"}"#
+            };
+            let (next_st, reqs) = step(Some(cur), reply_ok(call_id, reply))?;
+            cur = next_st;
+            last_reqs = reqs;
+        }
+        assert!(
+            last_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            "missing drawn endpoints must retry values: {last_reqs:?}"
+        );
+        assert_eq!(cur.not_printed.len(), 2, "both failed endpoints listed distinctly: {:?}", cur.not_printed);
+        assert!(
+            cur.not_printed.iter().any(|m| m.contains("1.1 mm"))
+                && cur.not_printed.iter().any(|m| m.contains("1.3 mm")),
+            "refusal messages must include formatted endpoint values: {:?}",
+            cur.not_printed
+        );
+        assert!(cur.drawn_check.is_empty() && cur.drawn_bounds.is_empty());
+
+        // 2. Should Fix #1: stage-transition state pruning clears package/pin/rule scratch fields
+        //    and serde skips them when empty while round-tripping cleanly.
+        let mut pr = started("PrunePart")?;
+        pr.pages = Pages {
+            document: "prune.pdf".into(),
+            pin_table: 3,
+            ..Pages::default()
+        };
+        pr.package_id = 42;
+        pr.param_list = "body_width: 3 mm".into();
+        pr.lengths = vec!["body_width".into()];
+        pr.printed.insert("pitch".into(), "0.5 mm".into());
+        pr.not_printed.push("x".into());
+        pr.unchecked.push("y".into());
+        pr.drawn_check.push(("body_width".into(), 1_100_000));
+        pr.drawn_bounds.insert("body_width".into(), [1_100_000, 1_300_000]);
+        let _ = pins::start(&mut pr);
+        assert!(pr.param_list.is_empty());
+        assert!(pr.lengths.is_empty());
+        assert!(pr.printed.is_empty());
+        assert!(pr.not_printed.is_empty());
+        assert!(pr.unchecked.is_empty());
+        assert!(pr.drawn_check.is_empty());
+        assert!(pr.drawn_bounds.is_empty());
+
+        pr.peripherals_sent.insert("SPI1".into(), pins::PeripheralTrack::default());
+        pr.peripherals_pending.push(("SPI1".into(), pins::PeripheralTrack::default()));
+        pr.committed_pins.push(("1".into(), "PA0".into(), false));
+        let mut seen = pins::Seen::default();
+        seen.number = "1".into();
+        seen.name = "PA0".into();
+        pr.chunk_rows.push(seen);
+        pr.fn_texts.push("blob:fn".into());
+        pr.fn_found.push(true);
+        pr.pin_edit = "{}".into();
+        pr.pin_answer = "blob:ans".into();
+        pr.type_map.insert("I".into(), vec!["input".into()]);
+        pr.fn_map.insert("I".into(), vec!["input".into()]);
+        pr.role_kinds.insert("spi".into(), pins::RoleKind::default());
+        let _ = pins::counted(&mut pr);
+        assert!(pr.peripherals_sent.is_empty());
+        assert!(pr.peripherals_pending.is_empty());
+        assert!(pr.committed_pins.is_empty());
+        assert!(pr.chunk_rows.is_empty());
+        assert!(pr.fn_texts.is_empty());
+        assert!(pr.fn_found.is_empty());
+        assert!(pr.pin_edit.is_empty());
+        assert!(pr.pin_answer.is_empty());
+
+        let _ = pins::finish(&mut pr, "read", "done");
+        assert!(pr.type_map.is_empty());
+        assert!(pr.fn_map.is_empty());
+        assert!(pr.role_kinds.is_empty());
+
+        pr.rules.templates.insert("strapping".into(), rules::Template::default());
+        let _ = next(&mut pr, Some(Stage::Rules));
+        assert!(pr.rules.templates.is_empty());
+
+        let encoded = json(&pr);
+        for omitted in [
+            "\"param_list\"",
+            "\"lengths\"",
+            "\"printed\"",
+            "\"not_printed\"",
+            "\"unchecked\"",
+            "\"drawn_check\"",
+            "\"drawn_bounds\"",
+            "\"type_map\"",
+            "\"fn_map\"",
+            "\"role_kinds\"",
+            "\"chunk_rows\"",
+            "\"fn_texts\"",
+            "\"fn_found\"",
+            "\"pin_edit\"",
+            "\"pin_answer\"",
+            "\"templates\"",
+        ] {
+            assert!(
+                !encoded.contains(omitted),
+                "empty pruned field {omitted} must be skipped during serialization"
+            );
+        }
+        let decoded_back: State = codec::read(encoded.as_bytes(), limits::STATE_BYTES)
+            .map_err(|e| format!("state round-trip failed: {e}"))?;
+        assert_eq!(decoded_back.part, pr.part);
         Ok(())
     }
 }

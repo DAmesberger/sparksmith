@@ -292,6 +292,13 @@ fn one() -> u16 {
 /// rows number (its one variant's count).
 pub const NUMBERED: &str = "/document/variants/*/numbered";
 
+/// Normalize Unicode dashes (en-dash, em-dash, minus) to ASCII hyphen so
+/// typographic dash differences (`1D-` vs `1D–`) are not flagged as conflicts.
+fn normalize_dash(s: &str) -> String {
+    s.trim()
+        .replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
+}
+
 /// The rows an edit's reply says it replaced under another name: each a
 /// conflict between two answers for one row, kept for the person.
 pub fn note_renamed(state: &mut State, view: &str) {
@@ -305,6 +312,12 @@ pub fn note_renamed(state: &mut State, view: &str) {
         return;
     };
     for row in read.renamed {
+        if let Some((_, rest)) = row.split_once(": ")
+            && let Some((old, new)) = rest.rsplit_once(", now ")
+            && normalize_dash(old).eq_ignore_ascii_case(&normalize_dash(new))
+        {
+            continue;
+        }
         add_conflict(state, &format!("row {row}"));
     }
 }
@@ -1854,7 +1867,11 @@ fn matches_name_before_paren(page_text: &str, name: &str) -> bool {
             && let Some(close_rel) = low[after_paren..].find(')')
         {
             let inside = &low[after_paren..after_paren + close_rel];
-            if !inside.is_empty() && inside.len() <= 32 && !inside.contains('\n') {
+            if !inside.is_empty()
+                && inside.len() <= 32
+                && !inside.contains("\n\n")
+                && inside.bytes().filter(|&b| b == b'\n').count() <= 1
+            {
                 return true;
             }
         }
@@ -3510,7 +3527,7 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
         {
             continue;
         }
-        let key = name_trim.to_ascii_lowercase();
+        let key = name_trim.to_string();
         let entry = dup_groups.entry(key).or_default();
         if !entry.iter().any(|existing| existing.number == num_trim) {
             entry.push(DupMember {
@@ -3527,7 +3544,7 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
         }
         let num_trim = row.number.trim();
         let name_trim = row.name.trim();
-        let key = name_trim.to_ascii_lowercase();
+        let key = name_trim.to_string();
         let entry = dup_groups.entry(key).or_default();
         if !entry.iter().any(|existing| existing.number == num_trim) {
             entry.push(DupMember {
@@ -3871,20 +3888,25 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
 /// The printed type (or, without one, the name) on the pin table's page.
 fn printed_evidence(state: &State, row: &Seen) -> Evidence {
     let mut evidence = row_page(state, row);
+    if row.unnamed {
+        evidence.quote = format!("terminal {} unnamed in datasheet", row.number);
+    }
     if state.pin_page_image_read && !row.text_verified {
         evidence.location = "read_from_page_image".into();
     } else if state.pin_page_diagram {
         evidence.location = "pin diagram (visual)".into();
     } else if !state.pin_polarity_evidence.is_empty() && state.terminals == 2 {
         evidence.location = "polarity specification".into();
-        evidence.quote = state.pin_polarity_evidence.clone();
+        if !row.unnamed {
+            evidence.quote = state.pin_polarity_evidence.clone();
+        }
     } else if is_exposed_pad_row(row)
         && row
             .page
             .is_some_and(|p| state.pages.package_page_list().contains(&p))
     {
         evidence.location = "package drawing".into();
-    } else if !no_type(&row.code) {
+    } else if !row.unnamed && !no_type(&row.code) {
         evidence.location = "pin table, type".into();
         evidence.quote = row.code.clone();
     }
@@ -3978,12 +4000,17 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             )),
         ));
     }
+    let display_value = if row.unnamed {
+        row.number.clone()
+    } else {
+        row.name.clone()
+    };
     let mut made = decision(
         &format!("pin/{}", row.number),
         KIND_PINS,
         cut(format!("What is pin {} of {}?", row.number, state.part)),
         Answer {
-            value: row.name.clone(),
+            value: display_value.clone(),
             by: by.into(),
             why: cut(if row.unnamed {
                 format!(
@@ -4049,8 +4076,12 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
         });
     }
     made.candidates = vec![Candidate {
-        value: row.name.clone(),
-        title: cut(format!("{} (type {})", row.name, row.code)),
+        value: display_value,
+        title: cut(if row.unnamed {
+            format!("terminal {} (unnamed)", row.number)
+        } else {
+            format!("{} (type {})", row.name, row.code)
+        }),
         evidence,
     }];
     made
@@ -5610,6 +5641,13 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
 /// The package is made: on to the pins, or the run ends where there is no
 /// pin table to read or no package to hold the pins to.
 pub fn start(state: &mut State) -> Vec<Request> {
+    state.param_list.clear();
+    state.lengths.clear();
+    state.printed.clear();
+    state.not_printed.clear();
+    state.unchecked.clear();
+    state.drawn_check.clear();
+    state.drawn_bounds.clear();
     if state.pages.pin_table == 0 {
         return finish(state, "unread", "The datasheet has no pin table to read.");
     }
@@ -5910,6 +5948,14 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
 /// person (in wire-bounded batches when many rows split); then the pinout
 /// is applied to the made part's draft.
 pub fn counted(state: &mut State) -> Vec<Request> {
+    state.peripherals_sent.clear();
+    state.peripherals_pending.clear();
+    state.committed_pins.clear();
+    state.chunk_rows.clear();
+    state.fn_texts.clear();
+    state.fn_found.clear();
+    state.pin_edit.clear();
+    state.pin_answer.clear();
     let mut requests = vec![Request::Record {
         decisions: vec![pins_decision(state, true, "")],
     }];
@@ -5926,6 +5972,17 @@ pub fn counted(state: &mut State) -> Vec<Request> {
 /// End the run with the package made and the pins as they stand: `read`,
 /// or `unread` with why.
 pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
+    state.peripherals_sent.clear();
+    state.peripherals_pending.clear();
+    state.committed_pins.clear();
+    state.chunk_rows.clear();
+    state.fn_texts.clear();
+    state.fn_found.clear();
+    state.pin_edit.clear();
+    state.pin_answer.clear();
+    state.type_map.clear();
+    state.fn_map.clear();
+    state.role_kinds.clear();
     state.pins = pins.to_string();
     let (status, reason) = if pins == "applied" {
         (
@@ -10333,6 +10390,111 @@ DWG 2
             }
         }
         assert!(saw_upsert, "follow-up edits must include MoreEdit::Upsert for split pins");
+        Ok(())
+    }
+
+    #[test]
+    fn rc3_2_unnamed_decision_dash_rename_case_sensitive_dup_and_paren_wrap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Must Fix #2: `unnamed: true` pin_decision has non-empty value == row.number
+        //    and non-empty quote, while staying Unverified / Low / by = "model".
+        let mut st_un = crate::tests::started("UnnamedPart")?;
+        st_un.pages.document = "un.pdf".into();
+        st_un.pages.pin_table = 2;
+        let row_un = Seen {
+            number: "3".into(),
+            name: String::new(),
+            unnamed: true,
+            page: Some(2),
+            ..Default::default()
+        };
+        let dec = pin_decision(&st_un, &row_un);
+        assert_eq!(dec.status, Status::Unverified);
+        let ans = dec.answer.as_ref().ok_or("missing answer on unnamed pin_decision")?;
+        assert_eq!(ans.value, "3");
+        assert_eq!(ans.by, "model");
+        assert_eq!(ans.confidence, Confidence::Low);
+        assert!(ans.verified.iter().any(|v| v.by == "unnamed-terminal" && !v.ok));
+        let cand = dec.candidates.first().ok_or("missing candidate on unnamed pin_decision")?;
+        assert_eq!(cand.value, "3");
+        let ev = cand.evidence.first().ok_or("missing evidence on unnamed pin_decision")?;
+        assert_eq!(ev.quote, "terminal 3 unnamed in datasheet");
+
+        // 2. Must Fix #4a: `note_renamed` ignores Unicode dash differences (`1D-` vs `1D–`)
+        //    while still flagging genuine renames (`IO26` vs `GND`).
+        let mut st_ren = crate::tests::started("DashPart")?;
+        note_renamed(
+            &mut st_ren,
+            r#"{"/renamed":["r1: 1D-, now 1D\u2013","r2: 2D\u2014, now 2D-","r3: 3D\u2212, now 3D-"]}"#,
+        );
+        assert!(
+            st_ren.conflicts.is_empty(),
+            "dash-only renames must not record conflicts: {}",
+            st_ren.conflicts
+        );
+        note_renamed(&mut st_ren, r#"{"/renamed":["r26: IO26, now GND"]}"#);
+        assert!(
+            st_ren.conflicts.contains("IO26") && st_ren.conflicts.contains("GND"),
+            "genuine rename must still be recorded as conflict: {}",
+            st_ren.conflicts
+        );
+
+        // 3. Must Fix #4b: `duplicate_pin_refusal` is case-sensitive (`1490` SN74LS47 pin 7 "A"
+        //    and pin 13 "a" are distinct), while identical `"QH"` + `"QH"` (`0022`) stays caught.
+        let mut st_1490 = crate::tests::started("TI SN74LS47")?;
+        st_1490.pages.pin_table = 2;
+        let ls47_page = "=== page 2 ===\n7  A  I  BCD input A\n13  a  O  Segment a output (active low, complementary)\n";
+        st_1490.chunk_rows = vec![
+            Seen {
+                number: "7".into(),
+                name: "A".into(),
+                directions: vec!["input".into()],
+                page: Some(2),
+                ..Default::default()
+            },
+            Seen {
+                number: "13".into(),
+                name: "a".into(),
+                polarity: Some("active_low".into()),
+                directions: vec!["output".into()],
+                page: Some(2),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            duplicate_pin_refusal(&st_1490, ls47_page),
+            None,
+            "case-distinct pins \"A\" and \"a\" must not be flagged as duplicates"
+        );
+        let mut st_0022 = crate::tests::started("TI SN74HC165DR")?;
+        st_0022.pages.pin_table = 3;
+        let hc165_page = "=== page 3 ===\n7  QH  O  Complementary Serial Output\n9  QH  O  Serial Output\n";
+        st_0022.chunk_rows = vec![
+            Seen {
+                number: "7".into(),
+                name: "QH".into(),
+                directions: vec!["output".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "9".into(),
+                name: "QH".into(),
+                directions: vec!["output".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+        ];
+        assert!(
+            duplicate_pin_refusal(&st_0022, hc165_page).is_some(),
+            "identical case duplicate \"QH\" + \"QH\" must remain refused"
+        );
+
+        // 4. Should Fix #3: `matches_name_before_paren` accepts single wrapped newline
+        //    `PB3(JTDO/TRACES\nWO)` (`0404`) and rejects `\n\n` or multi-line spans.
+        assert!(matches_name_before_paren("55  PB3(JTDO/TRACES\nWO)  I/O", "PB3"));
+        assert!(!matches_name_before_paren("55  PB3(JTDO/TRACES\n\nWO)  I/O", "PB3"));
+        assert!(!matches_name_before_paren("55  PB3(JTDO\nTRACE\nSWO)  I/O", "PB3"));
         Ok(())
     }
 }

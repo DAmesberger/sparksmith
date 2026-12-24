@@ -162,6 +162,7 @@ pub struct Rules {
     /// to the person (the policy's `unverified` is `ask`).
     pub ask: bool,
     pub note: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub templates: BTreeMap<String, Template>,
     pub rules: Vec<Rule>,
     /// The labels written into the working pinout.

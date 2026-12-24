@@ -517,9 +517,96 @@ fn split_number_unit(text: &str) -> Option<(&str, &str)> {
     Some((number, unit))
 }
 
+/// Whether `token` is a wildcard family code (`x`/`X` matching any single ASCII
+/// alphanumeric char, e.g. `TL43xxI` matching prefix `TL431BI` of `TL431BIDBZR`)
+/// with at least 4 fixed characters including both letters and digits.
+fn matches_wildcard_family(token: &str, mpn: &str) -> bool {
+    let clean = token.trim_matches(['(', ')', ':', ',', ';', '[', ']', '.']);
+    if clean.is_empty()
+        || mpn.is_empty()
+        || clean.len() > mpn.len()
+        || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let mut fixed = 0usize;
+    let mut wildcards = 0usize;
+    let mut has_letter = false;
+    let mut has_digit = false;
+    for (tc, mc) in clean.bytes().zip(mpn.bytes()) {
+        if tc == b'x' || tc == b'X' {
+            if !mc.is_ascii_alphanumeric() {
+                return false;
+            }
+            if tc == b'x' || !mc.eq_ignore_ascii_case(&b'X') {
+                wildcards += 1;
+            } else {
+                fixed += 1;
+                has_letter = true;
+            }
+        } else if tc.eq_ignore_ascii_case(&mc) {
+            if tc.is_ascii_alphabetic() {
+                fixed += 1;
+                has_letter = true;
+            } else if tc.is_ascii_digit() {
+                fixed += 1;
+                has_digit = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    wildcards > 0 && fixed >= 4 && has_letter && has_digit
+}
+
+/// True when `token` is a competing wildcard grade/family code for `mpn`
+/// (shares at least 4 fixed letters+digits and at least one matched wildcard
+/// position before diverging on a fixed grade character, e.g. `TL43xxI` vs
+/// `TL431BCDBZR` or `TL43xxC`/`TL43xxQ` vs `TL431BIDBZR`).
+fn is_competing_wildcard_family(token: &str, mpn: &str) -> bool {
+    let clean = token.trim_matches(['(', ')', ':', ',', ';', '[', ']', '.']);
+    if clean.is_empty()
+        || mpn.is_empty()
+        || clean.len() > mpn.len()
+        || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || matches_mpn(clean, mpn)
+    {
+        return false;
+    }
+    let mut fixed_prefix = 0usize;
+    let mut has_letter = false;
+    let mut has_digit = false;
+    let mut has_wildcard = false;
+    for (tc, mc) in clean.bytes().zip(mpn.bytes()) {
+        if tc == b'x' || tc == b'X' {
+            if !mc.is_ascii_alphanumeric() {
+                break;
+            }
+            if tc == b'x' || !mc.eq_ignore_ascii_case(&b'X') {
+                has_wildcard = true;
+            } else {
+                fixed_prefix += 1;
+                has_letter = true;
+            }
+        } else if tc.eq_ignore_ascii_case(&mc) {
+            if tc.is_ascii_alphabetic() {
+                fixed_prefix += 1;
+                has_letter = true;
+            } else if tc.is_ascii_digit() {
+                fixed_prefix += 1;
+                has_digit = true;
+            }
+        } else {
+            return has_wildcard && fixed_prefix >= 4 && has_letter && has_digit;
+        }
+    }
+    false
+}
+
 /// Whether `token` matches `mpn` or is a variant-preserving prefix/family code
-/// of `mpn` (e.g. `AP2112-3.3` for `AP2112K-3.3TRG1`, while rejecting `EXR-5`
-/// for `EXR-6` and `AP2112-1.8` for `AP2112K-3.3TRG1`).
+/// of `mpn` (e.g. `AP2112-3.3` for `AP2112K-3.3TRG1`, `TL43xxI` for
+/// `TL431BIDBZR`, while rejecting `EXR-5` for `EXR-6` and `AP2112-1.8` for
+/// `AP2112K-3.3TRG1`).
 fn matches_mpn(token: &str, mpn: &str) -> bool {
     let clean = token.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
     if clean.is_empty() || mpn.is_empty() {
@@ -529,6 +616,9 @@ fn matches_mpn(token: &str, mpn: &str) -> bool {
         return true;
     }
     if clean.len() >= 4 && mpn.starts_with(clean) {
+        return true;
+    }
+    if matches_wildcard_family(clean, mpn) {
         return true;
     }
     let t_parts: Vec<&str> = clean.split('-').collect();
@@ -1163,10 +1253,73 @@ fn bare_number_matches_unit(tokens: &[&str], idx: usize, unit: &str) -> bool {
     has_earlier_merged_unit_token(tokens, idx, unit)
 }
 
+fn is_note_ref_keyword(token: &str) -> bool {
+    let clean = token
+        .trim_matches(['(', ')', '[', ']', '.', ':', ',', ';'])
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "note"
+            | "notes"
+            | "footnote"
+            | "footnotes"
+            | "ref"
+            | "refs"
+            | "table"
+            | "tables"
+            | "figure"
+            | "figures"
+            | "fig"
+            | "figs"
+            | "section"
+            | "sections"
+            | "sec"
+    )
+}
+
+fn is_comma_ref_num(token: &str) -> bool {
+    let Some(stem) = token.strip_suffix(',') else {
+        return false;
+    };
+    let stem = stem.trim_start_matches(['(', '[']);
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn prev_is_note_ref(tokens: &[&str], idx: usize) -> bool {
+    let mut cursor = idx;
+    let mut steps = 0usize;
+    while cursor > 0 && steps < 6 {
+        let Some(&prev) = tokens.get(cursor - 1) else {
+            break;
+        };
+        if is_note_ref_keyword(prev) {
+            return true;
+        }
+        if is_comma_ref_num(prev) {
+            cursor -= 1;
+            steps += 1;
+            continue;
+        }
+        if (prev.eq_ignore_ascii_case("and") || prev == "&")
+            && let Some(&before) = cursor.checked_sub(2).and_then(|j| tokens.get(j))
+        {
+            let stem = before.trim_matches(['(', '[', ',']);
+            if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+                cursor -= 2;
+                steps += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    false
+}
+
 /// Extract numeric column values from `quote_slice` for range-bound and
 /// multi-variant column validation, skipping condition assignments (e.g.
-/// `TA = 25 °C`, `VIN = 4.3 V`), parenthesized footnote markers (`(1)`), and
-/// bare numbers belonging to columns with a different unit.
+/// `TA = 25 °C`, `VIN = 4.3 V`), parenthesized footnote markers (`(1)`),
+/// note/table/figure references (`Note 1`, `Note 1, 2`), and bare numbers
+/// belonging to columns with a different unit.
 fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<Decimal> {
     let tokens: Vec<&str> = quote_slice.split_whitespace().collect();
     let mut out = Vec::new();
@@ -1178,7 +1331,8 @@ fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<Decimal> {
         let next_is_cmp = tokens
             .get(i + 1)
             .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
-        if prev_is_cond || next_is_cmp {
+        let prev_is_note_ref = prev_is_note_ref(&tokens, i);
+        if prev_is_cond || next_is_cmp || prev_is_note_ref {
             continue;
         }
         let tok = if raw_tok.starts_with("..") {
@@ -1517,6 +1671,47 @@ fn is_non_ambient_thermal_line(line: &str) -> bool {
     })
 }
 
+struct QuoteCtx<'a> {
+    line: &'a str,
+    quote_line_offset: usize,
+    quote_start: usize,
+    quote_end: usize,
+    page_lines: &'a [&'a str],
+    quote_line: usize,
+}
+
+/// Up to 6 tokens from the clause immediately preceding `quote` (on `quote_line`
+/// after the last comma/semicolon/period, or the tail of `quote_line - 1` after
+/// the last comma/semicolon/period when `quote_line` has no clause break before
+/// `quote` and the previous line does not end a completed sentence).
+fn preceding_clause_tokens(ctx: &QuoteCtx<'_>) -> Vec<String> {
+    let before_on_line = ctx.line.get(ctx.quote_line_offset..ctx.quote_start).unwrap_or("");
+    let mut tokens: Vec<String> = Vec::new();
+    if before_on_line.contains([',', ';', '.']) {
+        let tail = before_on_line
+            .rsplit_once([',', ';', '.'])
+            .map_or(before_on_line, |(_, t)| t);
+        tokens.extend(tail.split_whitespace().map(str::to_string));
+    } else {
+        if let Some(prev_line) = ctx.quote_line.checked_sub(1).and_then(|i| ctx.page_lines.get(i)) {
+            let prev_raw = prev_line.trim();
+            if !prev_raw.is_empty() && !prev_raw.ends_with(['.', ';', ':', '!', '?']) {
+                let prev_norm = normalize_evidence(prev_raw);
+                let prev_tail = prev_norm
+                    .rsplit_once([',', ';', '.'])
+                    .map_or(prev_norm.as_str(), |(_, t)| t);
+                tokens.extend(prev_tail.split_whitespace().map(str::to_string));
+            }
+        }
+        tokens.extend(before_on_line.split_whitespace().map(str::to_string));
+    }
+    if tokens.len() > 6 {
+        let drop = tokens.len() - 6;
+        tokens.drain(..drop);
+    }
+    tokens
+}
+
 /// Reject selecting one hardware grade/version option (e.g.
 /// `105 °C version: –40 ~ 105 °C` or `Industrial Plus –40 +105 °C`) without
 /// direct MPN evidence on the line, or selecting a temperature range when
@@ -1525,16 +1720,34 @@ fn is_non_ambient_thermal_line(line: &str) -> bool {
 fn unqualified_grade_variant_ok(
     row: &Rating,
     norm_value: &str,
-    line: &str,
-    page_lines: &[&str],
-    quote_line: usize,
+    ctx: &QuoteCtx<'_>,
     mpn: &str,
 ) -> bool {
-    if line.split_whitespace().any(|w| matches_mpn(w, mpn)) {
+    let quote_slice = ctx.line.get(ctx.quote_start..ctx.quote_end).unwrap_or(ctx.line);
+    if quote_slice.split_whitespace().any(|w| matches_mpn(w, mpn)) {
+        return true;
+    }
+    if quote_slice
+        .split_whitespace()
+        .any(|w| is_competing_wildcard_family(w, mpn))
+    {
+        return false;
+    }
+    let preceding = preceding_clause_tokens(ctx);
+    if preceding.iter().any(|w| matches_mpn(w, mpn)) {
+        return true;
+    }
+    if preceding
+        .iter()
+        .any(|w| is_competing_wildcard_family(w, mpn))
+    {
+        return false;
+    }
+    if ctx.line.split_whitespace().any(|w| matches_mpn(w, mpn)) {
         return true;
     }
     if row.label.split_whitespace().any(is_grade_qualifier_word)
-        || line.split_whitespace().any(is_grade_qualifier_word)
+        || ctx.line.split_whitespace().any(is_grade_qualifier_word)
     {
         return false;
     }
@@ -1543,7 +1756,7 @@ fn unqualified_grade_variant_ok(
     };
     let is_temp = unit == "°C";
     let competes_with_sibling = |idx: usize| -> bool {
-        let sib = normalize_evidence(page_lines[idx]);
+        let sib = normalize_evidence(ctx.page_lines[idx]);
         if sib.is_empty() || sib.split_whitespace().any(|w| matches_mpn(w, mpn)) {
             return false;
         }
@@ -1561,11 +1774,11 @@ fn unqualified_grade_variant_ok(
         }
         false
     };
-    let mut up = quote_line;
+    let mut up = ctx.quote_line;
     let mut steps = 0usize;
     while up > 0 && steps < 4 {
         up -= 1;
-        if page_lines[up].trim().is_empty() {
+        if ctx.page_lines[up].trim().is_empty() {
             break;
         }
         if competes_with_sibling(up) {
@@ -1573,10 +1786,10 @@ fn unqualified_grade_variant_ok(
         }
         steps += 1;
     }
-    let mut down = quote_line + 1;
+    let mut down = ctx.quote_line + 1;
     steps = 0;
-    while down < page_lines.len() && steps < 4 {
-        if page_lines[down].trim().is_empty() {
+    while down < ctx.page_lines.len() && steps < 4 {
+        if ctx.page_lines[down].trim().is_empty() {
             break;
         }
         if competes_with_sibling(down) {
@@ -2194,12 +2407,13 @@ fn cite_check(row: &Rating, page: &str, mpn: &str) -> Result<(), &'static str> {
                 note_fail(2, "value or unit not matched inside quote");
                 continue;
             };
-            let quote_line = window
+            let (quote_line_offset, quote_line) = window
                 .line_starts
                 .iter()
                 .rev()
                 .find(|&&(offset, _)| offset <= quote_start)
-                .map_or(0, |&(_, line_idx)| line_idx);
+                .copied()
+                .unwrap_or((0, 0));
             let layout = detect_column_layout(&page_lines, quote_line, mpn);
             if !range_bounds_ok(&norm_value, &line[quote_start..quote_end], layout)
                 || !single_value_column_ok(
@@ -2212,7 +2426,15 @@ fn cite_check(row: &Rating, page: &str, mpn: &str) -> Result<(), &'static str> {
                 note_fail(3, "value does not match table column or variant");
                 continue;
             }
-            if !unqualified_grade_variant_ok(row, &norm_value, line, &page_lines, quote_line, mpn) {
+            let quote_ctx = QuoteCtx {
+                line,
+                quote_line_offset,
+                quote_start,
+                quote_end,
+                page_lines: &page_lines,
+                quote_line,
+            };
+            if !unqualified_grade_variant_ok(row, &norm_value, &quote_ctx, mpn) {
                 note_fail(4, "unqualified temperature/grade variant without MPN match");
                 continue;
             }
@@ -4780,5 +5002,122 @@ VBAT Backup operating voltage - 1.65 - 3.6 V";
             omitted.message
         );
         Ok(())
+    }
+
+    #[test]
+    fn rc3_2_note_refs_and_wildcard_family_grade_matching() {
+        // 1. Should Fix #4a (`1621`, `2505`, `3039`): Note/Ref/Table/Figure numbers are
+        //    excluded from column extraction, including comma lists like `Note 1, 2`.
+        let page_1621 = "Parameter  Min  Max  Unit\nSupply Voltage  Note 1  2.7  5.5  V";
+        let r_1621 = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2.7–5.5 V",
+            "Supply Voltage",
+            1,
+            "Supply Voltage Note 1 2.7 5.5 V",
+        );
+        assert!(cited(&r_1621, page_1621, "PART1621"));
+
+        let page_1621_list = "Parameter  Min  Max  Unit\nSupply Voltage  Note 1, 2  2.7  5.5  V";
+        let r_1621_list = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2.7–5.5 V",
+            "Supply Voltage",
+            1,
+            "Supply Voltage Note 1, 2 2.7 5.5 V",
+        );
+        assert!(cited(&r_1621_list, page_1621_list, "PART1621"));
+
+        let page_2505 = "Parameter  Min  Max  Unit\nOperating Voltage  Note 7  1.8  5.5  V";
+        let r_2505 = row(
+            "Supply voltage",
+            "minimum_rating",
+            "1.8–5.5 V",
+            "Operating Voltage",
+            1,
+            "Operating Voltage Note 7 1.8 5.5 V",
+        );
+        assert!(cited(&r_2505, page_2505, "PART2505"));
+
+        let page_3039 = "Parameter  Min  Typ  Max  Unit\nShutdown Current  Note 3  0.005  1  µA";
+        let r_3039_typ = row(
+            "Quiescent current",
+            "typical",
+            "0.005 µA",
+            "Shutdown Current",
+            1,
+            "Shutdown Current Note 3 0.005 1 µA",
+        );
+        let r_3039_max = row(
+            "Quiescent current",
+            "maximum_limit",
+            "1 µA",
+            "Shutdown Current",
+            1,
+            "Shutdown Current Note 3 0.005 1 µA",
+        );
+        assert!(cited(&r_3039_typ, page_3039, "PART3039"));
+        assert!(cited(&r_3039_max, page_3039, "PART3039"));
+
+        // 2. Should Fix #4b (`2300`): wildcard family code in preceding clause (`TL43xxI`
+        //    matching prefix `TL431BI` of `TL431BIDBZR`) passes for matching grade and
+        //    strictly refuses competing grades (`TL431BCDBZR`, `TL431BQDBZR`).
+        let page_2300_short =
+            "the TL43xxI devices are\ncharacterized for operation from –40°C to 85°C";
+        let r_2300 = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 85 °C",
+            "operation",
+            1,
+            "characterized for operation from –40°C to 85°C",
+        );
+        assert!(
+            cited(&r_2300, page_2300_short, "TL431BIDBZR"),
+            "TL43xxI preceding clause must pass for TL431BIDBZR"
+        );
+        assert!(
+            !cited(&r_2300, page_2300_short, "TL431BCDBZR"),
+            "TL43xxI preceding clause must refuse competing grade TL431BCDBZR"
+        );
+
+        let page_2300_full = "\
+The TL43xxC devices are characterized for operation from 0°C to 70°C, the TL43xxI devices are
+characterized for operation from –40°C to 85°C.
+The TL43xxQ devices are characterized for operation from –40°C to 125°C.";
+        assert!(
+            cited(&r_2300, page_2300_full, "TL431BIDBZR"),
+            "TL43xxI after comma must pass for TL431BIDBZR despite competing sibling lines"
+        );
+        assert!(
+            !cited(&r_2300, page_2300_full, "TL431BCDBZR"),
+            "TL43xxI must refuse TL431BCDBZR"
+        );
+        let r_2300_c = row(
+            "Operating temperature",
+            "minimum_rating",
+            "0 to 70 °C",
+            "operation",
+            1,
+            "The TL43xxC devices are characterized for operation from 0°C to 70°C",
+        );
+        assert!(
+            !cited(&r_2300_c, page_2300_full, "TL431BIDBZR"),
+            "competing TL43xxC range must stay rejected for TL431BIDBZR"
+        );
+        let r_2300_q = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 125 °C",
+            "operation",
+            1,
+            "The TL43xxQ devices are characterized for operation from –40°C to 125°C",
+        );
+        assert!(
+            !cited(&r_2300_q, page_2300_full, "TL431BIDBZR"),
+            "competing TL43xxQ range must stay rejected for TL431BIDBZR"
+        );
     }
 }

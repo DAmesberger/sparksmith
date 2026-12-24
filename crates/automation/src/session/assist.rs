@@ -1190,6 +1190,13 @@ fn page_list(text: &str) -> std::result::Result<Vec<u32>, String> {
     Ok(pages)
 }
 
+/// Normalize Unicode dashes (en-dash, em-dash, minus) to ASCII hyphen so
+/// typographic dash differences (`1D-` vs `1D–`) are not flagged as renames.
+fn normalize_dash(s: &str) -> String {
+    s.trim()
+        .replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
+}
+
 /// Apply `params`' changes to `doc`; the change counts, or why not.
 /// The rows of `pins` that replace a row of `doc` under another name, each
 /// as `row: old name, now new name`.
@@ -1204,7 +1211,7 @@ fn renamed_rows(doc: &Map<String, Value>, pins: &[Map<String, Value>]) -> Vec<St
                 .find(|p| p["row"].as_str() == Some(row))?
                 .get("name")?
                 .as_str()?;
-            (!was.trim().eq_ignore_ascii_case(now.trim()))
+            (!normalize_dash(was).eq_ignore_ascii_case(&normalize_dash(now)))
                 .then(|| format!("{row}: {was}, now {now}"))
         })
         .collect()
@@ -2253,5 +2260,32 @@ mod tests {
         }))?);
         assert!(conflict.is_err(), "conflicting peripheral role capacity must be rejected");
         Ok(())
+    }
+
+    #[test]
+    fn renamed_rows_normalizes_unicode_dashes() {
+        let mut doc = Map::new();
+        doc.insert(
+            "pins".into(),
+            json!([
+                { "row": "r1", "name": "1D-" },
+                { "row": "r2", "name": "2D\u{2014}" },
+                { "row": "r3", "name": "3D\u{2212}" },
+                { "row": "r26", "name": "IO26" }
+            ]),
+        );
+        let pin = |row: &str, name: &str| {
+            let mut m = Map::new();
+            m.insert("row".into(), json!(row));
+            m.insert("name".into(), json!(name));
+            m
+        };
+        let updates = vec![
+            pin("r1", "1D\u{2013}"),
+            pin("r2", "2D-"),
+            pin("r3", "3D-"),
+            pin("r26", "GND"),
+        ];
+        assert_eq!(renamed_rows(&doc, &updates), vec!["r26: IO26, now GND"]);
     }
 }
