@@ -1703,9 +1703,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
-        "drawn" => {
+        "drawn" | "drawn-outer" => {
             // One length read off the drawing (or land pattern, for land
-            // parameters) against its page.
+            // parameters) against its page; `"drawn-outer"` checks the outer
+            // pad-to-pad span (`land_span + land_length`, e.g. `Y1`) when a
+            // land pattern prints outer span instead of centre-to-centre span.
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct OnPage<'a> {
@@ -1718,6 +1720,15 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 .drawn_check
                 .get(entry.sheet as usize)
                 .map_or(("", 0), |(k, nm)| (k.as_str(), *nm));
+            let check_nm = if entry.what == "drawn-outer" {
+                let ll = match state.read_params.get("land_length") {
+                    Some(lengths::Param::Whole(v)) => *v,
+                    _ => 0,
+                };
+                nm.saturating_add(ll)
+            } else {
+                nm
+            };
             call(
                 "library.value_on_page",
                 json(&OnPage {
@@ -1728,7 +1739,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                         drawn_page(&state.pages, key)
                     },
                     unit: "mm",
-                    value: values::mm(nm),
+                    value: values::mm(check_nm),
                 }),
                 &[
                     "/found",
@@ -2657,6 +2668,37 @@ fn is_land_param(key: &str) -> bool {
                 | "thermal_via_drill"
                 | "thermal_via_pad"
         )
+}
+
+/// Whether a generator parameter is a PCB board/design-rule setting rather
+/// than a dimension printed on a component datasheet (e.g. `board_mask_expansion_nm`).
+fn is_non_datasheet_param(key: &str) -> bool {
+    key.starts_with("board_")
+}
+
+/// Whether `overall_height_max` equals `body_height_max + standoff_max`
+/// (within 1 µm) using two dimensions already verified against the drawing.
+fn is_derived_overall_height_max(state: &State, nm: i64) -> bool {
+    let body_max = match state.read_params.get("body_height_max") {
+        Some(lengths::Param::Whole(v)) if *v > 0 => Some(*v),
+        _ => state
+            .drawn_bounds
+            .get("body_height")
+            .map(|b| b[1])
+            .or_else(|| match state.read_params.get("body_height") {
+                Some(lengths::Param::Whole(v)) if *v > 0 => Some(*v),
+                _ => None,
+            }),
+    };
+    let standoff_max = state
+        .drawn_bounds
+        .get("standoff")
+        .map(|b| b[1])
+        .or_else(|| match state.read_params.get("standoff") {
+            Some(lengths::Param::Whole(v)) if *v > 0 => Some(*v),
+            _ => None,
+        });
+    matches!((body_max, standoff_max), (Some(bh), Some(so)) if (nm - (bh + so)).abs() <= 1_000)
 }
 
 /// The datasheet page to verify a drawn length parameter against.
@@ -4326,9 +4368,19 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None => stated_numbers(&view)?,
                         Some(_) => BTreeMap::new(),
                     };
+                    let any_stated = given.iter().any(|&g| g);
                     for (k, v) in &state.read_params {
                         if !state.lengths.iter().any(|l| l == k)
+                            || is_non_datasheet_param(k)
                             || drawn_page(&state.pages, k) == 0
+                        {
+                            continue;
+                        }
+                        if state.family.is_none()
+                            && state.pages.land_pattern == 0
+                            && !any_stated
+                            && is_land_param(k)
+                            && !k.starts_with("keepout_")
                         {
                             continue;
                         }
@@ -4336,6 +4388,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.drawn_check.push((k.clone(), lo));
                             state.drawn_check.push((k.clone(), hi));
                         } else if let lengths::Param::Whole(nm) = v {
+                            if k == "overall_height_max"
+                                && is_derived_overall_height_max(&state, *nm)
+                            {
+                                continue;
+                            }
                             state.drawn_check.push((k.clone(), *nm));
                         }
                     }
@@ -4379,7 +4436,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         requests
                     }
                 }
-                ("printed" | "drawn", refusal) => {
+                ("printed" | "drawn" | "drawn-outer", refusal) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct OnPage {
@@ -4394,7 +4451,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/elsewhere", default)]
                         elsewhere: Vec<u32>,
                     }
-                    let is_drawn = entry.what == "drawn";
+                    let is_drawn = matches!(entry.what.as_str(), "drawn" | "drawn-outer");
+                    let is_drawn_outer = entry.what == "drawn-outer";
                     let (what, name, drawn_nm) = if is_drawn {
                         let (key, nm) = state
                             .drawn_check
@@ -4419,6 +4477,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                         format!("{name}: {words}")
                     };
+                    let mut extra_requests = Vec::new();
                     match refusal {
                         // The engine could not take the value as a number.
                         Some(refusal) => {
@@ -4430,15 +4489,22 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None => {
                             let on: OnPage = crate::decoded(&view, "the engine's reply")?;
                             // The other package page counts too where the land
-                            // pattern has a page of its own.
+                            // pattern has a page of its own, and two-page outline
+                            // + mechanical-data spreads place the table on
+                            // `drawing + 1`.
                             let queried_page = if is_drawn {
                                 drawn_page(&state.pages, what)
                             } else {
                                 stated_page(&state.pages)
                             };
+                            let next_drawing_allowed = state.pages.drawing > 0
+                                && (state.pages.land_pattern == 0
+                                    || state.pages.drawing < state.pages.land_pattern);
                             let other = if queried_page == state.pages.drawing {
-                                state.pages.land_pattern > 0
-                                    && on.elsewhere.contains(&state.pages.land_pattern)
+                                (state.pages.land_pattern > 0
+                                    && on.elsewhere.contains(&state.pages.land_pattern))
+                                    || (next_drawing_allowed
+                                        && on.elsewhere.contains(&(state.pages.drawing + 1)))
                             } else {
                                 state.pages.drawing > 0
                                     && on.elsewhere.contains(&state.pages.drawing)
@@ -4461,9 +4527,30 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     state.printed.entry(what.to_string()).or_insert(words);
                                 }
                             } else if on.page_text == "text" {
-                                let msg = format_missing(&on.words);
-                                if !state.not_printed.contains(&msg) {
-                                    state.not_printed.push(msg);
+                                // When a land pattern prints outer pad-to-pad
+                                // span (`Y1 = land_span + land_length`) instead
+                                // of centre-to-centre `land_span`, verify that
+                                // printed outer span before refusing.
+                                let can_check_outer = entry.what == "drawn"
+                                    && matches!(what, "land_span" | "land_row_span")
+                                    && !state.drawn_bounds.contains_key(what)
+                                    && matches!(
+                                        state.read_params.get("land_length"),
+                                        Some(lengths::Param::Whole(ll)) if *ll > 0
+                                    );
+                                if can_check_outer {
+                                    let fallback = open(&mut state, "drawn-outer", entry.sheet);
+                                    extra_requests.push(request_for(&state, &fallback));
+                                } else {
+                                    let words = if is_drawn_outer {
+                                        format!("page {queried_page} does not print it")
+                                    } else {
+                                        on.words.clone()
+                                    };
+                                    let msg = format_missing(&words);
+                                    if !state.not_printed.contains(&msg) {
+                                        state.not_printed.push(msg);
+                                    }
                                 }
                             } else {
                                 let msg = format_missing(&on.words);
@@ -4473,54 +4560,101 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             }
                         }
                     }
-                    if state
-                        .open
-                        .iter()
-                        .any(|o| o.what == "printed" || o.what == "drawn")
-                    {
-                        Vec::new()
-                    } else if !state.not_printed.is_empty() {
-                        state.on_page = "missing".into();
-                        let told = state.not_printed.join("; ");
-                        if state.attempt < state.attempts_values {
-                            // The model read a value the page does not
-                            // print: it reads again, with the page's say.
-                            state.attempt += 1;
-                            state.drawn_check.clear();
-                            state.drawn_bounds.clear();
-                            let page = stated_page(&state.pages);
-                            let where_pages = if state.pages.land_pattern > 0
-                                && state.pages.land_pattern != state.pages.drawing
-                                && state.pages.drawing > 0
-                            {
-                                format!(
-                                    "page {} or {}",
-                                    state.pages.drawing, state.pages.land_pattern
-                                )
+                    if state.open.iter().any(|o| {
+                        matches!(o.what.as_str(), "printed" | "drawn" | "drawn-outer")
+                    }) {
+                        extra_requests
+                    } else {
+                        // On datasheets where a separate `land_pattern` page pairs
+                        // a text mechanical-data table with a vector/raster
+                        // recommended-footprint figure (e.g. ST `Figure XX.
+                        // recommended footprint` + `Table XX (continued)`), none
+                        // of `land_length` or `land_*span` appear in the page's
+                        // text layer. Treat those missing `land_*` params as
+                        // unchecked artwork rather than refusing a preset run.
+                        if state.family.is_none()
+                            && !state.not_printed.is_empty()
+                            && state.pages.land_pattern > 0
+                            && state.pages.land_pattern != state.pages.drawing
+                        {
+                            let checked_land_geom: Vec<&str> = state
+                                .drawn_check
+                                .iter()
+                                .map(|(k, _)| k.as_str())
+                                .filter(|k| {
+                                    matches!(
+                                        *k,
+                                        "land_length"
+                                            | "land_inner_span"
+                                            | "land_outer_span"
+                                            | "land_row_span"
+                                            | "land_span"
+                                    )
+                                })
+                                .collect();
+                            let has_len = checked_land_geom.contains(&"land_length");
+                            let has_span = checked_land_geom.iter().any(|k| *k != "land_length");
+                            let none_printed_on_lp = checked_land_geom
+                                .iter()
+                                .all(|k| !state.printed.contains_key(*k));
+                            if has_len && has_span && none_printed_on_lp {
+                                let mut kept = Vec::new();
+                                for msg in core::mem::take(&mut state.not_printed) {
+                                    let key = msg.split([':', ' ']).next().unwrap_or("");
+                                    if is_land_param(key) && !key.starts_with("keepout_") {
+                                        if !state.unchecked.contains(&msg) {
+                                            state.unchecked.push(msg);
+                                        }
+                                    } else {
+                                        kept.push(msg);
+                                    }
+                                }
+                                state.not_printed = kept;
+                            }
+                        }
+                        if !state.not_printed.is_empty() {
+                            state.on_page = "missing".into();
+                            let told = state.not_printed.join("; ");
+                            if state.attempt < state.attempts_values {
+                                // The model read a value the page does not
+                                // print: it reads again, with the page's say.
+                                state.attempt += 1;
+                                state.drawn_check.clear();
+                                state.drawn_bounds.clear();
+                                let page = stated_page(&state.pages);
+                                let where_pages = if state.pages.land_pattern > 0
+                                    && state.pages.land_pattern != state.pages.drawing
+                                    && state.pages.drawing > 0
+                                {
+                                    format!(
+                                        "page {} or {}",
+                                        state.pages.drawing, state.pages.land_pattern
+                                    )
+                                } else {
+                                    format!("page {page}")
+                                };
+                                state.note = if state.family.is_some() {
+                                    format!(
+                                        "What you read off the drawing or land pattern is not printed on {where_pages} ({told}). Read the values again, as printed.",
+                                    )
+                                } else {
+                                    format!(
+                                        "What you gave as stated by the land pattern is not printed on page {page} ({told}). Read the values off the land pattern again, as printed.",
+                                    )
+                                };
+                                ask(&mut state, "values", Phase::Values)
                             } else {
-                                format!("page {page}")
-                            };
-                            state.note = if state.family.is_some() {
-                                format!(
-                                    "What you read off the drawing or land pattern is not printed on {where_pages} ({told}). Read the values again, as printed.",
-                                )
-                            } else {
-                                format!(
-                                    "What you gave as stated by the land pattern is not printed on page {page} ({told}). Read the values off the land pattern again, as printed.",
-                                )
-                            };
-                            ask(&mut state, "values", Phase::Values)
+                                make_or_compare(&mut state)
+                            }
                         } else {
+                            state.on_page = if state.unchecked.is_empty() {
+                                "found"
+                            } else {
+                                "no-text"
+                            }
+                            .into();
                             make_or_compare(&mut state)
                         }
-                    } else {
-                        state.on_page = if state.unchecked.is_empty() {
-                            "found"
-                        } else {
-                            "no-text"
-                        }
-                        .into();
-                        make_or_compare(&mut state)
                     }
                 }
                 ("values-check", refusal) => {
@@ -9003,6 +9137,262 @@ mod tests {
             explicit_params.contains("\"body_height\":750000"),
             "explicit body_height must not be overwritten: {explicit_params}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rc2_preset_drawn_check_board_params_spread_outer_span_and_artwork_lp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.to_string(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. `board_mask_expansion_nm` and derived `overall_height_max == body_height_max + standoff_max`
+        //    are skipped; `drawing + 1` via `elsewhere` passes two-page ST spreads (p. 98 -> p. 99).
+        let mut st = started("STM32Spread")?;
+        st.pages = Pages {
+            document: "stm32.pdf".into(),
+            drawing: 98,
+            land_pattern: 100,
+            ..Pages::default()
+        };
+        st.generator = "gull-wing".into();
+        st.preset = "gull-wing-lqfp-48-7x7-0.5".into();
+        st.family = None;
+        st.values = "blob:vals".into();
+        st.lengths = vec![
+            "board_mask_expansion_nm".into(),
+            "body_height_max".into(),
+            "standoff".into(),
+            "overall_height_max".into(),
+            "body_width".into(),
+        ];
+        st.attempts_values = 3;
+        st.attempt = 1;
+        st.open.clear();
+        let p_entry = open(&mut st, "params", 0);
+        let (st, reqs) = step(
+            Some(st),
+            reply_ok(
+                p_entry.id,
+                r#"{"/params":{
+                    "board_mask_expansion_nm": "0.03 mm",
+                    "body_height_max": "1.50 mm",
+                    "standoff": {"min": "0.05 mm", "max": "0.15 mm"},
+                    "overall_height_max": "1.65 mm",
+                    "body_width": "7.00 mm"
+                }}"#,
+            ),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request")?;
+        let (mut cur, reqs) = step(Some(st), reply_ok(s_id, r#"{"/stated":{}}"#))?;
+        assert!(
+            !cur.drawn_check
+                .iter()
+                .any(|(k, _)| k == "board_mask_expansion_nm"),
+            "board_* rule param must not enter drawn_check: {:?}",
+            cur.drawn_check
+        );
+        assert!(
+            !cur.drawn_check
+                .iter()
+                .any(|(k, _)| k == "overall_height_max"),
+            "exact derived overall_height_max (1.50 + 0.15 = 1.65) must not fail drawn_check: {:?}",
+            cur.drawn_check
+        );
+        let ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut last_reqs = Vec::new();
+        for cid in ids {
+            // Simulate p. 98 outline missing value, but p. 99 (drawing + 1) present in `elsewhere`!
+            let (next_st, next_reqs) = step(
+                Some(cur),
+                reply_ok(
+                    cid,
+                    r#"{"/found":false,"/page_text":"text","/elsewhere":[99],"/words":"page 98 does not print it"}"#,
+                ),
+            )?;
+            cur = next_st;
+            last_reqs = next_reqs;
+        }
+        assert!(
+            last_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            "drawing + 1 spread via elsewhere must proceed to library.generate_part: {last_reqs:?}"
+        );
+
+        // 2. `land_span` outer-span fallback (`2.2 + 1.0 = 3.2 mm` on 0087/0817 p. 17).
+        let mut st_span = started("TSOT26Outer")?;
+        st_span.pages = Pages {
+            document: "tsot26.pdf".into(),
+            drawing: 17,
+            land_pattern: 17,
+            ..Pages::default()
+        };
+        st_span.generator = "tabbed".into();
+        st_span.preset = "tabbed-sot-23-6".into();
+        st_span.family = None;
+        st_span.values = "blob:vals".into();
+        st_span.lengths = vec!["land_length".into(), "land_span".into()];
+        st_span.attempts_values = 3;
+        st_span.attempt = 1;
+        st_span.open.clear();
+        let p_entry = open(&mut st_span, "params", 0);
+        let (st_span, reqs) = step(
+            Some(st_span),
+            reply_ok(
+                p_entry.id,
+                r#"{"/params":{"land_length":"1.00 mm","land_span":"2.20 mm"}}"#,
+            ),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request")?;
+        let (mut cur, reqs) = step(Some(st_span), reply_ok(s_id, r#"{"/stated":{}}"#))?;
+        let ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut outer_id = None;
+        for cid in ids {
+            let is_span = cur
+                .open
+                .iter()
+                .find(|o| o.id == cid)
+                .and_then(|o| cur.drawn_check.get(o.sheet as usize))
+                .is_some_and(|(k, _)| k == "land_span");
+            let reply = if is_span {
+                r#"{"/found":false,"/page_text":"text","/words":"page 17 does not print it"}"#
+            } else {
+                r#"{"/found":true,"/page_text":"text","/matches/*/words":["Y 1.000"]}"#
+            };
+            let (next_st, next_reqs) = step(Some(cur), reply_ok(cid, reply))?;
+            cur = next_st;
+            for r in next_reqs {
+                if let Request::Call { id, entry, params, .. } = r
+                    && entry == "library.value_on_page"
+                {
+                    assert!(
+                        params.contains("\"3.2\""),
+                        "outer-span fallback must check 2.2 + 1.0 = 3.2 mm: {params}"
+                    );
+                    outer_id = Some(id);
+                }
+            }
+        }
+        let oid = outer_id.ok_or("expected drawn-outer fallback call")?;
+        let (_, last_reqs) = step(
+            Some(cur),
+            reply_ok(
+                oid,
+                r#"{"/found":true,"/page_text":"text","/matches/*/words":["Y1 3.200"]}"#,
+            ),
+        )?;
+        assert!(
+            last_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            "verified outer span Y1 = 3.200 mm must proceed to generate_part: {last_reqs:?}"
+        );
+
+        // 3. ST artwork recommended-footprint on separate `land_pattern` page (0 of land_length +
+        //    land_outer_span printed on lp) moves land_* to unchecked while keeping body_* strict.
+        let mut st_lp = started("STArtworkLP")?;
+        st_lp.pages = Pages {
+            document: "stm32.pdf".into(),
+            drawing: 82,
+            land_pattern: 83,
+            ..Pages::default()
+        };
+        st_lp.generator = "gull-wing".into();
+        st_lp.preset = "gull-wing-lqfp-64-10x10-0.5".into();
+        st_lp.family = None;
+        st_lp.values = "blob:vals".into();
+        st_lp.lengths = vec![
+            "body_width".into(),
+            "land_length".into(),
+            "land_outer_span".into(),
+            "land_width".into(),
+        ];
+        st_lp.attempts_values = 3;
+        st_lp.attempt = 1;
+        st_lp.open.clear();
+        let p_entry = open(&mut st_lp, "params", 0);
+        let (st_lp, reqs) = step(
+            Some(st_lp),
+            reply_ok(
+                p_entry.id,
+                r#"{"/params":{
+                    "body_width": "10.00 mm",
+                    "land_length": "1.20 mm",
+                    "land_outer_span": "12.70 mm",
+                    "land_width": "0.30 mm"
+                }}"#,
+            ),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request")?;
+        let (mut cur, reqs) = step(Some(st_lp), reply_ok(s_id, r#"{"/stated":{}}"#))?;
+        let ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut last_reqs = Vec::new();
+        for cid in ids {
+            let is_body = cur
+                .open
+                .iter()
+                .find(|o| o.id == cid)
+                .and_then(|o| cur.drawn_check.get(o.sheet as usize))
+                .is_some_and(|(k, _)| k == "body_width");
+            let reply = if is_body {
+                r#"{"/found":true,"/page_text":"text","/matches/*/words":["10.000"]}"#
+            } else {
+                r#"{"/found":false,"/page_text":"text","/words":"page 83 does not print it"}"#
+            };
+            let (next_st, next_reqs) = step(Some(cur), reply_ok(cid, reply))?;
+            cur = next_st;
+            last_reqs = next_reqs;
+        }
+        assert!(
+            last_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            "0-of-N artwork land_pattern on separate page must proceed to generate_part: {last_reqs:?}"
+        );
+        assert_eq!(cur.on_page, "no-text");
         Ok(())
     }
 }

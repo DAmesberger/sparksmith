@@ -2054,6 +2054,17 @@ fn classify_in_ordering_row(
     }
 }
 
+/// Strip decorative leading bullet/section glyphs glued to headings by PDF
+/// extractors (e.g. OMRON `■Ordering Information`, `■Model Number Legend`).
+fn strip_heading_bullet(w: &str) -> &str {
+    w.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '■' | '▪' | '▫' | '●' | '○' | '•' | '◆' | '◇' | '▸' | '►' | '▶' | '§' | '❖'
+        )
+    })
+}
+
 /// Whether a page's text carries an explicit ordering/packaging section
 /// heading (e.g. `Ordering Information`, `Packaging Information`, `Orderable
 /// Part Numbers`) so a continuation page in a flattened/single-line PDF is
@@ -2061,7 +2072,7 @@ fn classify_in_ordering_row(
 fn page_has_ordering_heading(words: &[String]) -> bool {
     words.windows(2).any(|w| {
         matches!(
-            (w[0].as_str(), w[1].as_str()),
+            (strip_heading_bullet(w[0].as_str()), w[1].as_str()),
             ("ordering", "information" | "info" | "code" | "codes" | "guide" | "table")
                 | ("orderable", "part" | "parts" | "device" | "devices" | "number" | "numbers")
                 | ("packaging", "information" | "info")
@@ -2081,7 +2092,7 @@ fn page_has_ordering_heading_extended(words: &[String]) -> bool {
     }
     let two = words.windows(2).any(|w| {
         matches!(
-            (w[0].as_str(), w[1].as_str()),
+            (strip_heading_bullet(w[0].as_str()), w[1].as_str()),
             (
                 "ordering",
                 "scheme"
@@ -2122,7 +2133,7 @@ fn page_has_ordering_heading_extended(words: &[String]) -> bool {
     }
     words.windows(3).any(|w| {
         matches!(
-            (w[0].as_str(), w[1].as_str(), w[2].as_str()),
+            (strip_heading_bullet(w[0].as_str()), w[1].as_str(), w[2].as_str()),
             ("how", "to", "order")
                 | ("basic", "ordering", "unit")
                 | ("model", "number", "legend")
@@ -2461,6 +2472,51 @@ fn template_literal_chunks(token: &str) -> Option<Vec<String>> {
             return Some(chunks);
         }
     }
+    if let Some(pos) = clean.find(['?', '□', '☐', '@']) {
+        let first_ch = clean[pos..].chars().next().unwrap_or('\0');
+        let prefix = &clean[..pos];
+        let valid = if first_ch == '@' {
+            prefix.len() >= 2 && has_digit(prefix) && !clean[pos..].contains('.')
+        } else {
+            prefix.len() >= 2
+        };
+        if valid {
+            let mut chunks: Vec<String> = vec![prefix.to_string()];
+            let mut idx = pos;
+            while idx < clean.len() {
+                let c = clean[idx..].chars().next().unwrap_or('\0');
+                if matches!(c, '?' | '□' | '☐' | '@') {
+                    idx += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let tail = &clean[idx..];
+            let mut cur = String::new();
+            let mut ti = 0usize;
+            while ti < tail.len() {
+                let ch = tail[ti..].chars().next().unwrap_or('\0');
+                if matches!(ch, '?' | '□' | '☐' | '@') {
+                    chunks.push(core::mem::take(&mut cur));
+                    while ti < tail.len() {
+                        let c2 = tail[ti..].chars().next().unwrap_or('\0');
+                        if matches!(c2, '?' | '□' | '☐' | '@') {
+                            ti += c2.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                cur.push(ch);
+                ti += ch.len_utf8();
+            }
+            chunks.push(cur);
+            if chunks.len() >= 2 && chunks.iter().any(|c| !c.is_empty()) {
+                return Some(chunks);
+            }
+        }
+    }
     template_literal_parts(token).map(|(p, s)| vec![p, s])
 }
 
@@ -2794,6 +2850,7 @@ fn page_has_ordering_scheme(page: &PageTokens, raw: &str, part: &str) -> bool {
             "device nomenclature",
             "model number legend",
             "add the rated coil voltage to the model number",
+            "specify the rated coil voltage",
         ];
         if SCHEME_PHRASES.iter().any(|p| norm.contains(p)) {
             return true;
@@ -3330,9 +3387,13 @@ fn composed_matches_template(composed_norm_low: &str, prefix: &str, suffix: &str
 
 /// Whether `composed_norm_low` matches an alternating `[L0, L1, ..., Lk]`
 /// template literal sequence in order with at least one placeholder character
-/// between each consecutive literal (enforcing ALL interior & trailing fixed
-/// literals, e.g. `172-EYY-21YRYY1` -> `["172-e", "-21", "r", "1"]`, while
-/// keeping optional `(c)` handling for `SMBJXXX(C)A-13-F`).
+/// between each consecutive literal (enforcing ALL interior & trailing
+/// alphanumeric fixed literals, e.g. `172-EYY-21YRYY1` -> `["172-e", "-21", "r", "1"]`,
+/// `SMBJXXX(C)A-13-F`, `FTSH-1XX-XX-XXX-DV-XXX-XXX-X-XX`, while treating bare
+/// punctuation-only separators AFTER the last alphanumeric fixed literal — such
+/// as optional trailing `-X-X` / `-@-@-@` suffixes in `FTSH-1XX-XX-X-D-X-X-X`,
+/// `TSW-XXX-XX-XXX-X-XX-XXX`, `G5Q-@@@-@-@-@`, `G5V-@-@` — as optional when the
+/// corresponding trailing option segments are omitted).
 fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) -> bool {
     if chunks.len() < 2 {
         return false;
@@ -3340,8 +3401,19 @@ fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) 
     if chunks.len() == 2 {
         return composed_matches_template(composed_norm_low, &chunks[0], &chunks[1]);
     }
+    let last_alnum_idx = chunks
+        .iter()
+        .rposition(|c| c.chars().any(|ch| ch.is_ascii_alphanumeric()));
+    let has_optional_trailing = last_alnum_idx.is_some_and(|idx| {
+        idx + 1 < chunks.len()
+            && chunks[idx + 1..]
+                .iter()
+                .all(|c| !c.chars().any(|ch| ch.is_ascii_alphanumeric()))
+    });
     let last_empty = chunks.last().is_some_and(String::is_empty);
-    let target = if last_empty && composed_norm_low.contains(char::is_whitespace) {
+    let target = if (last_empty || has_optional_trailing)
+        && composed_norm_low.contains(char::is_whitespace)
+    {
         composed_norm_low
             .split_whitespace()
             .next()
@@ -3349,10 +3421,13 @@ fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) 
     } else {
         composed_norm_low
     };
+    if has_optional_trailing && last_alnum_idx == Some(0) {
+        return composed_matches_template(composed_norm_low, &chunks[0], "");
+    }
     let Some(rest) = target.strip_prefix(chunks[0].as_str()) else {
         return false;
     };
-    fn match_rest(rest: &str, lits: &[String]) -> bool {
+    fn match_rest(rest: &str, lits: &[String], optional_tail: bool) -> bool {
         if lits.len() == 1 {
             let lk = lits[0].as_str();
             if lk.is_empty() {
@@ -3360,13 +3435,49 @@ fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) 
             }
             let no_parens = lk.replace(['(', ')'], "");
             let omit_parens = strip_paren_groups(lk);
-            return [lk, no_parens.as_str(), omit_parens.as_str()]
-                .into_iter()
-                .any(|s| rest.ends_with(s) && rest.len() > s.len());
+            if !optional_tail {
+                return [lk, no_parens.as_str(), omit_parens.as_str()]
+                    .into_iter()
+                    .any(|s| rest.ends_with(s) && rest.len() > s.len());
+            }
+            let mut variants: Vec<&str> = Vec::with_capacity(6);
+            fn push_var<'a>(variants: &mut Vec<&'a str>, v: &'a str) {
+                if !v.is_empty() && !variants.contains(&v) {
+                    variants.push(v);
+                }
+            }
+            for v in [lk, no_parens.as_str(), omit_parens.as_str()] {
+                push_var(&mut variants, v);
+                let trimmed = v.trim_end_matches('-');
+                if trimmed.len() < v.len()
+                    && trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+                {
+                    push_var(&mut variants, trimmed);
+                }
+            }
+            for cand in variants {
+                let mut offset = 1usize;
+                while offset < rest.len() {
+                    if !rest.is_char_boundary(offset) {
+                        offset += 1;
+                        continue;
+                    }
+                    let Some(rel) = rest[offset..].find(cand) else {
+                        break;
+                    };
+                    let pos = offset + rel;
+                    let after = &rest[pos + cand.len()..];
+                    if !after.ends_with('-') && (!cand.ends_with('-') || !after.is_empty()) {
+                        return true;
+                    }
+                    offset = pos + cand.chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            return false;
         }
         let li = lits[0].as_str();
         if li.is_empty() {
-            return rest.len() > 1 && match_rest(&rest[1..], &lits[1..]);
+            return rest.len() > 1 && match_rest(&rest[1..], &lits[1..], optional_tail);
         }
         let no_parens = li.replace(['(', ')'], "");
         let omit_parens = strip_paren_groups(li);
@@ -3388,7 +3499,7 @@ fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) 
                 };
                 let pos = offset + rel;
                 let after = &rest[pos + cand.len()..];
-                if match_rest(after, &lits[1..]) {
+                if match_rest(after, &lits[1..], optional_tail) {
                     return true;
                 }
                 offset = pos + cand.chars().next().map_or(1, char::len_utf8);
@@ -3396,7 +3507,12 @@ fn composed_matches_template_chunks(composed_norm_low: &str, chunks: &[String]) 
         }
         false
     }
-    match_rest(rest, &chunks[1..])
+    if has_optional_trailing
+        && let Some(last_idx) = last_alnum_idx
+    {
+        return match_rest(rest, &chunks[1..=last_idx], true);
+    }
+    match_rest(rest, &chunks[1..], false)
 }
 
 /// Extract every placeholder template literal-chunk list from tokens in
@@ -4222,9 +4338,96 @@ fn matches_requested_order_code(part: &str, concatenated: &str) -> bool {
     false
 }
 
+/// Whether a lowercase word is a physical/electrical/photometric measurement or
+/// range with an attached unit suffix (e.g. `560-1440mcd`, `112.5-450mcd`,
+/// `3.3v`, `100ma`, `2.54mm`) rather than a manufacturer order code.
+fn is_measurement_unit_token(w: &str) -> bool {
+    let clean = normalize_hyphens(w);
+    let trimmed = clean.trim_start_matches(['+', '-', '±', '~']);
+    if !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some(unit_pos) = trimmed.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '~' | '+' | '±')) else {
+        return false;
+    };
+    let unit = &trimmed[unit_pos..];
+    matches!(
+        unit,
+        "v" | "mv"
+            | "kv"
+            | "uv"
+            | "µv"
+            | "μv"
+            | "vdc"
+            | "vac"
+            | "a"
+            | "ma"
+            | "ua"
+            | "µa"
+            | "μa"
+            | "na"
+            | "ka"
+            | "w"
+            | "mw"
+            | "kw"
+            | "uw"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "mm"
+            | "um"
+            | "µm"
+            | "μm"
+            | "nm"
+            | "cm"
+            | "mil"
+            | "in"
+            | "pf"
+            | "nf"
+            | "uf"
+            | "µf"
+            | "μf"
+            | "mf"
+            | "f"
+            | "nh"
+            | "uh"
+            | "µh"
+            | "μh"
+            | "mh"
+            | "h"
+            | "s"
+            | "ms"
+            | "us"
+            | "µs"
+            | "μs"
+            | "ns"
+            | "ps"
+            | "ohm"
+            | "kohm"
+            | "mohm"
+            | "ω"
+            | "kω"
+            | "mω"
+            | "mcd"
+            | "cd"
+            | "lm"
+            | "lux"
+            | "db"
+            | "dbm"
+            | "ppm"
+            | "c"
+            | "°c"
+            | "°f"
+            | "k"
+            | "pcs"
+            | "kpcs"
+    )
+}
+
 /// Whether `page_tok` contains a complete text ordering table (detected table
 /// schema with alphanumeric order-code identity rows, or repeated tabular rows
-/// containing alphanumeric codes).
+/// containing genuine alphanumeric order codes rather than measurement units).
 fn page_has_complete_order_code_rows(page_tok: &PageTokens) -> bool {
     for line in &page_tok.lines {
         if let Some(ref sch) = line.schema {
@@ -4246,7 +4449,26 @@ fn page_has_complete_order_code_rows(page_tok: &PageTokens) -> bool {
         }
     }
     let word_lines: Vec<Vec<String>> = page_tok.lines.iter().map(|l| l.words.clone()).collect();
-    table_of(&word_lines).is_some()
+    if let Some((rows_shape, _)) = table_of(&word_lines) {
+        let genuine_rows = page_tok
+            .lines
+            .iter()
+            .filter(|l| l.words.len() >= 2 && shape(&l.words) == rows_shape)
+            .filter(|l| {
+                l.words.iter().any(|w| {
+                    class(w) == 'c'
+                        && w.len() >= 4
+                        && !is_density_token(w)
+                        && package_family(w).is_none()
+                        && !is_measurement_unit_token(w)
+                })
+            })
+            .count();
+        if genuine_rows >= 2 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a page is sparse artwork / diagram text (`< 150` non-whitespace
@@ -8398,7 +8620,9 @@ fn base_suffix_scheme_row_ok(seg_text: &str, quote: &str, part: &str) -> bool {
 
 /// On `"ordering grid"` pages (e.g. GCT `MEM2075-00-140-01-A`), accept a
 /// fixed-box token from the grid line directly under `"ordering grid"` when
-/// ALL tokens on that grid line are short code tokens whose ordered join matches
+/// ALL tokens on that grid line are short code tokens whose ordered join
+/// (optionally prefixed by the standalone base part-number line immediately
+/// above `"ordering grid"`, e.g. `MEM2075\nOrdering Grid\n00 140 01 A`) matches
 /// `concatenated` (ignoring hyphens/spaces).
 fn ordering_grid_fixed_box_ok(
     seg_text: &str,
@@ -8409,6 +8633,12 @@ fn ordering_grid_fixed_box_ok(
     let seg_low = normalize_hyphens(seg_text.trim()).to_lowercase();
     let q_norm = collapse_norm(quote);
     if seg_low.is_empty() || q_norm.is_empty() {
+        return false;
+    }
+    if !q_norm
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '/' | '|'))
+        .any(|t| t == seg_low)
+    {
         return false;
     }
     let concat_compact: String = normalize_hyphens(concatenated)
@@ -8422,16 +8652,14 @@ fn ordering_grid_fixed_box_ok(
         .filter(|l| !l.is_empty())
         .collect();
     for (idx, line) in non_empty.iter().enumerate() {
-        if !collapse_norm(line).contains("ordering grid") {
+        let heading_norm = collapse_norm(line);
+        if !heading_norm.contains("ordering grid") {
             continue;
         }
         let Some(&grid_line) = non_empty.get(idx + 1) else {
             continue;
         };
         let grid_norm = collapse_norm(grid_line);
-        if !grid_norm.contains(&q_norm) {
-            continue;
-        }
         let raw_toks: Vec<&str> = grid_norm.split_whitespace().collect();
         if raw_toks.len() < 2 {
             continue;
@@ -8455,16 +8683,152 @@ fn ordering_grid_fixed_box_ok(
         if !all_short_code || code_toks.len() < 2 {
             continue;
         }
+        if !code_toks.iter().any(|&t| t == seg_low) {
+            continue;
+        }
         let grid_joined_alnum: String = code_toks
             .iter()
             .flat_map(|t| t.chars())
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
-        if grid_joined_alnum != concat_compact {
+        let mut matched_prefix_norm: Option<String> = None;
+        let full_match = if grid_joined_alnum == concat_compact {
+            true
+        } else {
+            let mut found = false;
+            for back in 1..=2 {
+                let Some(prev_line) = idx.checked_sub(back).and_then(|i| non_empty.get(i)) else {
+                    break;
+                };
+                let prev_norm = collapse_norm(prev_line);
+                if prev_norm.split_whitespace().count() != 1
+                    || prev_norm.len() < 2
+                    || prev_norm.len() > 16
+                    || !prev_norm
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    continue;
+                }
+                let prev_alnum: String = prev_norm
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if format!("{prev_alnum}{grid_joined_alnum}") == concat_compact {
+                    matched_prefix_norm = Some(prev_norm);
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !full_match {
             continue;
         }
-        if code_toks.iter().any(|&t| t == seg_low) {
+        let block_norm = match matched_prefix_norm {
+            Some(pref) => format!("{pref} {heading_norm} {grid_norm}"),
+            None => format!("{heading_norm} {grid_norm}"),
+        };
+        if block_norm.contains(&q_norm)
+            && (grid_norm.contains(&q_norm) || q_norm.contains(&grid_norm))
+        {
             return true;
+        }
+    }
+    false
+}
+
+/// Whether `raw` explicitly references an external table or sheet (e.g.
+/// `SEE TABLE 1`, `TABLE 1`, `SHEET 6`, `SHT 2`) where part-number option rows
+/// may live as vector artwork on another page.
+fn scheme_references_external_table(raw: &str) -> bool {
+    let norm = collapse_norm(raw);
+    if norm.contains("see table")
+        || norm.contains("see sheet")
+        || norm.contains("see sht")
+    {
+        return true;
+    }
+    let toks: Vec<&str> = norm
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    toks.windows(2).any(|w| {
+        matches!(w[0], "table" | "sheet" | "sht")
+            && w[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// Whether `raw` prints `>= 2` non-marking option code-and-meaning rows
+/// (ignoring drawing title-block metadata such as `PHONE:`, `FAX:`, `BY:`).
+fn page_has_competing_option_table(raw: &str) -> bool {
+    let mut code_rows = 0usize;
+    for line in raw.lines() {
+        if !is_code_meaning_line(line) {
+            continue;
+        }
+        let norm = normalize_hyphens(line);
+        let trimmed = norm.trim();
+        let lhs = trimmed
+            .find('=')
+            .or_else(|| trimmed.find(':'))
+            .map_or("", |pos| trimmed[..pos].trim())
+            .to_ascii_lowercase();
+        if matches!(
+            lhs.as_str(),
+            "phone"
+                | "fax"
+                | "tel"
+                | "email"
+                | "e-mail"
+                | "dwg"
+                | "by"
+                | "title"
+                | "material"
+                | "finish"
+                | "color"
+                | "insulator"
+                | "terminal"
+                | "terminals"
+                | "bodies"
+                | "body"
+                | "sheet"
+                | "description"
+                | "revision"
+                | "decimals"
+                | "angles"
+        ) {
+            continue;
+        }
+        code_rows += 1;
+        if code_rows >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `page_tok` prints `>= 2` distinct concrete (non-template) sibling
+/// device tokens sharing `part`'s leading prefix (e.g. `B220/A`, `B230/A`, `B240/A`).
+fn page_has_competing_sibling_devices(page_tok: &PageTokens, part: &str) -> bool {
+    let mut siblings: Vec<String> = Vec::new();
+    for w in &page_tok.words {
+        if w.len() < 4
+            || !has_letter(w)
+            || !has_digit(w)
+            || is_density_token(w)
+            || package_family(w).is_some()
+            || !template_literal_chunks_all(w).is_empty()
+        {
+            continue;
+        }
+        if shares_part_prefix(w, part) && !siblings.contains(w) {
+            siblings.push(w.clone());
+            if siblings.len() >= 2 {
+                return true;
+            }
         }
     }
     false
@@ -8619,6 +8983,10 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
         && default_raw
             .as_deref()
             .is_some_and(scheme_has_rated_coil_rule);
+    let default_references_external_table = default_is_scheme
+        && default_raw
+            .as_deref()
+            .is_some_and(scheme_references_external_table);
     let default_allows_cross_page = default_is_scheme
         && default_raw.as_deref().is_some_and(|r| {
             let norm = collapse_norm(r);
@@ -8682,16 +9050,25 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                     ),
                 );
             }
-            let case_a = !crate::searchable(raw)
-                || page_is_header_only_sparse(raw)
-                || page_tok_opt.is_some_and(|pt| page_is_sparse_for_artwork(raw, pt));
+            let competing_siblings = page_tok_opt
+                .is_some_and(|pt| page_has_competing_sibling_devices(pt, &state.part));
+            let competing_options = page_has_competing_option_table(raw);
+            let case_a = !competing_siblings
+                && (!crate::searchable(raw)
+                    || page_is_header_only_sparse(raw)
+                    || page_tok_opt.is_some_and(|pt| page_is_sparse_for_artwork(raw, pt)));
             let case_b = raw.contains('\u{FFFD}');
+            let case_c_cross_page_table = default_references_external_table
+                && seg_page != default_page
+                && !competing_siblings
+                && !competing_options;
             let case_c = !is_whole_page_image
                 && default_is_scheme
                 && (case_a
                     || case_b
                     || page_tok_opt
-                        .is_some_and(|pt| page_has_artwork_only_scheme_heading(raw, pt, &state.part)));
+                        .is_some_and(|pt| page_has_artwork_only_scheme_heading(raw, pt, &state.part))
+                    || case_c_cross_page_table);
             if !case_a && !case_b && !case_c {
                 return reject(
                     state,
@@ -8859,7 +9236,7 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
             });
         // Bucket 4: OMRON rated coil voltage (`DC<N>` / `AC<N>` from `<N> VDC`/`<N> VAC`).
         let rated_coil_ok = !is_first_seg
-            && default_has_coil_rule
+            && (default_has_coil_rule || (seg_page_is_scheme && scheme_has_rated_coil_rule(&raw)))
             && rated_coil_voltage_segment_ok(&seg_text, quote_trim);
         // Bucket 5: Customer-specified frequency / load capacitance / ESR.
         let customer_spec_ok = seg_page_is_scheme
@@ -14149,6 +14526,383 @@ mod review_tests {
         );
         let _ = replied(&mut st_pkg_bad, "pub-verify-scheme", "blob:0635".into(), &view_0635, None, false);
         assert!(st_pkg_bad.mpn.is_empty(), "package contradiction on from_image must be refused");
+
+        Ok(())
+    }
+
+    #[test]
+    fn rc2_must_fix_3a_3b_3c_4a_4b_exact_hayro_reproducers() -> Result<(), String> {
+        let run_scheme = |part: &str, ordering_page: u32, doc_text: &str, payload: &str| -> Result<(State, Vec<Request>), String> {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "ds.pdf".into();
+            st.pages.ordering = ordering_page;
+            st.ordering_scheme_page = ordering_page;
+            st.asking = Some(scheme_number_decision(&st, ordering_page));
+            let _ = answered_by(&mut st, "pub-number", payload, "agent");
+            let view = crate::json(&alloc::collections::BTreeMap::from([("/text", doc_text)]));
+            let reqs = replied(&mut st, "pub-verify-scheme", "blob:rc2".into(), &view, None, false);
+            Ok((st, reqs))
+        };
+
+        // --- Must-Fix #3a: Multi-placeholder optional trailing suffixes ---
+        let ch_ftsh_real = template_literal_chunks("FTSH-1XX-XX-XXX-DV-XXX-XXX-X-XX")
+            .ok_or("chunks ftsh real")?;
+        assert!(composed_matches_template_chunks("ftsh-105-01-f-dv-k", &ch_ftsh_real));
+        assert!(composed_matches_template_chunks("ftsh-105-01-f-dv", &ch_ftsh_real));
+        assert!(!composed_matches_template_chunks("ftsh-105-01-f-k", &ch_ftsh_real));
+        assert!(!composed_matches_template_chunks("ftsh-105-01-f-dv-", &ch_ftsh_real));
+
+        let ch_ftsh_d = template_literal_chunks("FTSH-1XX-XX-X-D-X-X-X")
+            .ok_or("chunks ftsh d")?;
+        assert!(composed_matches_template_chunks("ftsh-105-01-f-dv-k", &ch_ftsh_d));
+        assert!(!composed_matches_template_chunks("ftsh-105-01-f-s-k", &ch_ftsh_d));
+
+        let ch_g5q = template_literal_chunks("G5Q-@@@-@-@-@").ok_or("chunks g5q")?;
+        assert!(composed_matches_template_chunks("g5q-1 dc5", &ch_g5q));
+        assert!(composed_matches_template_chunks("g5q-1a-eu-ha dc12", &ch_g5q));
+        assert!(!composed_matches_template_chunks("g5v-1 dc5", &ch_g5q));
+
+        let ch_172 = template_literal_chunks("172-EYY-21YRYY1").ok_or("chunks 172")?;
+        assert!(composed_matches_template_chunks("172-e25-213r001", &ch_172));
+        assert!(!composed_matches_template_chunks("172-e25-993r001", &ch_172));
+        assert!(!composed_matches_template_chunks("172-e25-213z001", &ch_172));
+
+        let ch_smbj = template_literal_chunks("SMBJXXX(C)A-13-F").ok_or("chunks smbj")?;
+        assert!(!composed_matches_template_chunks("smbj22-13-f", &ch_smbj));
+        assert!(!composed_matches_template_chunks("smbj22c-13-f", &ch_smbj));
+        assert!(composed_matches_template_chunks("smbj22a-13-f", &ch_smbj));
+        let ch_b2 = template_literal_chunks("B2xxA-13-F").ok_or("chunks b2")?;
+        assert!(!composed_matches_template_chunks("b240-13-f", &ch_b2));
+        assert!(composed_matches_template_chunks("b240a-13-f", &ch_b2));
+
+        // Exact hayro 1774@r1 Samtec FTSH-105-01-F-DV-K
+        let p_1774 = page_text(
+            1,
+            "FTSH-1XX-XX-XXX-DV-XXX-XXX-X-XX\n\
+             No OF POSITIONS\n\
+             -02 THRU -50\n\
+             LEAD STYLE\n\
+             -01: .120 [3.05]\n\
+             -02: .075 [1.91]\n\
+             OPTIONS\n\
+             -K: KEYING OPTION FOR MATING WITH FFSD\n\
+             -DV: DOUBLE VERTICAL\n\
+             PLATING SPECIFICATION\n\
+             -F: 3µ\" SELECTIVE GOLD IN CONTACT AREA,\n\
+             PACKAGING\n\
+             BLANK: TUBES(SEE NOTE 19)\n\
+             -TR: TAPE & REEL PACKAGING\n",
+        );
+        let (st_1774, _) = run_scheme(
+            "Samtec FTSH-105-01-F-DV-K",
+            1,
+            &p_1774,
+            r#"{"value":"FTSH-105-01-F-DV-K","segments":[
+                {"text":"FTSH-1","quote":"FTSH-1XX-XX-XXX-DV-XXX-XXX-X-XX"},
+                {"text":"05","quote":"-02 THRU -50"},
+                {"text":"-01","quote":"-01: .120 [3.05]"},
+                {"text":"-F","quote":"-F: 3µ\" SELECTIVE GOLD IN CONTACT AREA,"},
+                {"text":"-DV","quote":"-DV: DOUBLE VERTICAL"},
+                {"text":"-K","quote":"-K: KEYING OPTION FOR MATING WITH FFSD"}
+            ]}"#,
+        )?;
+        assert_eq!(st_1774.mpn, "FTSH-105-01-F-DV-K");
+
+        // --- Must-Fix #3b: Exact hayro OMRON 0883@r2 (p. 1) & 1381@orig (p. 1 + p. 2) ---
+        let p_0883_exact = page_text(
+            1,
+            "G5V-1 Low Signal Relay\n\
+             ■Model Number Legend\n\
+             \n\
+             ■Ordering Information\n\
+             \n\
+             Note: When ordering, add the rated coil voltage to the model number.\n\
+             Example: G5V-1 DC3\n\
+             \n\
+             Classification Enclosure\n\
+             rating Contact form Terminal\n\
+             Shape Model Rated coil\n\
+             voltage\n\
+             G5V-1\n\
+             3 VDC\n\
+             5 VDC\n\
+             6 VDC\n\
+             12 VDC\n\
+             24 VDC\n\
+             \n\
+             G5V-@-@\n\
+             — —\n\
+             1 2\n\
+             1. Number of Poles/Contact Form\n\
+             1: 1-pole/SPDT (1c)\n\
+             2. Classification\n\
+             None: Standard (Ambient operating temperature 70°C max.)\n\
+             T90: Ambient operating temperature 90°C max.\n",
+        );
+        let (st_0883_ok, _) = run_scheme(
+            "OMRON Corporation G5V-1 DC5",
+            1,
+            &p_0883_exact,
+            r#"{"value":"G5V-1 DC5","segments":[
+                {"text":"G5V-","quote":"G5V-@-@","page":1},
+                {"text":"1","quote":"1: 1-pole/SPDT (1c)","page":1},
+                {"text":" ","quote":"Example: G5V-1 DC3","page":1},
+                {"text":"DC5","quote":"5 VDC","page":1}
+            ]}"#,
+        )?;
+        assert_eq!(st_0883_ok.mpn, "G5V-1 DC5");
+        // Strictly refuse G5V-1 DC7 and G5V-1 AC5 on exact 0883 p. 1
+        for (bad_part, bad_val, bad_seg) in [
+            ("OMRON Corporation G5V-1 DC7", "G5V-1 DC7", "DC7"),
+            ("OMRON Corporation G5V-1 AC5", "G5V-1 AC5", "AC5"),
+        ] {
+            let payload = format!(
+                r#"{{"value":"{bad_val}","segments":[
+                    {{"text":"G5V-","quote":"G5V-@-@","page":1}},
+                    {{"text":"1","quote":"1: 1-pole/SPDT (1c)","page":1}},
+                    {{"text":" ","quote":"Example: G5V-1 DC3","page":1}},
+                    {{"text":"{bad_seg}","quote":"5 VDC","page":1}}
+                ]}}"#
+            );
+            let (st_bad, _) = run_scheme(bad_part, 1, &p_0883_exact, &payload)?;
+            assert!(st_bad.mpn.is_empty(), "{bad_val} must be refused");
+        }
+
+        let p_1381_exact = format!(
+            "{}{}",
+            page_text(
+                1,
+                "G5Q PCB Power Relay\n\
+                 ■Model Number Legend ■Application Examples\n\
+                 RoHS Compliant\n\
+                 G5Q-@@@-@-@-@\n\
+                 — — — — — —\n\
+                 1 2 3 4 5 6\n\
+                 1. Number of Poles\n\
+                 1 : 1-pole\n\
+                 2. Contact Form\n\
+                 None : SPDT (1c)\n\
+                 A : SPST-NO (1a)\n"
+            ),
+            page_text(
+                2,
+                "G5Q PCB Power Relay\n\
+                 ■Ordering Information\n\
+                 Terminal Shape Market Code Classification Contact Form Enclosure Rating Model Rated Coil Voltage Minimum Packing Unit\n\
+                 SPDT(1c)\n\
+                 Flux protection\n\
+                 G5Q-1\n\
+                 5VDC\n\
+                 9VDC\n\
+                 12VDC\n\
+                 24VDC\n\
+                 Note 1. When ordering, add the rated coil voltage to the model number.\n\
+                 Example: G5Q-1A DC5\n\
+                 Rated coil voltage\n"
+            )
+        );
+        // Works whether ordering page is 1 or 2!
+        for ord_pg in [1u32, 2u32] {
+            let (st_1381_ok, _) = run_scheme(
+                "OMRON G5Q-1 DC5",
+                ord_pg,
+                &p_1381_exact,
+                r#"{"value":"G5Q-1 DC5","segments":[
+                    {"text":"G5Q-","quote":"G5Q-@@@-@-@-@","page":1},
+                    {"text":"1","quote":"1 : 1-pole","page":1},
+                    {"text":" ","quote":"Example: G5Q-1A DC5","page":2},
+                    {"text":"DC5","quote":"5VDC","page":2}
+                ]}"#,
+            )?;
+            assert_eq!(st_1381_ok.mpn, "G5Q-1 DC5", "1381 ordering page {ord_pg} must settle");
+        }
+        let (st_1381_p2_direct, _) = run_scheme(
+            "OMRON G5Q-1 DC5",
+            2,
+            &p_1381_exact,
+            r#"{"value":"G5Q-1 DC5","segments":[
+                {"text":"G5Q-1","quote":"G5Q-1","page":2},
+                {"text":" ","quote":"Example: G5Q-1A DC5","page":2},
+                {"text":"DC5","quote":"5VDC","page":2}
+            ]}"#,
+        )?;
+        assert_eq!(st_1381_p2_direct.mpn, "G5Q-1 DC5");
+
+        // --- Must-Fix #3c: Exact hayro GCT Ordering Grid 1857@orig ---
+        let p_1857_exact = page_text(
+            1,
+            "Locating Post\n\
+             01 = With\n\
+             Packing Options\n\
+             A = Tape & Reel (1000 per Reel)\n\
+             Switch\n\
+             00 = Normally Open\n\
+             MEM2075\n\
+             Ordering Grid\n\
+             00 140 01 A\n\
+             Specifications\n\
+             Operating Temperature: -25°C to +85°C\n",
+        );
+        for grid_quote in [
+            "00 140 01 A",
+            "Ordering Grid\\n00 140 01 A",
+            "MEM2075\\nOrdering Grid\\n00 140 01 A",
+        ] {
+            let payload = format!(
+                r#"{{"value":"MEM2075-00-140-01-A","segments":[
+                    {{"text":"MEM2075","quote":"MEM2075"}},
+                    {{"text":"-"}},
+                    {{"text":"00","quote":"00 = Normally Open"}},
+                    {{"text":"-"}},
+                    {{"text":"140","quote":"{grid_quote}"}},
+                    {{"text":"-"}},
+                    {{"text":"01","quote":"01 = With"}},
+                    {{"text":"-"}},
+                    {{"text":"A","quote":"A = Tape & Reel (1000 per Reel)"}}
+                ]}}"#
+            );
+            let (st_1857_ok, _) = run_scheme(
+                "GCT (Global Connector Technology) MEM2075-00-140-01-A",
+                1,
+                &p_1857_exact,
+                &payload,
+            )?;
+            assert_eq!(st_1857_ok.mpn, "MEM2075-00-140-01-A", "1857 quote {grid_quote} must settle");
+        }
+        let (st_1857_bad, _) = run_scheme(
+            "GCT (Global Connector Technology) MEM2075-00-999-01-A",
+            1,
+            &p_1857_exact,
+            r#"{"value":"MEM2075-00-999-01-A","segments":[
+                {"text":"MEM2075","quote":"MEM2075"},
+                {"text":"-"},
+                {"text":"00","quote":"00 = Normally Open"},
+                {"text":"-"},
+                {"text":"999","quote":"00 140 01 A"},
+                {"text":"-"},
+                {"text":"01","quote":"01 = With"},
+                {"text":"-"},
+                {"text":"A","quote":"A = Tape & Reel (1000 per Reel)"}
+            ]}"#,
+        )?;
+        assert!(st_1857_bad.mpn.is_empty(), "MEM2075-00-999-01-A must stay refused");
+
+        // --- Must-Fix #4a: Exact hayro 0635@r3 (APA-102-256) sparse artwork page 1 ---
+        let p_0635_exact = page_text(
+            1,
+            "2018/07/20\n\n-256\n\nR:560-1440mcd\nG:450-1125mcd\nB:112.5-450mcd\n",
+        );
+        let mut st_0635 = crate::tests::started("APA Electronic Co., Ltd. APA-102-256")?;
+        st_0635.pages.document = "apa102.pdf".into();
+        st_0635.pages.ordering = 1;
+        assert_eq!(
+            check_early_ordering_admissibility(&st_0635, &p_0635_exact),
+            EarlyOrderingCheck::Admissible,
+            "0635@r3 sparse artwork p. 1 must defer to part.number"
+        );
+
+        // --- Must-Fix #4b: Exact hayro Samtec 2893@r2 (TSW-102-07-G-S) p. 1 + p. 6 ---
+        let p_2893_exact = format!(
+            "{}{}",
+            page_text(
+                1,
+                "OPTION #1\n\
+                 LEAD STYLE\n\
+                 -1: -01 THRU -50 (-S, -D, -T)\n\
+                 -1=.100[2.54] FILL EVERY POSITION\n\
+                 ROW SPECIFICATION (SEE TABLE 2)\n\
+                 PLATING SPECIFICATION\n\
+                 TSW-XXX-XX-XXX-X-XX-XXX\n\
+                 SEE TABLE 1\n\
+                 -G: 10µ\" GOLD IN CONTACT AREA, 3µ\" GOLD ON TAIL\n\
+                 -S: SINGLE\n\
+                 -D: DOUBLE\n\
+                 BY:\n\
+                 TSW-XXX-XX-XXX-X-XX-XXX\n\
+                 DWG. NO.\n"
+            ),
+            page_text(
+                6,
+                "THIS DOCUMENT CONTAINS CONFIDENTIAL AND\n\
+                 PROPRIETARY INFORMATION AND ALL DESIGN,\n\
+                 MANUFACTURING, REPRODUCTION, USE, PATENT RIGHTS\n\
+                 AND SALES RIGHTS ARE EXPRESSLY RESERVED BY SAMTEC,\n\
+                 INC. THIS DOCUMENT SHALL NOT BE DISCLOSED, IN WHOLE\n\
+                 OR PART, TO ANY UNAUTHORIZED PERSON OR ENTITY.\n\
+                 * PROPRIETARY NOTE *\n\
+                 (1) .230[5.84] POST FOR -RA OR -RE OPTION\n\
+                 (2) OMIT WITH -Q ROW SPECIFICATION\n\
+                 (7) ON STYLE -08 -LA, RA: \"C\" = .230[5.84]±\n\
+                 FIG 6\n\
+                 (-26 LEAD STYLE)\n\
+                 SHEET SCALE: 3:1\n\
+                 PHONE: 812-944-6733 FAX: 812-948-5047\n\
+                 TSW-XXX-XX-XXX-X-XX-XXX\n"
+            )
+        );
+        let (st_2893, reqs_2893) = run_scheme(
+            "Samtec TSW-102-07-G-S",
+            1,
+            &p_2893_exact,
+            r#"{"value":"TSW-102-07-G-S","segments":[
+                {"text":"TSW","quote":"TSW-XXX-XX-XXX-X-XX-XXX","page":1},
+                {"text":"-1","quote":"-1=.100[2.54] FILL EVERY POSITION","page":1},
+                {"text":"02","quote":"-1: -01 THRU -50 (-S, -D, -T)","page":1},
+                {"text":"-07","quote":"LEAD STYLE: SEE TABLE 1","page":6,"from_image":true},
+                {"text":"-G","quote":"-G: 10µ\" GOLD IN CONTACT AREA, 3µ\" GOLD ON TAIL","page":1},
+                {"text":"-S","quote":"-S: SINGLE","page":1}
+            ]}"#,
+        )?;
+        assert_eq!(st_2893.mpn, "TSW-102-07-G-S");
+        assert!(st_2893.review_notes.iter().any(|n| n.code == "part.number.page_image"));
+        let rec_2893 = reqs_2893
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded decision for 2893")?;
+        assert_eq!(rec_2893.status, Status::Unverified);
+        let ans_2893 = rec_2893.answer.as_ref().ok_or("missing 2893 answer")?;
+        assert_eq!(ans_2893.by, "page_image");
+        assert_eq!(ans_2893.confidence, Confidence::Low);
+        assert!(ans_2893.verified.iter().all(|v| !v.ok));
+
+        // Strict security control: cross-page `from_image` on B228A-13-F (p. 1 scheme + p. 2 sibling table) MUST stay refused!
+        let p_b228 = format!(
+            "{}{}",
+            page_text(
+                1,
+                "B220/A - B260/A\n\
+                 Ordering Information (Note 4)\n\
+                 Part Number* Qualification Case Packaging\n\
+                 B2xxA-13-F Standard SMA 5,000/Tape & Reel\n\
+                 B2xx-13-F Standard SMB 3,000/Tape & Reel\n\
+                 * x = Device type, e.g. B260A-13-F (SMA package); B240-13-F (SMB package).\n"
+            ),
+            page_text(
+                2,
+                "B220/A - B260/A\n\
+                 Maximum Ratings (@TA = +25°C, unless otherwise specified.)\n\
+                 Characteristic Symbol B220/A B230/A B240/A B250/A B260/A Unit\n\
+                 Peak Repetitive Reverse Voltage VRRM 20 30 40 50 60 V\n\
+                 RMS Reverse Voltage VR(RMS) 14 21 28 35 42 V\n\
+                 Average Rectified Output Current IO 2.0 A\n\
+                 Electrical Characteristics (@TA = +25°C, unless otherwise specified.)\n\
+                 Forward Voltage Drop B220/A, B230/A, B240/A, B250/A, B260/A VF 0.50 0.70 V\n"
+            )
+        );
+        let (st_b228_bad, _) = run_scheme(
+            "Diodes Incorporated B228A-13-F",
+            1,
+            &p_b228,
+            r#"{"value":"B228A-13-F","segments":[
+                {"text":"B2","quote":"B2xxA-13-F","page":1},
+                {"text":"28","quote":"28","page":2,"from_image":true},
+                {"text":"A-13-F","quote":"B2xxA-13-F","page":1}
+            ]}"#,
+        )?;
+        assert!(st_b228_bad.mpn.is_empty(), "B228A-13-F cross-page from_image MUST stay refused");
 
         Ok(())
     }

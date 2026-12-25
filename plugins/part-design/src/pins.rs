@@ -1479,28 +1479,6 @@ fn page_has_overbar_for_token(page_text: &str, base: &str) -> bool {
     false
 }
 
-/// Whether `page_text` contains corroborating active-low or complementary
-/// wording for an overbarred signal pin.
-fn page_has_active_low_wording(page_text: &str) -> bool {
-    let lower = page_text.to_ascii_lowercase();
-    [
-        "active low",
-        "active-low",
-        "low-active",
-        "complementary",
-        "when low",
-        "low-level",
-        "low level",
-        "inverted",
-        "overbar",
-        "active when low",
-        "logic low",
-        "held low",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
-
 /// True when `name` is a slash-compound dual-polarity pin with at least one
 /// barred branch and at least one unbarred branch (e.g. `SH/~{LD}`, `R/~{W}`).
 fn is_partial_slash_overbar(name: &str) -> bool {
@@ -1517,6 +1495,467 @@ fn is_partial_slash_overbar(name: &str) -> bool {
     has_barred && has_plain
 }
 
+/// Per-page lazy text index shared across every check in a single `pin-cite`
+/// step so each page slice is tokenized, lowercased, normalized, and parsed
+/// for structured pin rows at most once per step (O(pages + rows) instead of
+/// O(pages * rows * checks)).
+struct CachedPage<'a> {
+    raw: &'a str,
+    words: Option<crate::modes::PageWords<'a>>,
+    lower: Option<String>,
+    norm_lower: Option<String>,
+    has_overbar_char: Option<bool>,
+    has_active_low_wording: Option<bool>,
+    has_sign_plus: Option<bool>,
+    has_sign_minus: Option<bool>,
+    uses_dash_list: Option<bool>,
+    has_exposed_pad_desc: Option<bool>,
+    structured_rows: Option<Vec<String>>,
+    range_tokens: Option<Vec<Vec<&'a str>>>,
+}
+
+impl<'a> CachedPage<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            words: None,
+            lower: None,
+            norm_lower: None,
+            has_overbar_char: None,
+            has_active_low_wording: None,
+            has_sign_plus: None,
+            has_sign_minus: None,
+            uses_dash_list: None,
+            has_exposed_pad_desc: None,
+            structured_rows: None,
+            range_tokens: None,
+        }
+    }
+
+    fn printed(&mut self, phrase: &str) -> bool {
+        if self.raw.is_empty() {
+            return false;
+        }
+        self.words
+            .get_or_insert_with(|| crate::modes::PageWords::new(self.raw))
+            .contains_phrase(phrase)
+    }
+
+    fn lower(&mut self) -> &str {
+        self.lower
+            .get_or_insert_with(|| self.raw.to_ascii_lowercase())
+            .as_str()
+    }
+
+    fn norm_lower(&mut self) -> &str {
+        self.norm_lower
+            .get_or_insert_with(|| {
+                crate::modes::normalize_page_for_pin_match(self.raw).to_ascii_lowercase()
+            })
+            .as_str()
+    }
+
+    fn has_overbar_char(&mut self) -> bool {
+        *self
+            .has_overbar_char
+            .get_or_insert_with(|| self.raw.chars().any(crate::modes::is_overbar_char))
+    }
+
+    fn has_active_low_wording(&mut self) -> bool {
+        if let Some(v) = self.has_active_low_wording {
+            return v;
+        }
+        let low = self.lower();
+        let v = [
+            "active low",
+            "active-low",
+            "low-active",
+            "complementary",
+            "when low",
+            "low-level",
+            "low level",
+            "inverted",
+            "overbar",
+            "active when low",
+            "logic low",
+            "held low",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw));
+        self.has_active_low_wording = Some(v);
+        v
+    }
+
+    fn has_sign(&mut self, sign: char) -> bool {
+        match sign {
+            '+' => *self
+                .has_sign_plus
+                .get_or_insert_with(|| page_has_sign_token(self.raw, '+')),
+            '-' => *self
+                .has_sign_minus
+                .get_or_insert_with(|| page_has_sign_token(self.raw, '-')),
+            _ => false,
+        }
+    }
+
+    fn uses_dash_list(&mut self) -> bool {
+        *self.uses_dash_list.get_or_insert_with(|| {
+            self.raw.lines().any(|line| {
+                let mut toks = line.split_whitespace();
+                let Some(first) = toks.next() else {
+                    return false;
+                };
+                let Some(sep) = toks.next() else {
+                    return false;
+                };
+                let Some(third) = toks.next() else {
+                    return false;
+                };
+                first.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(sep, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | ":")
+                    && third.chars().any(char::is_alphabetic)
+            })
+        })
+    }
+
+    fn has_exposed_pad_desc(&mut self) -> bool {
+        if let Some(v) = self.has_exposed_pad_desc {
+            return v;
+        }
+        let low = self.lower();
+        let v = [
+            "exposed pad",
+            "thermal pad",
+            "metal pad",
+            "die attach pad",
+            "exposed die pad",
+            "exposed thermal pad",
+            "center pad",
+            "centre pad",
+            "epad",
+            "e-pad",
+            "powerpad",
+        ]
+        .iter()
+        .any(|phrase| low.contains(phrase));
+        self.has_exposed_pad_desc = Some(v);
+        v
+    }
+
+    fn diode_polarity_evidence(&mut self) -> Option<&'static str> {
+        diode_polarity_evidence_lower(self.lower())
+    }
+
+    fn bidirectional_evidence(&mut self) -> Option<&'static str> {
+        bidirectional_evidence_lower(self.lower())
+    }
+
+    fn structured_rows(&mut self, terminal_count: u32) -> &[String] {
+        self.structured_rows
+            .get_or_insert_with(|| structured_pin_table_row_numbers(self.raw, terminal_count))
+            .as_slice()
+    }
+
+    fn page_names_terminal_number(&mut self, number: &str, terminal_count: u32) -> bool {
+        let num = number.trim();
+        if num.is_empty() {
+            return false;
+        }
+        let rows = self.structured_rows(terminal_count);
+        rows.len() >= 2 && rows.iter().any(|r| r.eq_ignore_ascii_case(num))
+    }
+
+    fn page_has_overbar_for_token(&mut self, base: &str) -> bool {
+        if !self.has_overbar_char() {
+            return false;
+        }
+        page_has_overbar_for_token(self.raw, base)
+    }
+
+    fn matches_shared_label_base(&mut self, base: &str) -> bool {
+        if base.is_empty() {
+            return false;
+        }
+        if self.printed(base) {
+            return true;
+        }
+        let lower = base.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("input ")
+            && self.printed(&format!("Inputs {rest}"))
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("output ")
+            && self.printed(&format!("Outputs {rest}"))
+        {
+            return true;
+        }
+        if let Some(ch) = lower.strip_prefix("in")
+            && (1..=2).contains(&ch.len())
+            && ch.bytes().all(|b| b.is_ascii_alphanumeric())
+            && (self.printed(&format!("Inputs {ch}")) || self.printed(&format!("Input {ch}")))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn matches_shared_label_sign_parts(&mut self, base: &str, sign: char) -> bool {
+        if base.is_empty() || !self.has_sign(sign) {
+            return false;
+        }
+        self.matches_shared_label_base(base)
+    }
+
+    fn matches_shared_label_sign(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if let Some(last) = trimmed.chars().next_back() {
+            let sign = match last {
+                '+' => Some('+'),
+                '-' | '\u{2212}' | '\u{2013}' => Some('-'),
+                _ => None,
+            };
+            if let Some(sign) = sign {
+                let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
+                if self.matches_shared_label_sign_parts(base, sign) {
+                    return true;
+                }
+            }
+        }
+        if let Some(first) = trimmed.chars().next() {
+            let sign = match first {
+                '+' => Some('+'),
+                '-' | '\u{2212}' | '\u{2013}' => Some('-'),
+                _ => None,
+            };
+            if let Some(sign) = sign {
+                let base = trimmed[first.len_utf8()..].trim();
+                if self.matches_shared_label_sign_parts(base, sign) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_number_attached_separator(&mut self, number: &str, name: &str) -> bool {
+        let num = number.trim();
+        let name_trim = name.trim();
+        if num.is_empty()
+            || name_trim.is_empty()
+            || name_trim.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2212}', ':'])
+        {
+            return false;
+        }
+        let name_words = crate::modes::words(name_trim);
+        if name_words.is_empty() {
+            return false;
+        }
+        if name_words.len() < 2 && !self.uses_dash_list() {
+            return false;
+        }
+        for line in self.raw.lines() {
+            let trimmed = line.trim_start();
+            let Some(after_num) = trimmed.strip_prefix(num) else {
+                continue;
+            };
+            if !after_num.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_ws = after_num.trim_start();
+            let Some(first_ch) = after_ws.chars().next() else {
+                continue;
+            };
+            if !matches!(first_ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2212}' | ':') {
+                continue;
+            }
+            let after_sep = &after_ws[first_ch.len_utf8()..];
+            if after_sep.is_empty() || after_sep.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let line_words = crate::modes::words(after_sep);
+            if line_words.len() >= name_words.len()
+                && line_words[..name_words.len()] == name_words[..]
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_printed_name_range(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.contains(char::is_whitespace) {
+            return false;
+        }
+        let num_target = split_indexed_pin_name(trimmed);
+        let alpha_target = if num_target.is_none() {
+            split_alpha_pin_name(trimmed)
+        } else {
+            None
+        };
+        if num_target.is_none() && alpha_target.is_none() {
+            return false;
+        }
+        let pair_matches = |a: &str, b: &str| -> bool {
+            if let Some((ref prefix, target)) = num_target
+                && range_contains(prefix, target, a, b)
+            {
+                return true;
+            }
+            if let Some((ref prefix, target_c)) = alpha_target
+                && alpha_range_contains(prefix, target_c, a, b)
+            {
+                return true;
+            }
+            false
+        };
+        let lines = self.range_tokens.get_or_insert_with(|| {
+            self.raw
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .filter(|toks| !toks.is_empty())
+                .collect()
+        });
+        for toks in lines.iter() {
+            for tok in toks {
+                for sep in ["...", "..", "~", "\u{2013}", "\u{2014}", "\u{2212}", "-", ":"] {
+                    if let Some((a, b)) = tok.split_once(sep)
+                        && !a.is_empty()
+                        && !b.is_empty()
+                        && pair_matches(a, b)
+                    {
+                        return true;
+                    }
+                }
+            }
+            for win in toks.windows(3) {
+                let sep = win[1].trim();
+                if matches!(
+                    sep,
+                    "~" | "-"
+                        | "\u{2013}"
+                        | "\u{2014}"
+                        | "\u{2212}"
+                        | ".."
+                        | "..."
+                        | ":"
+                        | "to"
+                        | "TO"
+                        | "To"
+                ) && pair_matches(win[0], win[2])
+                {
+                    return true;
+                }
+            }
+            for win in toks.windows(2) {
+                if let Some(a) =
+                    win[0].strip_suffix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-', ':'])
+                    && pair_matches(a, win[1])
+                {
+                    return true;
+                }
+                if let Some(b) =
+                    win[1].strip_prefix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-', ':'])
+                    && pair_matches(win[0], b)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_name_with_pin_parens(&mut self, number: &str, name: &str) -> bool {
+        let num = number.trim();
+        let name_trim = name.trim();
+        if num.is_empty() || name_trim.is_empty() || name_trim.contains(char::is_whitespace) {
+            return false;
+        }
+        let needle = format!("{}(", name_trim.to_ascii_lowercase());
+        let low = self.lower();
+        let mut offset = 0usize;
+        while let Some(rel) = low[offset..].find(&needle) {
+            let start = offset + rel;
+            let left_ok = low[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            let after_paren = start + needle.len();
+            if left_ok
+                && let Some(close_rel) = low[after_paren..].find(')')
+            {
+                let inside = &low[after_paren..after_paren + close_rel];
+                if inside
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok.eq_ignore_ascii_case(num))
+                {
+                    return true;
+                }
+            }
+            offset = after_paren;
+        }
+        false
+    }
+
+    fn matches_name_before_paren(&mut self, name: &str) -> bool {
+        let name_trim = name.trim();
+        if name_trim.is_empty()
+            || name_trim.contains('(')
+            || name_trim.contains(char::is_whitespace)
+        {
+            return false;
+        }
+        let low = self.norm_lower();
+        let needle = format!("{}(", name_trim.to_ascii_lowercase());
+        let mut offset = 0usize;
+        while let Some(rel) = low[offset..].find(&needle) {
+            let start = offset + rel;
+            let left_ok = low[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let after_paren = start + needle.len();
+            if left_ok
+                && let Some(close_rel) = low[after_paren..].find(')')
+            {
+                let inside = &low[after_paren..after_paren + close_rel];
+                if !inside.is_empty()
+                    && inside.len() <= 32
+                    && !inside.contains("\n\n")
+                    && inside.bytes().filter(|&b| b == b'\n').count() <= 1
+                {
+                    return true;
+                }
+            }
+            offset = after_paren;
+        }
+        false
+    }
+}
+
+struct CitePageCache<'a> {
+    pages: BTreeMap<(usize, usize), CachedPage<'a>>,
+}
+
+impl<'a> CitePageCache<'a> {
+    fn new() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+        }
+    }
+
+    fn page(&mut self, pt: &'a str) -> &mut CachedPage<'a> {
+        self.pages
+            .entry((pt.as_ptr() as usize, pt.len()))
+            .or_insert_with(|| CachedPage::new(pt))
+    }
+
+    fn printed(&mut self, pt: &'a str, phrase: &str) -> bool {
+        self.page(pt).printed(phrase)
+    }
+}
+
 /// Whether `page_text` contains an explicit standalone `+` or `-` polarity
 /// marker token (e.g. `2 - Inputs A`, `3 + Inputs A`, `(+)` / `(-)` / `+/-`).
 fn page_has_sign_token(page_text: &str, sign: char) -> bool {
@@ -1528,139 +1967,6 @@ fn page_has_sign_token(page_text: &str, sign: char) -> bool {
             _ => false,
         }
     })
-}
-
-fn matches_shared_label_base(page_text: &str, base: &str) -> bool {
-    if base.is_empty() {
-        return false;
-    }
-    if printed(page_text, base) {
-        return true;
-    }
-    let lower = base.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("input ")
-        && printed(page_text, &format!("Inputs {rest}"))
-    {
-        return true;
-    }
-    if let Some(rest) = lower.strip_prefix("output ")
-        && printed(page_text, &format!("Outputs {rest}"))
-    {
-        return true;
-    }
-    if let Some(ch) = lower.strip_prefix("in")
-        && (1..=2).contains(&ch.len())
-        && ch.bytes().all(|b| b.is_ascii_alphanumeric())
-        && (printed(page_text, &format!("Inputs {ch}"))
-            || printed(page_text, &format!("Input {ch}")))
-    {
-        return true;
-    }
-    false
-}
-
-fn matches_shared_label_sign_parts(page_text: &str, base: &str, sign: char) -> bool {
-    if base.is_empty() || !page_has_sign_token(page_text, sign) {
-        return false;
-    }
-    matches_shared_label_base(page_text, base)
-}
-
-/// Match a pin name carrying a trailing or leading `+` / `-` sign qualifier
-/// against a page that prints a shared group label plus separate `-` / `+`
-/// marks (e.g. LM393 printing `"Inputs A"` with `-` and `+`, or `1525` `"-In"`).
-fn matches_shared_label_sign(page_text: &str, name: &str) -> bool {
-    let trimmed = name.trim();
-    if let Some(last) = trimmed.chars().next_back() {
-        let sign = match last {
-            '+' => Some('+'),
-            '-' | '\u{2212}' | '\u{2013}' => Some('-'),
-            _ => None,
-        };
-        if let Some(sign) = sign {
-            let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
-            if matches_shared_label_sign_parts(page_text, base, sign) {
-                return true;
-            }
-        }
-    }
-    if let Some(first) = trimmed.chars().next() {
-        let sign = match first {
-            '+' => Some('+'),
-            '-' | '\u{2212}' | '\u{2013}' => Some('-'),
-            _ => None,
-        };
-        if let Some(sign) = sign {
-            let base = trimmed[first.len_utf8()..].trim();
-            if matches_shared_label_sign_parts(page_text, base, sign) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Match a pin-list line where the separator dash/colon is attached to the
-/// first word of the pin name without a space (e.g. `6 -Inverting input 2` on
-/// ST TL072 p. 1, where sibling rows print `2 - Inverting input 1`).
-fn matches_number_attached_separator(page_text: &str, number: &str, name: &str) -> bool {
-    let num = number.trim();
-    let name_trim = name.trim();
-    if num.is_empty()
-        || name_trim.is_empty()
-        || name_trim.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2212}', ':'])
-    {
-        return false;
-    }
-    let name_words = crate::modes::words(name_trim);
-    if name_words.is_empty() {
-        return false;
-    }
-    let page_uses_dash_list = page_text.lines().any(|line| {
-        let mut toks = line.split_whitespace();
-        let Some(first) = toks.next() else {
-            return false;
-        };
-        let Some(sep) = toks.next() else {
-            return false;
-        };
-        let Some(third) = toks.next() else {
-            return false;
-        };
-        first.bytes().all(|b| b.is_ascii_digit())
-            && matches!(sep, "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | ":")
-            && third.chars().any(char::is_alphabetic)
-    });
-    if name_words.len() < 2 && !page_uses_dash_list {
-        return false;
-    }
-    for line in page_text.lines() {
-        let trimmed = line.trim_start();
-        let Some(after_num) = trimmed.strip_prefix(num) else {
-            continue;
-        };
-        if !after_num.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let after_ws = after_num.trim_start();
-        let Some(first_ch) = after_ws.chars().next() else {
-            continue;
-        };
-        if !matches!(first_ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2212}' | ':') {
-            continue;
-        }
-        let after_sep = &after_ws[first_ch.len_utf8()..];
-        if after_sep.is_empty() || after_sep.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let line_words = crate::modes::words(after_sep);
-        if line_words.len() >= name_words.len()
-            && line_words[..name_words.len()] == name_words[..]
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Split an indexed pin name like `"CB2"` or `"PA12"` into `(prefix, index)`.
@@ -1745,146 +2051,9 @@ fn alpha_range_contains(prefix: &str, target_c: u8, start_tok: &str, end_tok: &s
     p_start == prefix && p_end == prefix && start_c < end_c && (start_c..=end_c).contains(&target_c)
 }
 
-/// Match an indexed pin name (e.g. `CB2`..`CB8`, `DIG0:DIG7`, `SEGA:SEGG`)
-/// against a printed pin-name range on the page (e.g. `CB1 ~ CB9`, `CB1~CB9`,
-/// `CB1-CB9`, `CB1..CB9`, `CB1 to CB9`, `DIG0:DIG7`, `SEGA:SEGG`).
-fn matches_printed_name_range(page_text: &str, name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.contains(char::is_whitespace) {
-        return false;
-    }
-    let num_target = split_indexed_pin_name(trimmed);
-    let alpha_target = if num_target.is_none() {
-        split_alpha_pin_name(trimmed)
-    } else {
-        None
-    };
-    if num_target.is_none() && alpha_target.is_none() {
-        return false;
-    }
-    let pair_matches = |a: &str, b: &str| -> bool {
-        if let Some((ref prefix, target)) = num_target
-            && range_contains(prefix, target, a, b)
-        {
-            return true;
-        }
-        if let Some((ref prefix, target_c)) = alpha_target
-            && alpha_range_contains(prefix, target_c, a, b)
-        {
-            return true;
-        }
-        false
-    };
-    for line in page_text.lines() {
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        for tok in &toks {
-            for sep in ["...", "..", "~", "\u{2013}", "\u{2014}", "\u{2212}", "-", ":"] {
-                if let Some((a, b)) = tok.split_once(sep)
-                    && !a.is_empty()
-                    && !b.is_empty()
-                    && pair_matches(a, b)
-                {
-                    return true;
-                }
-            }
-        }
-        for win in toks.windows(3) {
-            let sep = win[1].trim();
-            if matches!(
-                sep,
-                "~" | "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | ".." | "..." | ":" | "to" | "TO" | "To"
-            ) && pair_matches(win[0], win[2])
-            {
-                return true;
-            }
-        }
-        for win in toks.windows(2) {
-            if let Some(a) = win[0].strip_suffix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-', ':'])
-                && pair_matches(a, win[1])
-            {
-                return true;
-            }
-            if let Some(b) = win[1].strip_prefix(['~', '\u{2013}', '\u{2014}', '\u{2212}', '-', ':'])
-                && pair_matches(win[0], b)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Match pin names printed directly beside parenthesized pin numbers
-/// (e.g. `S(1, 2, 3)`, `G(4)`, `D(5, 6, 7, 8)`).
-fn matches_name_with_pin_parens(page_text: &str, number: &str, name: &str) -> bool {
-    let num = number.trim();
-    let name_trim = name.trim();
-    if num.is_empty() || name_trim.is_empty() || name_trim.contains(char::is_whitespace) {
-        return false;
-    }
-    let needle = format!("{}(", name_trim.to_ascii_lowercase());
-    let low = page_text.to_ascii_lowercase();
-    let mut offset = 0usize;
-    while let Some(rel) = low[offset..].find(&needle) {
-        let start = offset + rel;
-        let left_ok = low[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-        let after_paren = start + needle.len();
-        if left_ok
-            && let Some(close_rel) = low[after_paren..].find(')')
-        {
-            let inside = &low[after_paren..after_paren + close_rel];
-            if inside
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok.eq_ignore_ascii_case(num))
-            {
-                return true;
-            }
-        }
-        offset = after_paren;
-    }
-    false
-}
-
-/// Match a pin name without `'('` against a normalized page token of the form
-/// `<name>(...)` (right boundary must be `'('`, so `VDD` never matches `VDDA`
-/// or `VDD1`; covers glued `(ALT)` suffixes such as `PH1-OSC_OUT(PH1)`).
+#[cfg(test)]
 fn matches_name_before_paren(page_text: &str, name: &str) -> bool {
-    let name_trim = name.trim();
-    if name_trim.is_empty()
-        || name_trim.contains('(')
-        || name_trim.contains(char::is_whitespace)
-    {
-        return false;
-    }
-    let norm = crate::modes::normalize_page_for_pin_match(page_text);
-    let low = norm.to_ascii_lowercase();
-    let needle = format!("{}(", name_trim.to_ascii_lowercase());
-    let mut offset = 0usize;
-    while let Some(rel) = low[offset..].find(&needle) {
-        let start = offset + rel;
-        let left_ok = low[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-        let after_paren = start + needle.len();
-        if left_ok
-            && let Some(close_rel) = low[after_paren..].find(')')
-        {
-            let inside = &low[after_paren..after_paren + close_rel];
-            if !inside.is_empty()
-                && inside.len() <= 32
-                && !inside.contains("\n\n")
-                && inside.bytes().filter(|&b| b == b'\n').count() <= 1
-            {
-                return true;
-            }
-        }
-        offset = after_paren;
-    }
-    false
+    CachedPage::new(page_text).matches_name_before_paren(name)
 }
 
 /// Bounded stray-space matching on raw `page_text`:
@@ -2027,38 +2196,45 @@ fn matches_with_stray_spaces(
     false
 }
 
-/// Whether a pin row's submitted name is substantiated by `page_text`.
-pub(crate) fn row_name_printed(state: &State, row: &Seen, page_text: &str) -> bool {
-    if printed(page_text, &row.name) {
+/// Cached version of [`row_name_printed`] that reuses per-page tokenized,
+/// lowercased, and normalized views across every row in a `pin-cite` step.
+fn row_name_printed_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    row: &Seen,
+    page_text: &'a str,
+) -> bool {
+    let page = cache.page(page_text);
+    if page.printed(&row.name) {
         return true;
     }
-    if matches_number_attached_separator(page_text, &row.number, &row.name) {
+    if page.matches_number_attached_separator(&row.number, &row.name) {
         return true;
     }
-    if matches_printed_name_range(page_text, &row.name) {
+    if page.matches_printed_name_range(&row.name) {
         return true;
     }
-    if matches_name_with_pin_parens(page_text, &row.number, &row.name) {
+    if page.matches_name_with_pin_parens(&row.number, &row.name) {
         return true;
     }
-    if matches_name_before_paren(page_text, &row.name) {
+    if page.matches_name_before_paren(&row.name) {
         return true;
     }
     if matches_with_stray_spaces(page_text, &row.name, &state.chunk_rows, &row.number) {
         return true;
     }
     if let Some((base, has_overbar)) = strip_kicad_markup(&row.name) {
-        let base_printed = printed(page_text, &base)
-            || matches_name_before_paren(page_text, &base)
+        let base_printed = page.printed(&base)
+            || page.matches_name_before_paren(&base)
             || matches_with_stray_spaces(page_text, &base, &state.chunk_rows, &row.number);
         if base_printed {
             if !has_overbar {
                 return true;
             }
             if is_power_or_ground_pin(row, &base) {
-                return page_has_overbar_for_token(page_text, &base);
+                return page.page_has_overbar_for_token(&base);
             }
-            if page_has_overbar_for_token(page_text, &base) {
+            if page.page_has_overbar_for_token(&base) {
                 return true;
             }
             let row_hints_active_low = row.polarity.as_deref() == Some("active_low")
@@ -2067,17 +2243,13 @@ pub(crate) fn row_name_printed(state: &State, row: &Seen, page_text: &str) -> bo
             let has_sibling_unbarred = state.chunk_rows.iter().any(|other| {
                 other.number != row.number && other.name.trim().eq_ignore_ascii_case(&base)
             });
-            if row_hints_active_low
-                && (page_has_active_low_wording(page_text) || has_sibling_unbarred)
-            {
+            if row_hints_active_low && (page.has_active_low_wording() || has_sibling_unbarred) {
                 return true;
             }
             if is_partial_slash_overbar(&row.name) {
-                let lower = page_text.to_ascii_lowercase();
-                if page_has_active_low_wording(page_text)
-                    || lower.contains("shift or load")
-                    || lower.contains("shift/load")
-                {
+                let has_wording = page.has_active_low_wording();
+                let low = page.lower();
+                if has_wording || low.contains("shift or load") || low.contains("shift/load") {
                     return true;
                 }
             }
@@ -2088,29 +2260,32 @@ pub(crate) fn row_name_printed(state: &State, row: &Seen, page_text: &str) -> bo
         .strip_suffix("_N")
         .or_else(|| trimmed.strip_suffix("_n"))
         && !base.is_empty()
-        && printed(page_text, base)
+        && page.printed(base)
     {
         let active_low_indicated = row.polarity.as_deref() == Some("active_low")
             || row.note_active_low
             || row.note.as_deref().is_some_and(pin_note_hints_active_low)
-            || page_text.chars().any(crate::modes::is_overbar_char)
-            || page_has_active_low_wording(page_text)
-            || state
-                .chunk_rows
-                .iter()
-                .any(|other| other.number != row.number && other.name.trim().eq_ignore_ascii_case(base));
+            || page.has_overbar_char()
+            || page.has_active_low_wording()
+            || state.chunk_rows.iter().any(|other| {
+                other.number != row.number && other.name.trim().eq_ignore_ascii_case(base)
+            });
         if active_low_indicated {
             return true;
         }
     }
-    matches_shared_label_sign(page_text, &row.name)
+    page.matches_shared_label_sign(&row.name)
 }
 
 /// True when `row` carries valid KiCad overbar markup on a non-power,
 /// non-active_high signal pin whose bare `base` name IS printed in `page_text`,
-/// yet the overbar itself cannot be proven from extracted text alone (PDF
-/// vector overbar without `"active low"` wording).
-fn row_has_unverified_overbar(state: &State, row: &Seen, page_text: &str) -> bool {
+/// assuming `row_name_printed` is already known to be false for `row`.
+fn row_has_unverified_overbar_base_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    row: &Seen,
+    page_text: &'a str,
+) -> bool {
     if row.unnamed || row.polarity.as_deref() == Some("active_high") {
         return false;
     }
@@ -2120,183 +2295,233 @@ fn row_has_unverified_overbar(state: &State, row: &Seen, page_text: &str) -> boo
     if is_power_or_ground_pin(row, &base) {
         return false;
     }
-    let base_printed = printed(page_text, &base)
-        || matches_name_before_paren(page_text, &base)
-        || matches_with_stray_spaces(page_text, &base, &state.chunk_rows, &row.number);
-    base_printed && !row_name_printed(state, row, page_text)
+    let page = cache.page(page_text);
+    page.printed(&base)
+        || page.matches_name_before_paren(&base)
+        || matches_with_stray_spaces(page_text, &base, &state.chunk_rows, &row.number)
 }
 
 /// True when `row` carries a leading or trailing `+` / `-` sign qualifier
 /// (e.g. `Inputs 1 +`, `Inputs 2 +`, `INA+`, `VCC+`) whose stripped `base`
-/// (`base.len() >= 2`) IS printed in `page_text`, yet the sign token itself
-/// is absent from extracted text (drawn as vector artwork on the pinout).
-fn row_has_unverified_shared_sign(state: &State, row: &Seen, page_text: &str) -> bool {
+/// (`base.len() >= 2`) IS printed in `page_text`, assuming `row_name_printed`
+/// is already known to be false for `row`.
+fn row_has_unverified_shared_sign_base_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    row: &Seen,
+    page_text: &'a str,
+) -> bool {
     if row.unnamed {
         return false;
     }
     let trimmed = row.name.trim();
-    let mut base_printed = false;
+    let page = cache.page(page_text);
     if let Some(last) = trimmed.chars().next_back()
         && matches!(last, '+' | '-' | '\u{2212}' | '\u{2013}')
     {
         let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
-        if base.len() >= 2 && matches_shared_label_base(page_text, base) {
-            base_printed = true;
+        if base.len() >= 2 && page.matches_shared_label_base(base) {
+            return true;
         }
     }
-    if !base_printed
-        && let Some(first) = trimmed.chars().next()
+    if let Some(first) = trimmed.chars().next()
         && matches!(first, '+' | '-' | '\u{2212}' | '\u{2013}')
     {
         let base = trimmed[first.len_utf8()..].trim();
-        if base.len() >= 2 && matches_shared_label_base(page_text, base) {
-            base_printed = true;
+        if base.len() >= 2 && page.matches_shared_label_base(base) {
+            return true;
         }
     }
-    base_printed && !row_name_printed(state, row, page_text)
+    false
 }
 
-fn row_is_unverified_overbar_on_text(
+fn row_is_unverified_overbar_cached<'a>(
+    cache: &mut CitePageCache<'a>,
     state: &State,
     row: &Seen,
     pin_pages: &[u32],
-    pages: &BTreeMap<u32, String>,
-    raw_text: &str,
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
 ) -> bool {
     let page_text = pin_page_text_for_row(pin_pages, pages, raw_text, row);
-    row_has_unverified_overbar(state, row, page_text)
+    row_has_unverified_overbar_base_cached(cache, state, row, page_text)
         || (row.page.is_none()
             && !pages.is_empty()
             && pin_pages.len() > 1
             && pin_pages.iter().any(|p| {
                 pages
                     .get(p)
-                    .is_some_and(|t| row_has_unverified_overbar(state, row, t))
+                    .is_some_and(|t| row_has_unverified_overbar_base_cached(cache, state, row, t))
             }))
 }
 
-fn row_is_unverified_shared_sign_on_text(
-    state: &State,
+fn row_is_unverified_shared_sign_cached<'a>(
+    cache: &mut CitePageCache<'a>,
     row: &Seen,
     pin_pages: &[u32],
-    pages: &BTreeMap<u32, String>,
-    raw_text: &str,
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
 ) -> bool {
     let page_text = pin_page_text_for_row(pin_pages, pages, raw_text, row);
-    row_has_unverified_shared_sign(state, row, page_text)
+    row_has_unverified_shared_sign_base_cached(cache, row, page_text)
         || (row.page.is_none()
             && !pages.is_empty()
             && pin_pages.len() > 1
             && pin_pages.iter().any(|p| {
                 pages
                     .get(p)
-                    .is_some_and(|t| row_has_unverified_shared_sign(state, row, t))
+                    .is_some_and(|t| row_has_unverified_shared_sign_base_cached(cache, row, t))
             }))
 }
 
-fn row_is_unverified_visual_qualifier_on_text(
-    state: &State,
-    row: &Seen,
-    pin_pages: &[u32],
-    pages: &BTreeMap<u32, String>,
-    raw_text: &str,
-) -> bool {
-    row_is_unverified_overbar_on_text(state, row, pin_pages, pages, raw_text)
-        || row_is_unverified_shared_sign_on_text(state, row, pin_pages, pages, raw_text)
+struct RowEval {
+    primary_name_ok: bool,
+    primary_type_ok: bool,
+    name_ok: bool,
+    type_ok: bool,
+    unnamed_named: bool,
+    ep_page: Option<u32>,
+    two_term_ev: Option<&'static str>,
 }
 
-/// Returns `Some((has_overbar, has_shared_sign))` when at least one row in
-/// `state.chunk_rows` has an unverified overbar or unverified shared-label
-/// sign qualifier, and every other row passes normal name, type, and
-/// unnamed-on-table checks.
-fn only_unverified_visual_qualifiers(state: &State, text: &str) -> Option<(bool, bool)> {
+fn evaluate_chunk_rows<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
+) -> Vec<RowEval> {
+    let mut evals = Vec::with_capacity(state.chunk_rows.len());
+    for row in &state.chunk_rows {
+        let page_text = pin_page_text_for_row(pin_pages, pages, raw_text, row);
+        if row.unnamed {
+            let unnamed_named =
+                cache
+                    .page(page_text)
+                    .page_names_terminal_number(&row.number, state.terminals);
+            let primary_name_ok = row_name_printed_cached(cache, state, row, page_text)
+                || two_terminal_evidence_cached(cache, state, row, page_text).is_some();
+            let primary_type_ok = no_type(&row.code) || cache.printed(page_text, &row.code);
+            evals.push(RowEval {
+                primary_name_ok,
+                primary_type_ok,
+                name_ok: false,
+                type_ok: true,
+                unnamed_named,
+                ep_page: None,
+                two_term_ev: None,
+            });
+            continue;
+        }
+        let name_printed = row_name_printed_cached(cache, state, row, page_text);
+        let two_term_ev = if name_printed {
+            None
+        } else {
+            two_terminal_evidence_cached(cache, state, row, page_text)
+        };
+        let primary_name_ok = name_printed || two_term_ev.is_some();
+        let ep_page = if !primary_name_ok && is_exposed_pad_row(row) {
+            find_exposed_pad_page_cached(cache, state, row, pages, raw_text)
+        } else {
+            None
+        };
+        let name_on_other = !primary_name_ok
+            && ep_page.is_none()
+            && row.page.is_none()
+            && !pages.is_empty()
+            && pin_pages.len() > 1
+            && pin_pages.iter().any(|p| {
+                pages
+                    .get(p)
+                    .is_some_and(|t| row_name_printed_cached(cache, state, row, t))
+            });
+        let name_ok = primary_name_ok || ep_page.is_some() || name_on_other;
+
+        let primary_type_ok = no_type(&row.code) || cache.printed(page_text, &row.code);
+        let type_ok = primary_type_ok
+            || (row.page.is_none()
+                && !pages.is_empty()
+                && pin_pages.len() > 1
+                && pin_pages
+                    .iter()
+                    .any(|p| pages.get(p).is_some_and(|t| cache.printed(t, &row.code))));
+        evals.push(RowEval {
+            primary_name_ok,
+            primary_type_ok,
+            name_ok,
+            type_ok,
+            unnamed_named: false,
+            ep_page,
+            two_term_ev,
+        });
+    }
+    evals
+}
+
+struct VisualQualifiers {
+    has_overbar: bool,
+    has_shared_sign: bool,
+    flags: Vec<(bool, bool)>,
+}
+
+fn unverified_visual_qualifiers_from_evals<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
+    evals: &[RowEval],
+) -> Option<VisualQualifiers> {
     if state.chunk_rows.is_empty() {
         return None;
     }
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
     let mut saw_overbar = false;
     let mut saw_shared_sign = false;
-    for row in &state.chunk_rows {
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+    let mut flags = Vec::with_capacity(state.chunk_rows.len());
+    for (row, ev) in state.chunk_rows.iter().zip(evals) {
         if row.unnamed {
-            if page_names_terminal_number(page_text, &row.number, state.terminals) {
+            if ev.unnamed_named {
                 return None;
             }
+            flags.push((false, false));
             continue;
         }
-        let type_ok = no_type(&row.code)
-            || printed(page_text, &row.code)
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
-        if !type_ok {
+        if !ev.type_ok {
             return None;
         }
-        let name_ok = row_name_printed(state, row, page_text)
-            || two_terminal_evidence(state, row, page_text).is_some()
-            || (is_exposed_pad_row(row)
-                && find_exposed_pad_page(state, row, &pages, text).is_some())
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
-        if name_ok {
+        if ev.name_ok {
+            flags.push((false, false));
             continue;
         }
-        if row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text) {
+        if row_is_unverified_overbar_cached(cache, state, row, pin_pages, pages, raw_text) {
             saw_overbar = true;
-        } else if row_is_unverified_shared_sign_on_text(state, row, &pin_pages, &pages, text) {
+            flags.push((true, false));
+        } else if row_is_unverified_shared_sign_cached(cache, row, pin_pages, pages, raw_text) {
             saw_shared_sign = true;
+            flags.push((false, true));
         } else {
             return None;
         }
     }
-    (saw_overbar || saw_shared_sign).then_some((saw_overbar, saw_shared_sign))
+    (saw_overbar || saw_shared_sign).then_some(VisualQualifiers {
+        has_overbar: saw_overbar,
+        has_shared_sign: saw_shared_sign,
+        flags,
+    })
 }
 
-/// True when at least one row in `state.chunk_rows` fails normal text check
-/// AND every such failing row carries an explicit `PinErratum`, while no
-/// `unnamed` row is contradicted by a structured pin table.
-fn only_erratum_unprinted_rows(state: &State, text: &str) -> bool {
+fn only_erratum_unprinted_from_evals(state: &State, evals: &[RowEval]) -> bool {
     if state.chunk_rows.is_empty() {
         return false;
     }
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
     let mut saw_erratum_unprinted = false;
-    for row in &state.chunk_rows {
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+    for (row, ev) in state.chunk_rows.iter().zip(evals) {
         if row.unnamed {
-            if page_names_terminal_number(page_text, &row.number, state.terminals) {
+            if ev.unnamed_named {
                 return false;
             }
             continue;
         }
-        let type_ok = no_type(&row.code)
-            || printed(page_text, &row.code)
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
-        let name_ok = row_name_printed(state, row, page_text)
-            || two_terminal_evidence(state, row, page_text).is_some()
-            || (is_exposed_pad_row(row)
-                && find_exposed_pad_page(state, row, &pages, text).is_some())
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
-        if name_ok && type_ok {
+        if ev.name_ok && ev.type_ok {
             continue;
         }
         if row.erratum.is_some() {
@@ -2308,14 +2533,98 @@ fn only_erratum_unprinted_rows(state: &State, text: &str) -> bool {
     saw_erratum_unprinted
 }
 
-fn visual_qualifier_pages_to_render(state: &State, text: &str) -> Vec<u32> {
-    let pages = crate::rules::sections(text);
+fn missing_only_exposed_pad_from_evals(state: &State, evals: &[RowEval]) -> bool {
+    if state.pages.package_page_list().is_empty() {
+        return false;
+    }
+    let mut saw_missing_ep = false;
+    for (row, ev) in state.chunk_rows.iter().zip(evals) {
+        if !ev.primary_name_ok || !ev.primary_type_ok {
+            if is_exposed_pad_row(row) && ev.primary_type_ok {
+                saw_missing_ep = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_missing_ep
+}
+
+fn page_lacks_usable_pin_table_from_evals<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
+    evals: &[RowEval],
+) -> bool {
+    if state.chunk_rows.is_empty() {
+        return false;
+    }
+    if !crate::searchable(raw_text) {
+        return true;
+    }
+    let mut checked_pages: Vec<&'a str> = Vec::new();
+    let mut distinct_names: Vec<String> = Vec::new();
+    let mut matched_distinct = 0usize;
+    let mut chunk_pin_nums: Vec<String> = Vec::new();
+    for (row, ev) in state.chunk_rows.iter().zip(evals) {
+        let pt = pin_page_text_for_row(pin_pages, pages, raw_text, row);
+        if !checked_pages.contains(&pt) {
+            checked_pages.push(pt);
+        }
+        let num = row.number.trim().to_ascii_lowercase();
+        if !num.is_empty() && !chunk_pin_nums.contains(&num) {
+            chunk_pin_nums.push(num);
+        }
+        if row.unnamed {
+            continue;
+        }
+        let key = row.name.trim().to_ascii_lowercase();
+        if key.is_empty() || distinct_names.contains(&key) {
+            continue;
+        }
+        distinct_names.push(key);
+        if ev.primary_name_ok {
+            matched_distinct += 1;
+        }
+    }
+    let total = distinct_names.len();
+    if total == 0 {
+        return false;
+    }
+    let has_relevant_structured_table = checked_pages.iter().any(|pt| {
+        let detected = cache.page(pt).structured_rows(state.terminals);
+        if detected.len() < 2 {
+            return false;
+        }
+        if matched_distinct > 0 {
+            return true;
+        }
+        let overlap = chunk_pin_nums
+            .iter()
+            .filter(|n| detected.iter().any(|d| d.eq_ignore_ascii_case(n)))
+            .count();
+        !chunk_pin_nums.is_empty() && overlap * 2 >= chunk_pin_nums.len()
+    });
+    if has_relevant_structured_table {
+        return false;
+    }
+    if total <= 3 {
+        matched_distinct < total
+    } else {
+        matched_distinct * 2 < total
+    }
+}
+
+fn visual_qualifier_pages_from_flags(state: &State, flags: &[(bool, bool)]) -> Vec<u32> {
     let pin_pages = state.pages.pin_page_list();
     let mut cited: Vec<u32> = state
         .chunk_rows
         .iter()
-        .filter(|row| row_is_unverified_visual_qualifier_on_text(state, row, &pin_pages, &pages, text))
-        .filter_map(|r| r.page)
+        .zip(flags)
+        .filter(|(_, (is_ov, is_sign))| *is_ov || *is_sign)
+        .filter_map(|(r, _)| r.page)
         .filter(|p| pin_pages.is_empty() || pin_pages.contains(p))
         .collect();
     cited.sort_unstable();
@@ -2327,22 +2636,14 @@ fn visual_qualifier_pages_to_render(state: &State, text: &str) -> Vec<u32> {
     cited
 }
 
-fn accept_unverified_visual_qualifiers(state: &mut State, text: &str) -> Vec<Request> {
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
-    let qualifier_flags: Vec<(bool, bool)> = state
-        .chunk_rows
-        .iter()
-        .map(|row| {
-            let is_ov = row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text);
-            let is_sign =
-                !is_ov && row_is_unverified_shared_sign_on_text(state, row, &pin_pages, &pages, text);
-            (is_ov, is_sign)
-        })
-        .collect();
+fn accept_unverified_visual_qualifiers_from_flags(
+    state: &mut State,
+    text: &str,
+    flags: &[(bool, bool)],
+) -> Vec<Request> {
     let mut overbar_pins: Vec<String> = Vec::new();
     let mut sign_pins: Vec<String> = Vec::new();
-    for (row, (is_ov, is_sign)) in state.chunk_rows.iter_mut().zip(qualifier_flags) {
+    for (row, &(is_ov, is_sign)) in state.chunk_rows.iter_mut().zip(flags) {
         if is_ov {
             row.overbar_unverified = true;
             row.text_verified = false;
@@ -2641,20 +2942,10 @@ fn has_structured_pin_table_rows(page_text: &str, terminal_count: u32) -> bool {
     structured_pin_table_row_numbers(page_text, terminal_count).len() >= 2
 }
 
-/// True when `page_text` has a structured pin table AND explicitly names
-/// terminal `number` on a structured row.
-fn page_names_terminal_number(page_text: &str, number: &str, terminal_count: u32) -> bool {
-    let num = number.trim();
-    if num.is_empty() {
-        return false;
-    }
-    let rows = structured_pin_table_row_numbers(page_text, terminal_count);
-    rows.len() >= 2 && rows.iter().any(|r| r.eq_ignore_ascii_case(num))
-}
-
 /// Per-table / per-figure usability check: returns `true` ONLY when the cited
 /// pin page's extracted text lacks structured pin-table rows AND too few
 /// submitted distinct (non-unnamed) pin names appear in the page text.
+#[cfg(test)]
 pub fn page_lacks_usable_pin_table(state: &State, text: &str) -> bool {
     if state.chunk_rows.is_empty() {
         return false;
@@ -2664,68 +2955,9 @@ pub fn page_lacks_usable_pin_table(state: &State, text: &str) -> bool {
     }
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
-    let mut checked_pages: Vec<&str> = Vec::new();
-    for row in &state.chunk_rows {
-        let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        if !checked_pages.contains(&pt) {
-            checked_pages.push(pt);
-        }
-    }
-    let mut distinct_names: Vec<String> = Vec::new();
-    let mut matched_distinct = 0usize;
-    let mut chunk_pin_nums: Vec<String> = Vec::new();
-    for row in &state.chunk_rows {
-        let num = row.number.trim().to_ascii_lowercase();
-        if !num.is_empty() && !chunk_pin_nums.contains(&num) {
-            chunk_pin_nums.push(num);
-        }
-        if row.unnamed {
-            continue;
-        }
-        let key = row.name.trim().to_ascii_lowercase();
-        if key.is_empty() || distinct_names.contains(&key) {
-            continue;
-        }
-        distinct_names.push(key);
-        let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        if row_name_printed(state, row, pt) || two_terminal_evidence(state, row, pt).is_some() {
-            matched_distinct += 1;
-        }
-    }
-    let total = distinct_names.len();
-    if total == 0 {
-        return false;
-    }
-    // Only let structured pin-table row detection short-circuit to `false`
-    // when EITHER `matched_distinct > 0` OR the detected structured row
-    // numbers overlap at least half of the submitted chunk's pin numbers.
-    let has_relevant_structured_table = checked_pages.iter().any(|pt| {
-        let detected = structured_pin_table_row_numbers(pt, state.terminals);
-        if detected.len() < 2 {
-            return false;
-        }
-        if matched_distinct > 0 {
-            return true;
-        }
-        let overlap = chunk_pin_nums
-            .iter()
-            .filter(|n| detected.iter().any(|d| d.eq_ignore_ascii_case(n)))
-            .count();
-        !chunk_pin_nums.is_empty() && overlap * 2 >= chunk_pin_nums.len()
-    });
-    if has_relevant_structured_table {
-        return false;
-    }
-    // Small 2–3 pin devices (diodes, transistors, LDOs) often print one word
-    // like "GND" or "Cathode" in prose while the other labels appear only in
-    // the drawing. Larger tables where at least half of distinct pin names are
-    // already printed have a usable text layer: a single missing/invented name
-    // must be refused rather than accepted through page_image.
-    if total <= 3 {
-        matched_distinct < total
-    } else {
-        matched_distinct * 2 < total
-    }
+    let mut cache = CitePageCache::new();
+    let evals = evaluate_chunk_rows(&mut cache, state, &pin_pages, &pages, text);
+    page_lacks_usable_pin_table_from_evals(&mut cache, state, &pin_pages, &pages, text, &evals)
 }
 
 pub(crate) fn pages_to_render_for_chunk(state: &State) -> Vec<u32> {
@@ -2902,6 +3134,11 @@ pub fn page_image_replied(
 
 /// Handle `pin-cite` / `pin-cite-chunk` reply.
 pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Vec<Request> {
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut cache = CitePageCache::new();
+    let evals = evaluate_chunk_rows(&mut cache, state, &pin_pages, &pages, text);
+
     let needed_pages = pages_to_render_for_chunk(state);
     let image_covers_chunk = state.pin_page_image_read
         && !state.pin_images.is_empty()
@@ -2917,115 +3154,100 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
         && !pkg_pages.is_empty()
         && pkg_pages.iter().all(|p| state.pin_image_pages.contains(p));
 
-    let ep_only_missing = missing_only_exposed_pad(state, text);
-    let lacks_table = page_lacks_usable_pin_table(state, text);
-    let erratum_unprinted = only_erratum_unprinted_rows(state, text);
-    if (image_covers_chunk
-        && (lacks_table || state.pin_page_image_forced || erratum_unprinted))
-        || ((image_covers_chunk || image_covers_ep) && ep_only_missing)
-    {
-        if let Some(why) = footnote_refusal(state, text) {
-            return refused(state, why);
-        }
-        if let Some(why) = duplicate_pin_refusal(state, text) {
-            return refused(state, why);
-        }
-        // Record per-row text verification so rows that ARE printed in text
-        // stay `Settled` while drawing-only / EP / erratum rows stay `Unverified` / `page_image`.
-        let pages = crate::rules::sections(text);
-        let pin_pages = state.pages.pin_page_list();
-        let verified_flags: Vec<bool> = state
-            .chunk_rows
-            .iter()
-            .map(|row| {
-                if row.unnamed {
-                    return false;
-                }
-                let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
-                let name_ok = row_name_printed(state, row, pt)
-                    || two_terminal_evidence(state, row, pt).is_some()
-                    || (is_exposed_pad_row(row)
-                        && find_exposed_pad_page(state, row, &pages, text).is_some())
-                    || (row.page.is_none()
-                        && !pages.is_empty()
-                        && pin_pages.len() > 1
-                        && pin_pages
-                            .iter()
-                            .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
-                let type_ok = no_type(&row.code)
-                    || printed(pt, &row.code)
-                    || (row.page.is_none()
-                        && !pages.is_empty()
-                        && pin_pages.len() > 1
-                        && pin_pages
-                            .iter()
-                            .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
-                name_ok && type_ok
-            })
-            .collect();
-        for (row, is_ok) in state.chunk_rows.iter_mut().zip(verified_flags) {
-            row.text_verified = is_ok;
-            row.overbar_unverified = false;
-        }
-        state.pin_page_blind = false;
-        state.pin_page_diagram = false;
-        state.any_pin_page_image = true;
-        let flag_msg = if state.pin_page_image_forced {
-            format!(
-                "Pin names on {} were escalated via pages/revise to rendered page image reading (page_image; unverified visual reading requires person confirmation).",
-                state.pages.pin_pages_words()
-            )
-        } else if erratum_unprinted && !lacks_table {
-            format!(
-                "Erratum pin name(s) on {} were confirmed from rendered page image with verified erratum citation (page_image; unverified visual reading requires person confirmation).",
-                state.pages.pin_pages_words()
-            )
-        } else if ep_only_missing && !lacks_table {
-            format!(
-                "Exposed pad on {} was confirmed from rendered package page image (page_image; unverified visual reading requires person confirmation).",
-                state.pages.pin_pages_words()
-            )
+    if image_covers_chunk || image_covers_ep {
+        let ep_only_missing = missing_only_exposed_pad_from_evals(state, &evals);
+        let lacks_table = if image_covers_chunk {
+            page_lacks_usable_pin_table_from_evals(&mut cache, state, &pin_pages, &pages, text, &evals)
         } else {
-            format!(
-                "{} lacked a usable printed pin table; pin names were read from rendered page image (page_image; unverified visual reading requires person confirmation).",
-                state.pages.pin_pages_words()
-            )
+            false
         };
-        state.flag("pin.page_image", None, flag_msg);
-        return check_errata_and_advance(state, text);
+        let erratum_unprinted = if image_covers_chunk {
+            only_erratum_unprinted_from_evals(state, &evals)
+        } else {
+            false
+        };
+        if (image_covers_chunk
+            && (lacks_table || state.pin_page_image_forced || erratum_unprinted))
+            || ep_only_missing
+        {
+            if let Some(why) = footnote_refusal_cached(&mut cache, state, text) {
+                return refused(state, why);
+            }
+            if let Some(why) =
+                duplicate_pin_refusal_cached(&mut cache, state, &pin_pages, &pages, text)
+            {
+                return refused(state, why);
+            }
+            for (row, ev) in state.chunk_rows.iter_mut().zip(&evals) {
+                row.text_verified = !row.unnamed && ev.name_ok && ev.type_ok;
+                row.overbar_unverified = false;
+            }
+            state.pin_page_blind = false;
+            state.pin_page_diagram = false;
+            state.any_pin_page_image = true;
+            let flag_msg = if state.pin_page_image_forced {
+                format!(
+                    "Pin names on {} were escalated via pages/revise to rendered page image reading (page_image; unverified visual reading requires person confirmation).",
+                    state.pages.pin_pages_words()
+                )
+            } else if erratum_unprinted && !lacks_table {
+                format!(
+                    "Erratum pin name(s) on {} were confirmed from rendered page image with verified erratum citation (page_image; unverified visual reading requires person confirmation).",
+                    state.pages.pin_pages_words()
+                )
+            } else if ep_only_missing && !lacks_table {
+                format!(
+                    "Exposed pad on {} was confirmed from rendered package page image (page_image; unverified visual reading requires person confirmation).",
+                    state.pages.pin_pages_words()
+                )
+            } else {
+                format!(
+                    "{} lacked a usable printed pin table; pin names were read from rendered page image (page_image; unverified visual reading requires person confirmation).",
+                    state.pages.pin_pages_words()
+                )
+            };
+            state.flag("pin.page_image", None, flag_msg);
+            return check_errata_and_advance(state, text);
+        }
     }
 
-    let qual_pages = visual_qualifier_pages_to_render(state, text);
-    let image_covers_qualifiers = state.pin_page_image_read
+    if state.pin_page_image_read
         && !state.pin_images.is_empty()
-        && !qual_pages.is_empty()
-        && qual_pages.iter().all(|p| state.pin_image_pages.contains(p));
-    if (image_covers_chunk || image_covers_qualifiers)
-        && only_unverified_visual_qualifiers(state, text).is_some()
+        && let Some(qual) = unverified_visual_qualifiers_from_evals(
+            &mut cache, state, &pin_pages, &pages, text, &evals,
+        )
     {
-        if let Some(why) = footnote_refusal(state, text) {
-            return refused(state, why);
+        let qual_pages = visual_qualifier_pages_from_flags(state, &qual.flags);
+        let image_covers_qualifiers =
+            !qual_pages.is_empty() && qual_pages.iter().all(|p| state.pin_image_pages.contains(p));
+        if image_covers_chunk || image_covers_qualifiers {
+            if let Some(why) = footnote_refusal_cached(&mut cache, state, text) {
+                return refused(state, why);
+            }
+            if let Some(why) =
+                duplicate_pin_refusal_cached(&mut cache, state, &pin_pages, &pages, text)
+            {
+                return refused(state, why);
+            }
+            state.any_pin_page_image = true;
+            return accept_unverified_visual_qualifiers_from_flags(state, text, &qual.flags);
         }
-        if let Some(why) = duplicate_pin_refusal(state, text) {
-            return refused(state, why);
-        }
-        state.any_pin_page_image = true;
-        return accept_unverified_visual_qualifiers(state, text);
     }
 
-    let check = not_on_page(state, text);
+    let check = not_on_page_from_evals(&mut cache, state, &pin_pages, &pages, text, &evals);
     match check {
         None => {
-            if let Some(why) = footnote_refusal(state, text) {
+            if let Some(why) = footnote_refusal_cached(&mut cache, state, text) {
                 return refused(state, why);
             }
             state.pin_page_blind = false;
             state.pin_page_diagram = false;
             state.pin_page_image_read = false;
-            record_cite_evidence(state, text);
+            record_cite_evidence_from_evals(state, &evals);
             check_errata_and_advance(state, text)
         }
         Some(why) => {
+            let ep_only_missing = missing_only_exposed_pad_from_evals(state, &evals);
             if allow_ep_fallback && ep_only_missing {
                 return ask(state, "pin-ep-cite", Phase::PinCite);
             }
@@ -3043,20 +3265,23 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 );
                 return check_errata_and_advance(state, text);
             }
-            if let Some((has_overbar, has_shared_sign)) =
-                only_unverified_visual_qualifiers(state, text)
-            {
-                if let Some(fwhy) = footnote_refusal(state, text) {
+            if let Some(qual) = unverified_visual_qualifiers_from_evals(
+                &mut cache, state, &pin_pages, &pages, text, &evals,
+            ) {
+                if let Some(fwhy) = footnote_refusal_cached(&mut cache, state, text) {
                     return refused(state, fwhy);
                 }
-                if let Some(dwhy) = duplicate_pin_refusal(state, text) {
+                if let Some(dwhy) =
+                    duplicate_pin_refusal_cached(&mut cache, state, &pin_pages, &pages, text)
+                {
                     return refused(state, dwhy);
                 }
                 if state.host_vision {
+                    let qual_pages = visual_qualifier_pages_from_flags(state, &qual.flags);
                     state.pin_image_pages = qual_pages;
                     state.pin_images.clear();
                     state.pin_page_image_read = false;
-                    state.note = match (has_overbar, has_shared_sign) {
+                    state.note = match (qual.has_overbar, qual.has_shared_sign) {
                         (true, false) => format!(
                             "The extracted text of {} prints bare pin names without overbar characters. Confirm visually from the rendered page image(s) whether each overbarred pin actually has a printed overbar, and return the rows.",
                             state.pages.pin_pages_words()
@@ -3072,18 +3297,20 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                     };
                     return ask(state, "pin-page-image", Phase::PinText);
                 }
-                if !has_shared_sign {
-                    return accept_unverified_visual_qualifiers(state, text);
+                if !qual.has_shared_sign {
+                    return accept_unverified_visual_qualifiers_from_flags(state, text, &qual.flags);
                 }
             }
+            let erratum_unprinted = only_erratum_unprinted_from_evals(state, &evals);
             if erratum_unprinted && state.host_vision {
-                if let Some(fwhy) = footnote_refusal(state, text) {
+                if let Some(fwhy) = footnote_refusal_cached(&mut cache, state, text) {
                     return refused(state, fwhy);
                 }
-                if let Some(dwhy) = duplicate_pin_refusal(state, text) {
+                if let Some(dwhy) =
+                    duplicate_pin_refusal_cached(&mut cache, state, &pin_pages, &pages, text)
+                {
                     return refused(state, dwhy);
                 }
-                let pages = crate::rules::sections(text);
                 return match verify_errata_on_pages(state, &pages, text) {
                     Ok(pending) if !pending.is_empty() => {
                         ask(state, "pin-erratum-image-cite", Phase::PinCite)
@@ -3102,6 +3329,9 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                     Err(ewhy) => refused(state, ewhy),
                 };
             }
+            let lacks_table = page_lacks_usable_pin_table_from_evals(
+                &mut cache, state, &pin_pages, &pages, text, &evals,
+            );
             if (lacks_table || (!allow_ep_fallback && ep_only_missing)) && state.host_vision {
                 state.note = why;
                 state.pin_image_pages = if !allow_ep_fallback
@@ -3121,7 +3351,7 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 state.pin_page_image_read = false;
                 return ask(state, "pin-page-image", Phase::PinText);
             }
-            if is_diagram_only(state, text) {
+            if is_diagram_only_cached(&mut cache, state, &pages, text) {
                 state.pin_page_blind = false;
                 state.pin_page_diagram = true;
                 state.flag(
@@ -3207,17 +3437,15 @@ pub fn erratum_cite_replied(
     }
 }
 
-/// Whether the cited pinout page(s) are a diagram-only / sparse-text figure
-/// whose extracted text contains only headings or captions (no pin labels), so
-/// rejecting every pin name against empty text would loop and fail.
-///
-/// Requires at least 2 extracted rows, ZERO pin names matching the page text,
-/// and sparse page text (< 320 non-whitespace chars per cited page).
-pub fn is_diagram_only(state: &State, text: &str) -> bool {
+fn is_diagram_only_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pages: &'a BTreeMap<u32, String>,
+    text: &'a str,
+) -> bool {
     if state.chunk_rows.len() < 2 {
         return false;
     }
-    let pages = crate::rules::sections(text);
     let page_count = pages.len().max(1);
     if crate::non_marker_chars(text) >= 320 * page_count {
         return false;
@@ -3227,8 +3455,21 @@ pub fn is_diagram_only(state: &State, text: &str) -> bool {
             Some(p) if !pages.is_empty() => pages.get(&p).map(String::as_str).unwrap_or_default(),
             _ => text,
         };
-        !printed(page_text, &row.name)
+        !cache.printed(page_text, &row.name)
     })
+}
+
+/// Whether the cited pinout page(s) are a diagram-only / sparse-text figure
+/// whose extracted text contains only headings or captions (no pin labels), so
+/// rejecting every pin name against empty text would loop and fail.
+///
+/// Requires at least 2 extracted rows, ZERO pin names matching the page text,
+/// and sparse page text (< 320 non-whitespace chars per cited page).
+#[cfg(test)]
+pub fn is_diagram_only(state: &State, text: &str) -> bool {
+    let pages = crate::rules::sections(text);
+    let mut cache = CitePageCache::new();
+    is_diagram_only_cached(&mut cache, state, &pages, text)
 }
 
 /// Whether a terminal row is an exposed / thermal / metal pad (`EP`, `PAD`,
@@ -3269,31 +3510,7 @@ pub(crate) fn is_exposed_pad_row(row: &Seen) -> bool {
     is_exposed_pad_tokens(&row.number, &row.name)
 }
 
-/// Whether `text` explicitly describes an exposed / metal / thermal pad on a
-/// package drawing or land-pattern page (e.g. Winbond WSON-8 "metal pad area
-/// on the bottom center of the package").
-fn page_describes_exposed_pad(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "exposed pad",
-        "thermal pad",
-        "metal pad",
-        "die attach pad",
-        "exposed die pad",
-        "exposed thermal pad",
-        "center pad",
-        "centre pad",
-        "epad",
-        "e-pad",
-        "powerpad",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-}
-
-/// Explicit cathode polarity phrasing printed on a 2-terminal diode/TVS page.
-pub(crate) fn diode_polarity_evidence(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
+fn diode_polarity_evidence_lower(lower: &str) -> Option<&'static str> {
     for phrase in [
         "cathode band",
         "cathode bar",
@@ -3335,10 +3552,13 @@ pub(crate) fn diode_polarity_evidence(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Explicit bidirectional / non-polarized phrasing printed on a 2-terminal
-/// TVS / passive device page.
-pub(crate) fn bidirectional_evidence(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
+/// Explicit cathode polarity phrasing printed on a 2-terminal diode/TVS page.
+#[cfg(test)]
+pub(crate) fn diode_polarity_evidence(text: &str) -> Option<&'static str> {
+    diode_polarity_evidence_lower(&text.to_ascii_lowercase())
+}
+
+fn bidirectional_evidence_lower(lower: &str) -> Option<&'static str> {
     [
         "bidirectional",
         "bi-directional",
@@ -3363,18 +3583,17 @@ fn is_unnamed_passive_terminal_name(name: &str) -> bool {
     )
 }
 
-/// Whether `row` is substantiated by explicit 2-terminal diode polarity or
-/// bidirectional evidence on `page_text` (strictly limited to 2-terminal parts).
-pub(crate) fn two_terminal_evidence(
+fn two_terminal_evidence_cached<'a>(
+    cache: &mut CitePageCache<'a>,
     state: &State,
     row: &Seen,
-    page_text: &str,
+    page_text: &'a str,
 ) -> Option<&'static str> {
     if state.terminals != 2 || state.chunk_rows.len() > 2 {
         return None;
     }
     if is_diode_terminal_name(&row.name) {
-        return diode_polarity_evidence(page_text);
+        return cache.page(page_text).diode_polarity_evidence();
     }
     let all_passive = row.directions.is_empty()
         || row
@@ -3382,18 +3601,17 @@ pub(crate) fn two_terminal_evidence(
             .iter()
             .all(|d| d.trim().eq_ignore_ascii_case("passive"));
     if all_passive && is_unnamed_passive_terminal_name(&row.name) {
-        return bidirectional_evidence(page_text);
+        return cache.page(page_text).bidirectional_evidence();
     }
     None
 }
 
-/// Check if an exposed pad row is printed on any allowed page (`pin_pages` or
-/// cited package/drawing/land-pattern pages), returning the matching page if found.
-pub(crate) fn find_exposed_pad_page(
+fn find_exposed_pad_page_cached<'a>(
+    cache: &mut CitePageCache<'a>,
     state: &State,
     row: &Seen,
-    pages: &BTreeMap<u32, String>,
-    raw_text: &str,
+    pages: &'a BTreeMap<u32, String>,
+    raw_text: &'a str,
 ) -> Option<u32> {
     if !is_exposed_pad_row(row) {
         return None;
@@ -3401,56 +3619,35 @@ pub(crate) fn find_exposed_pad_page(
     let pin_pages = state.pages.pin_page_list();
     let pkg_pages = state.pages.package_page_list();
     if pages.is_empty() {
-        return (printed(raw_text, &row.name) || page_describes_exposed_pad(raw_text))
+        let p = cache.page(raw_text);
+        return (p.printed(&row.name) || p.has_exposed_pad_desc())
             .then_some(row.page.unwrap_or(state.pages.pin_table));
     }
     if let Some(p) = row.page
         && (pin_pages.contains(&p) || pkg_pages.contains(&p))
         && let Some(t) = pages.get(&p)
-        && (printed(t, &row.name) || (pkg_pages.contains(&p) && page_describes_exposed_pad(t)))
     {
-        return Some(p);
+        let cp = cache.page(t);
+        if cp.printed(&row.name) || (pkg_pages.contains(&p) && cp.has_exposed_pad_desc()) {
+            return Some(p);
+        }
     }
     for p in pin_pages.iter().copied() {
         if let Some(t) = pages.get(&p)
-            && printed(t, &row.name)
+            && cache.printed(t, &row.name)
         {
             return Some(p);
         }
     }
     for p in pkg_pages.iter().copied() {
-        if let Some(t) = pages.get(&p)
-            && (printed(t, &row.name) || page_describes_exposed_pad(t))
-        {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Whether `state.chunk_rows` contains an exposed pad row that failed on the
-/// pin-table page alone and can be checked against already-cited package pages.
-pub(crate) fn missing_only_exposed_pad(state: &State, text: &str) -> bool {
-    if state.pages.package_page_list().is_empty() {
-        return false;
-    }
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
-    let mut saw_missing_ep = false;
-    for row in &state.chunk_rows {
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        let name_ok = row_name_printed(state, row, page_text)
-            || two_terminal_evidence(state, row, page_text).is_some();
-        let type_ok = no_type(&row.code) || printed(page_text, &row.code);
-        if !name_ok || !type_ok {
-            if is_exposed_pad_row(row) && type_ok {
-                saw_missing_ep = true;
-            } else {
-                return false;
+        if let Some(t) = pages.get(&p) {
+            let cp = cache.page(t);
+            if cp.printed(&row.name) || cp.has_exposed_pad_desc() {
+                return Some(p);
             }
         }
     }
-    saw_missing_ep
+    None
 }
 
 /// Page text strictly scoped to `pin_pages` for a non-EP pin row.
@@ -3487,13 +3684,15 @@ pub(crate) fn verify_exposed_pad_on_package_pages(
     pkg_text: &str,
 ) -> Option<String> {
     let pages = crate::rules::sections(pkg_text);
+    let mut cache = CitePageCache::new();
     let mut missing = Vec::new();
     let mut ep_pages: Vec<(usize, u32)> = Vec::new();
     for (idx, row) in state.chunk_rows.iter().enumerate() {
         if !is_exposed_pad_row(row) {
             continue;
         }
-        if let Some(ep_page) = find_exposed_pad_page(state, row, &pages, pkg_text) {
+        if let Some(ep_page) = find_exposed_pad_page_cached(&mut cache, state, row, &pages, pkg_text)
+        {
             ep_pages.push((idx, ep_page));
         } else {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
@@ -3514,57 +3713,23 @@ pub(crate) fn verify_exposed_pad_on_package_pages(
     None
 }
 
-/// Record exact EP page citations and 2-terminal polarity/bidirectional evidence
-/// onto `state` after `not_on_page` succeeds against `text`.
-pub(crate) fn record_cite_evidence(state: &mut State, text: &str) {
+fn record_cite_evidence_from_evals(state: &mut State, evals: &[RowEval]) {
     let check_two_term = state.terminals == 2;
-    let has_ep = state.chunk_rows.iter().any(is_exposed_pad_row);
-    if !check_two_term && !has_ep {
-        return;
-    }
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
     let mut polarity_note = String::new();
-    let mut ep_pages: Vec<(usize, u32)> = Vec::new();
-    for (idx, row) in state.chunk_rows.iter().enumerate() {
-        if !check_two_term && !is_exposed_pad_row(row) {
-            continue;
+    for (row, ev) in state.chunk_rows.iter_mut().zip(evals) {
+        if check_two_term
+            && polarity_note.is_empty()
+            && let Some(word) = ev.two_term_ev
+        {
+            polarity_note = word.to_string();
         }
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        if !row_name_printed(state, row, page_text) {
-            if check_two_term && let Some(ev) = two_terminal_evidence(state, row, page_text) {
-                if polarity_note.is_empty() {
-                    polarity_note = ev.to_string();
-                }
-            } else if is_exposed_pad_row(row)
-                && let Some(ep_page) = find_exposed_pad_page(state, row, &pages, text)
-            {
-                ep_pages.push((idx, ep_page));
-            }
-        }
-    }
-    for (idx, ep_page) in ep_pages {
-        if let Some(row) = state.chunk_rows.get_mut(idx) {
+        if let Some(ep_page) = ev.ep_page {
             row.page = Some(ep_page);
         }
     }
     if !polarity_note.is_empty() {
         state.pin_polarity_evidence = polarity_note;
     }
-}
-
-fn printed_cached<'a>(
-    cache: &mut BTreeMap<usize, crate::modes::PageWords<'a>>,
-    pt: &'a str,
-    phrase: &str,
-) -> bool {
-    if pt.is_empty() {
-        return false;
-    }
-    cache
-        .entry(pt.as_ptr() as usize)
-        .or_insert_with(|| crate::modes::PageWords::new(pt))
-        .contains_phrase(phrase)
 }
 
 fn is_duplicate_exempt_rail_or_nc(row: &Seen) -> bool {
@@ -3734,9 +3899,13 @@ fn page_prints_distinct_variant_of(pt: &str, display_name: &str, group_nums: &[&
 /// when pins differ in polarity, the page mentions a complementary signal, or
 /// the page prints a distinct decorated/variant form (`QH'`, overbar, `/NAME`,
 /// `NAME_N`, etc.).
-fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
-    let pages = crate::rules::sections(text);
-    let pin_pages = state.pages.pin_page_list();
+fn duplicate_pin_refusal_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    text: &'a str,
+) -> Option<String> {
     // 1. Reject ambiguous duplicate plural group labels (e.g. LM393 "Inputs A"
     // assigned identically to both pin 2 and pin 3) when the page prints
     // separate `+` and `-` polarity signs beside that group label.
@@ -3747,9 +3916,9 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
         if !(low.starts_with("inputs ") || low.starts_with("outputs ")) {
             continue;
         }
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
-        let has_signs =
-            page_has_sign_token(page_text, '+') && page_has_sign_token(page_text, '-');
+        let page_text = pin_page_text_for_row(pin_pages, pages, text, row);
+        let cp = cache.page(page_text);
+        let has_signs = cp.has_sign('+') && cp.has_sign('-');
         let entry = group_pins
             .entry(low)
             .or_insert_with(|| (trimmed.to_string(), Vec::new(), false));
@@ -3772,11 +3941,11 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
     // variant (`QH'`, overbar, `/NAME`, `NAME_N`, etc.), while permitting
     // genuine shared pin names (`MAIN TERM.`, `GAIN`, `I`, `CT`, `BO1`, `D+`,
     // `I/O1`, `OFFSET NULL`, `RG`, `PHOTOCELL`, `S(1,2,3)`).
-    struct DupMember<'a> {
-        number: &'a str,
-        display_name: &'a str,
+    struct DupMember<'b> {
+        number: &'b str,
+        display_name: &'b str,
         active_low: bool,
-        chunk_row: Option<&'a Seen>,
+        chunk_row: Option<&'b Seen>,
     }
     let mut dup_groups: BTreeMap<String, Vec<DupMember<'_>>> = BTreeMap::new();
     for (num, name, active_low) in &state.committed_pins {
@@ -3829,8 +3998,8 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
             .find_map(|m| m.chunk_row.map(|_| m.display_name))
             .unwrap_or(group[0].display_name);
         let nums: Vec<&str> = group.iter().map(|m| m.number).collect();
-        let polarity_mismatch = group.iter().any(|m| m.active_low)
-            && group.iter().any(|m| !m.active_low);
+        let polarity_mismatch =
+            group.iter().any(|m| m.active_low) && group.iter().any(|m| !m.active_low);
         if polarity_mismatch {
             return Some(format!(
                 "Pins {} share the signal name \"{display_name}\" but differ in active-low/complementary polarity; distinguish the inverted pin with overbar markup (for example \"~{{{display_name}}}\").",
@@ -3838,8 +4007,9 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
             ));
         }
         let page_has_complementary = group.iter().filter_map(|m| m.chunk_row).any(|row| {
-            let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
-            page_mentions_complementary_for_name(pt, display_name)
+            let pt = pin_page_text_for_row(pin_pages, pages, text, row);
+            cache.page(pt).lower().contains("complementary")
+                && page_mentions_complementary_for_name(pt, display_name)
         });
         if page_has_complementary {
             return Some(format!(
@@ -3848,7 +4018,7 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
             ));
         }
         let page_has_variant = group.iter().filter_map(|m| m.chunk_row).any(|row| {
-            let pt = pin_page_text_for_row(&pin_pages, &pages, text, row);
+            let pt = pin_page_text_for_row(pin_pages, pages, text, row);
             page_prints_distinct_variant_of(pt, display_name, &nums)
         });
         if page_has_variant {
@@ -3861,19 +4031,26 @@ fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
     None
 }
 
-/// Why the rows of a chunk are not as the page prints them: each name and
-/// type that is not on the pin table's page (or package page for an exposed
-/// pad, or explicit polarity/bidirectional evidence for a 2-terminal device).
-/// None when every one is substantiated.
-pub fn not_on_page(state: &State, text: &str) -> Option<String> {
-    let mut missing = Vec::new();
+#[cfg(test)]
+fn duplicate_pin_refusal(state: &State, text: &str) -> Option<String> {
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
-    let mut cache: BTreeMap<usize, crate::modes::PageWords<'_>> = BTreeMap::new();
-    for row in &state.chunk_rows {
-        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+    let mut cache = CitePageCache::new();
+    duplicate_pin_refusal_cached(&mut cache, state, &pin_pages, &pages, text)
+}
+
+fn not_on_page_from_evals<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    pin_pages: &[u32],
+    pages: &'a BTreeMap<u32, String>,
+    text: &'a str,
+    evals: &[RowEval],
+) -> Option<String> {
+    let mut missing = Vec::new();
+    for (row, ev) in state.chunk_rows.iter().zip(evals) {
         if row.unnamed {
-            if page_names_terminal_number(page_text, &row.number, state.terminals) {
+            if ev.unnamed_named {
                 return Some(format!(
                     "Pin {} was marked unnamed, but {} prints a structured pin-table row naming terminal {}. Give the printed pin name instead.",
                     row.number,
@@ -3883,30 +4060,10 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
             }
             continue;
         }
-        let name_ok = printed_cached(&mut cache, page_text, &row.name)
-            || row_name_printed(state, row, page_text)
-            || two_terminal_evidence(state, row, page_text).is_some()
-            || (is_exposed_pad_row(row) && find_exposed_pad_page(state, row, &pages, text).is_some())
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages.iter().any(|p| {
-                    pages.get(p).is_some_and(|t| {
-                        printed_cached(&mut cache, t, &row.name) || row_name_printed(state, row, t)
-                    })
-                }));
-        if !name_ok {
+        if !ev.name_ok {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
         }
-        let type_ok = no_type(&row.code)
-            || printed_cached(&mut cache, page_text, &row.code)
-            || (row.page.is_none()
-                && !pages.is_empty()
-                && pin_pages.len() > 1
-                && pin_pages
-                    .iter()
-                    .any(|p| pages.get(p).is_some_and(|t| printed_cached(&mut cache, t, &row.code))));
-        if !type_ok {
+        if !ev.type_ok {
             missing.push(format!("pin {}'s type {}", row.number, row.code));
         }
     }
@@ -3917,20 +4074,32 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
             missing.join(", ")
         ));
     }
-    duplicate_pin_refusal(state, text)
+    duplicate_pin_refusal_cached(cache, state, pin_pages, pages, text)
 }
 
-/// Refuse submitted pin names or function labels that retain a datasheet
-/// footnote marker (Unicode superscript digit or confirmed parenthesized
-/// footnote number like `PC14-OSC32_IN(5)`), while preserving punctuated pin
-/// names (`QH'`, `PD[3]`, `Coll.`, `D1(0)`) and real indexed pins (`D(1)`).
-pub fn footnote_refusal(state: &State, text: &str) -> Option<String> {
+/// Why the rows of a chunk are not as the page prints them: each name and
+/// type that is not on the pin table's page (or package page for an exposed
+/// pad, or explicit polarity/bidirectional evidence for a 2-terminal device).
+/// None when every one is substantiated.
+#[cfg(test)]
+pub fn not_on_page(state: &State, text: &str) -> Option<String> {
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut cache = CitePageCache::new();
+    let evals = evaluate_chunk_rows(&mut cache, state, &pin_pages, &pages, text);
+    not_on_page_from_evals(&mut cache, state, &pin_pages, &pages, text, &evals)
+}
+
+fn footnote_refusal_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    state: &State,
+    text: &'a str,
+) -> Option<String> {
     let mut cached_words: Option<Vec<String>> = None;
-    let mut cached_norm: Option<String> = None;
     for row in &state.chunk_rows {
         let raw_name = row.name.trim();
         if let Some(ft) = crate::modes::split_trailing_footnote(raw_name)
-            && is_confirmed_footnote(text, &mut cached_words, &mut cached_norm, &ft)
+            && is_confirmed_footnote_cached(cache, text, &mut cached_words, &ft)
         {
             return Some(format!(
                 "Pin {} name \"{raw_name}\" includes a datasheet footnote marker; give the clean pin name \"{}\" without the footnote mark.",
@@ -3940,7 +4109,7 @@ pub fn footnote_refusal(state: &State, text: &str) -> Option<String> {
         for label in &row.labels {
             let raw_label = label.trim();
             if let Some(ft) = crate::modes::split_trailing_footnote(raw_label)
-                && is_confirmed_footnote(text, &mut cached_words, &mut cached_norm, &ft)
+                && is_confirmed_footnote_cached(cache, text, &mut cached_words, &ft)
             {
                 return Some(format!(
                     "Pin {}, function \"{raw_label}\" includes a datasheet footnote marker; give the clean function label \"{}\" without the footnote mark.",
@@ -3952,10 +4121,20 @@ pub fn footnote_refusal(state: &State, text: &str) -> Option<String> {
     None
 }
 
-fn is_confirmed_footnote(
-    text: &str,
+/// Refuse submitted pin names or function labels that retain a datasheet
+/// footnote marker (Unicode superscript digit or confirmed parenthesized
+/// footnote number like `PC14-OSC32_IN(5)`), while preserving punctuated pin
+/// names (`QH'`, `PD[3]`, `Coll.`, `D1(0)`) and real indexed pins (`D(1)`).
+#[cfg(test)]
+pub fn footnote_refusal(state: &State, text: &str) -> Option<String> {
+    let mut cache = CitePageCache::new();
+    footnote_refusal_cached(&mut cache, state, text)
+}
+
+fn is_confirmed_footnote_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    text: &'a str,
     cached_words: &mut Option<Vec<String>>,
-    cached_norm: &mut Option<String>,
     ft: &crate::modes::TrailingFootnote<'_>,
 ) -> bool {
     if ft.is_superscript || ft.nums.len() > 1 {
@@ -3963,7 +4142,7 @@ fn is_confirmed_footnote(
     }
     ft.nums
         .first()
-        .is_some_and(|&num| page_confirms_footnote(text, cached_words, cached_norm, ft.clean, num))
+        .is_some_and(|&num| page_confirms_footnote_cached(cache, text, cached_words, ft.clean, num))
 }
 
 fn has_exact_indexed_token(norm_text: &str, clean_low: &str, idx: u32) -> bool {
@@ -4020,16 +4199,14 @@ fn page_has_footnote_definition(text: &str, num: u32) -> bool {
     false
 }
 
-fn page_confirms_footnote(
-    text: &str,
+fn page_confirms_footnote_cached<'a>(
+    cache: &mut CitePageCache<'a>,
+    text: &'a str,
     cached_words: &mut Option<Vec<String>>,
-    cached_norm: &mut Option<String>,
     clean: &str,
     num: u32,
 ) -> bool {
-    let norm = cached_norm
-        .get_or_insert_with(|| crate::modes::normalize_page_for_pin_match(text))
-        .as_str();
+    let norm = cache.page(text).norm_lower();
     let clean_low = clean.to_ascii_lowercase();
     // Guard: an adjacent indexed sibling like `D(0)` or `D(2)` beside `D(1)`
     // indicates a real indexed bus/channel pin name, not a footnote mark.
@@ -11224,6 +11401,136 @@ Features
                 && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
                 && a.verified.iter().any(|v| v.by == "erratum_override" && v.ok)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn rc2_cached_handle_cite_handles_multi_overbar_and_unverified_overbar_image_flow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. MCP2515-style 20-pin table with 8 KiCad overbarred active-low pins (`1050@r2`):
+        //    single-pass CitePageCache settles cleanly on a multi-kilobyte page.
+        let mut st = crate::tests::started("Microchip MCP2515")?;
+        st.pages.document = "mcp2515.pdf".into();
+        st.pages.pin_table = 4;
+        st.terminals = 20;
+        st.host_vision = true;
+        st.chunk_rows = [
+            ("1", "TXCAN", "O", false),
+            ("2", "RXCAN", "I", false),
+            ("3", "CLKOUT", "O", false),
+            ("4", "~{TX0RTS}", "I", true),
+            ("5", "~{TX1RTS}", "I", true),
+            ("6", "NC", "—", false),
+            ("7", "~{TX2RTS}", "I", true),
+            ("8", "OSC2", "O", false),
+            ("9", "OSC1", "I", false),
+            ("10", "VSS", "P", false),
+            ("11", "~{RX1BF}", "O", true),
+            ("12", "~{RX0BF}", "O", true),
+            ("13", "~{INT}", "O", true),
+            ("14", "SCK", "I", false),
+            ("15", "NC", "—", false),
+            ("16", "SI", "I", false),
+            ("17", "SO", "O", false),
+            ("18", "~{CS}", "I", true),
+            ("19", "~{RESET}", "I", true),
+            ("20", "VDD", "P", false),
+        ]
+        .into_iter()
+        .map(|(num, name, code, active_low)| Seen {
+            number: num.into(),
+            name: name.into(),
+            code: code.into(),
+            page: Some(4),
+            polarity: active_low.then(|| "active_low".into()),
+            note_active_low: active_low,
+            ..Seen::default()
+        })
+        .collect();
+        let mut page = String::from(
+            "=== page 4 ===\nPIN DESCRIPTION (active-low inputs indicated by overbar)\n",
+        );
+        for line in [
+            "1 TXCAN O Transmit output pin to CAN bus",
+            "2 RXCAN I Receive input pin from CAN bus",
+            "3 CLKOUT O Clock output pin",
+            "4 TX0RTS I Request-to-send input, active low",
+            "5 TX1RTS I Request-to-send input, active low",
+            "6 NC — No internal connection",
+            "7 TX2RTS I Request-to-send input, active low",
+            "8 OSC2 O Oscillator output",
+            "9 OSC1 I Oscillator input",
+            "10 VSS P Ground reference",
+            "11 RX1BF O Receive buffer 1 full interrupt, active low",
+            "12 RX0BF O Receive buffer 0 full interrupt, active low",
+            "13 INT O Interrupt output, active low",
+            "14 SCK I Clock input for SPI interface",
+            "15 NC — No internal connection",
+            "16 SI I Data input for SPI interface",
+            "17 SO O Data output for SPI interface",
+            "18 CS I Chip select input for SPI interface, active low",
+            "19 RESET I Active-low reset input",
+            "20 VDD P Positive supply",
+        ] {
+            page.push_str(line);
+            page.push('\n');
+        }
+        assert_eq!(not_on_page(&st, &page), None);
+
+        // 2. AD8232-style bare-name overbar page (`2160@r1`, no "active low" wording):
+        //    first cite requests `assist.document_page`; second cite after image read accepts
+        //    with `overbar_unverified = true` on `~{SDN}` and `AC/~{DC}` only!
+        let mut st_ad = crate::tests::started("Analog Devices AD8232")?;
+        st_ad.pages.document = "ad8232.pdf".into();
+        st_ad.pages.pin_table = 8;
+        st_ad.terminals = 4;
+        st_ad.host_vision = true;
+        st_ad.chunk_rows = [
+            ("1", "HPDRIVE"),
+            ("13", "~{SDN}"),
+            ("14", "AC/~{DC}"),
+            ("16", "GND"),
+        ]
+        .into_iter()
+        .map(|(num, name)| Seen {
+            number: num.into(),
+            name: name.into(),
+            page: Some(8),
+            ..Seen::default()
+        })
+        .collect();
+        let ad_page = "=== page 8 ===\n1 HPDRIVE Amplifier output\n13 SDN Shutdown control\n14 AC/DC Lead-off mode\n16 GND Ground\n";
+        let reqs1 = handle_cite(&mut st_ad, ad_page, true);
+        assert!(
+            reqs1
+                .iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "unverified overbars must escalate to page image: {reqs1:?}"
+        );
+        st_ad.pin_page_image_read = true;
+        st_ad.pin_images = vec!["blob:p8".into()];
+        let reqs2 = handle_cite(&mut st_ad, ad_page, true);
+        assert!(st_ad.any_pin_page_image);
+        assert!(
+            st_ad
+                .review_notes
+                .iter()
+                .any(|n| n.code == "pin.overbar_unverified"),
+            "expected pin.overbar_unverified flag: {:?}",
+            st_ad.review_notes
+        );
+        let decs: Vec<_> = reqs2
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .collect();
+        let status_of = |id: &str| decs.iter().find(|d| d.id == id).map(|d| d.status);
+        assert_eq!(status_of("pin/1"), Some(Status::Settled));
+        assert_eq!(status_of("pin/13"), Some(Status::Unverified));
+        assert_eq!(status_of("pin/14"), Some(Status::Unverified));
+        assert_eq!(status_of("pin/16"), Some(Status::Settled));
         Ok(())
     }
 }

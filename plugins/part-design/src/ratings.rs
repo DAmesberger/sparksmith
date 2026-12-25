@@ -1043,7 +1043,10 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
         let mut min_count = 0usize;
         let mut typ_count = 0usize;
         let mut max_count = 0usize;
-        for w in &words {
+        for (w_idx, w) in words.iter().enumerate() {
+            if w_idx > 0 && is_condition_operator(words[w_idx - 1]) {
+                continue;
+            }
             let lower = trim_column_header_word(w);
             if matches!(lower.as_str(), "min" | "minimum") {
                 min_count += 1;
@@ -5538,5 +5541,102 @@ Forward Voltage VF 0.7 1 V";
         assert_eq!(st.ratings.rows.len(), 2);
         assert!(reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.draft_part")));
         Ok(())
+    }
+
+    #[test]
+    fn rc2_must_fix_4c_0683_exact_hayro_page_7_icc_typical_and_max() {
+        // Exact hayro-extracted text of 0683@r1 (TI SN74LS165A) page 7, where
+        // intermediate data rows (`VOH VCC = MIN, ..., VIL = MAX`, `VOL VCC = MIN, ..., VIL = MAX V`)
+        // previously masked the real `MIN TYP‡ MAX MIN TYP‡ MAX` header above them.
+        let page_0683_p7 = "\
+SN54165, SN54LS165A, SN74165, SN74LS165A
+PARALLEL-LOAD 8-BIT SHIFT REGISTERS
+
+electrical characteristics over recommended operating free-air temperature range (unless
+otherwise noted)
+
+PARAMETER TEST CONDITIONS† SN54LS165A SN74LS165A
+PARAMETER TEST CONDITIONS† UNIT
+MIN TYP‡ MAX MIN TYP‡ MAX
+UNIT
+
+VIK VCC = MIN, II = –18 mA –1.5 –1.5 V
+VOH VCC = MIN, VIH = 2 V, VIL = MAX, IOH = –0.4 mA 2.5 3.5 2.7 3.5 V
+
+VOL VCC = MIN VIH = 2 V VIL = MAX
+IOL = 4 mA 0.25 0.4 0.25 0.4
+VOL VCC = MIN, VIH = 2 V, VIL = MAX V
+IOL = 8 mA 0.35 0.5
+V
+
+II VCC = MAX, VI = 7 V 0.1 0.1 mA
+IIH VCC = MAX, VI = 2.7 V 20 20 µA
+IIL VCC = MAX, VI = 0.4 V –0.4 –0.4 mA
+IOS§ VCC = MAX –20 –100 –20 –100 mA
+ICC VCC = MAX, See Note 4 18 30 18 30 mA
+NOTE 4. With the outputs open, CLK INH and CLK at 4.5 V, and a clock pulse applied to SH/LD, ICC is measured first with the parallel inputs
+at 4.5 V, then with the parallel inputs grounded.";
+
+        let mut r_typ = row(
+            "Quiescent current",
+            "typical",
+            "18 mA",
+            "ICC",
+            7,
+            "ICC VCC = MAX, See Note 4 18 30 18 30 mA",
+        );
+        r_typ.kind = "typical".into();
+        r_typ.conditions = vec!["See Note 4".into()];
+        assert!(
+            cited(&r_typ, page_0683_p7, "SN74LS165ADR"),
+            "0683@r1 18 mA typical must pass against exact hayro p. 7"
+        );
+
+        let mut r_max = row(
+            "Quiescent current",
+            "maximum_limit",
+            "30 mA",
+            "ICC",
+            7,
+            "ICC VCC = MAX, See Note 4 18 30 18 30 mA",
+        );
+        r_max.kind = "limit".into();
+        r_max.conditions = vec!["VCC = MAX".into(), "See Note 4".into()];
+        assert!(
+            cited(&r_max, page_0683_p7, "SN74LS165ADR"),
+            "0683@r1 30 mA max must pass against exact hayro p. 7"
+        );
+
+        // Wrong column: 18 mA claimed as maximum_limit must stay strictly refused!
+        let mut r_bad_max = r_typ.clone();
+        r_bad_max.meaning = "maximum_limit".into();
+        r_bad_max.kind = "limit".into();
+        assert!(
+            !cited(&r_bad_max, page_0683_p7, "SN74LS165ADR"),
+            "0683@r1 18 mA claimed as maximum_limit must stay refused"
+        );
+
+        // Wrong-column regression guard: 0009 (0.7 V max) & 0680 (0.45 V max) stay refused!
+        let page_0009 = "Parameter Symbol Min Typ Max Unit\nForward Voltage VSD 0.7 1.2 V";
+        let r_0009_bad = row(
+            "Forward voltage",
+            "maximum_limit",
+            "0.7 V",
+            "VSD",
+            2,
+            "Forward Voltage VSD 0.7 1.2 V",
+        );
+        assert!(!cited(&r_0009_bad, page_0009, "PART0009"));
+
+        let page_0680 = "Parameter Symbol Min Typ Max Unit\nGate Threshold Voltage VGS(th) 0.45 0.7 1.0 V";
+        let r_0680_bad = row(
+            "Gate threshold voltage (VGS(th))",
+            "maximum_limit",
+            "0.45 V",
+            "VGS(th)",
+            4,
+            "Gate Threshold Voltage VGS(th) 0.45 0.7 1.0 V",
+        );
+        assert!(!cited(&r_0680_bad, page_0680, "PART0680"));
     }
 }
