@@ -228,7 +228,7 @@ fn is_round(pad: &Pad) -> bool {
 fn round_hole(pad: &Pad) -> Option<f64> {
     match pad.hole.as_ref()?.shape {
         HoleShape::Round { diameter_nm } => Some(diameter_nm.to_mm_f64()),
-        HoleShape::Slot { .. } => None,
+        HoleShape::Slot { .. } | HoleShape::Rect { .. } => None,
     }
 }
 /// `hole`'s non-plated round hole, when it lies at `land`'s centre and
@@ -321,6 +321,18 @@ fn same_hole(a: &Option<Hole>, b: &Option<Hole>, plating: bool) -> bool {
                             ..
                         },
                         HoleShape::Slot {
+                            width_nm: v,
+                            length_nm: m,
+                            ..
+                        },
+                    )
+                    | (
+                        HoleShape::Rect {
+                            width_nm: w,
+                            length_nm: l,
+                            ..
+                        },
+                        HoleShape::Rect {
                             width_nm: v,
                             length_nm: m,
                             ..

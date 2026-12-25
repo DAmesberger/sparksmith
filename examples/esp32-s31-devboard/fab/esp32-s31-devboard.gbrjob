@@ -77,9 +77,9 @@
     "Finish": "ENIG",
     "LayerNumber": 4,
     "ProjectId": {
-      "GUID": "6621ab0a-e5a9-8378-aca9-40af6c18210a",
+      "GUID": "cd82a713-a10a-8fe5-94e6-bfbdff30c200",
       "Name": "ESP32-S31 dev board",
-      "Revision": "6621ab0ae5a94378"
+      "Revision": "cd82a713a10acfe5"
     },
     "Size": {
       "X": 40.0,
@@ -93,7 +93,7 @@
     "GenerationSoftware": {
       "Application": "Sparksmith",
       "Vendor": "Sparksmith",
-      "Version": "0.3.6"
+      "Version": "0.3.7"
     }
   },
   "MaterialStackup": [

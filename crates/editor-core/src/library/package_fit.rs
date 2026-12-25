@@ -878,11 +878,12 @@ pub fn placement_findings(
 ) -> Vec<Finding> {
     let mut out = Vec::new();
     let package_id = footprint.package.id;
+    let mid_mount_depth_mm = package.mid_mount_depth_mm().max(0.0);
     let lowest = body_corners(package, &package.placement)
         .iter()
         .map(|p| p[2])
         .fold(f64::INFINITY, f64::min);
-    if lowest < -SEAT_TOLERANCE_MM {
+    if lowest < -(mid_mount_depth_mm + SEAT_TOLERANCE_MM) {
         out.push(Finding::new(
             FindingCode::PackageBodyBelowBoard,
             format!(

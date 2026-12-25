@@ -606,6 +606,11 @@ pub(super) fn disagreements(project: &Project, set: &FabricationSet) -> Fallible
                 design.push(size(match h.shape {
                     crate::library::HoleShape::Round { diameter_nm } => diameter_nm.to_mm_f64(),
                     crate::library::HoleShape::Slot { width_nm, .. } => width_nm.to_mm_f64(),
+                    crate::library::HoleShape::Rect {
+                        width_nm,
+                        length_nm,
+                        ..
+                    } => width_nm.min(length_nm).to_mm_f64(),
                 }));
             }
             if plated {

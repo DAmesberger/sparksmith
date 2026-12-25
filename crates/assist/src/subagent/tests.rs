@@ -922,8 +922,8 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
         "summary": "Verify native parallel subagents in workflow::runner.",
         "intents": ["test subagents", "fan out specialists", "apply winning candidate"],
         "needs": [
-            {"module": "project", "major": 4, "minor": 0},
-            {"module": "layout", "major": 5, "minor": 0},
+            {"module": "project", "major": 6, "minor": 0},
+            {"module": "layout", "major": 7, "minor": 0},
             {"module": "assist", "major": 1, "minor": 0}
         ],
         "reach": {

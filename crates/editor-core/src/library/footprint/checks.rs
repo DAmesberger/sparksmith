@@ -214,6 +214,11 @@ fn containment_findings(id: DefinitionId, pad: &Pad, out: &mut Vec<Finding>) {
             } => {
                 size_valid(&[width_nm.to_mm_f64(), length_nm.to_mm_f64()]) && length_nm >= width_nm
             }
+            HoleShape::Rect {
+                width_nm,
+                length_nm,
+                ..
+            } => size_valid(&[width_nm.to_mm_f64(), length_nm.to_mm_f64()]),
         };
         if !size_ok {
             out.push(issue(
@@ -260,6 +265,16 @@ fn containment_findings(id: DefinitionId, pad: &Pad, out: &mut Vec<Finding>) {
         }
     }
     if let PasteRule::Windows(windows) = &pad.paste {
+        if windows.is_empty() {
+            out.push(issue(
+                FindingCode::FootprintPasteWindowShape,
+                format!(
+                    "Pad {} has an empty solder-paste windows list; use none for no paste or supply at least one window.",
+                    pad_label(pad)
+                ),
+                pad_object(id, pad),
+            ));
+        }
         for window in windows {
             if !apertures.insert(window.id) {
                 out.push(issue(
@@ -1222,6 +1237,77 @@ mod rules_tests {
         assert!(
             out.iter().any(|f| f.code == FindingCode::FootprintMaskWindowShape),
             "empty MaskRule::Windows must emit FootprintMaskWindowShape: {out:?}"
+        );
+    }
+
+    #[test]
+    fn g1b_empty_paste_windows_emits_blocking_finding() {
+        let mut fp = footprint();
+        fp.pads[0].paste = PasteRule::Windows(Vec::new());
+        let mut out = Vec::new();
+        fp.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.iter().any(|f| {
+                f.code == FindingCode::FootprintPasteWindowShape
+                    && f.blocks_stage(crate::diagnostics::Stage::Publish)
+            }),
+            "empty PasteRule::Windows must emit blocking FootprintPasteWindowShape: {out:?}"
+        );
+
+        // Explicit PasteRule::None passes cleanly.
+        let mut no_paste = footprint();
+        no_paste.pads[0].paste = PasteRule::None;
+        let mut out = Vec::new();
+        no_paste.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.is_empty(),
+            "PasteRule::None must pass footprint checks cleanly: {out:?}"
+        );
+    }
+
+    #[test]
+    fn g6a_rect_hole_validation_and_containment() {
+        use crate::library::{Hole, HoleShape, PadKind, PadShape};
+        use crate::units::{Angle, PointNm};
+
+        let mut fp = footprint();
+        fp.pads.truncate(1);
+        fp.pads[0].kind = PadKind::PlatedThrough;
+        fp.pads[0].shape = PadShape::Rect {
+            size: pt([2.6, 3.4]),
+        };
+        fp.pads[0].hole = Some(Hole {
+            shape: HoleShape::Rect {
+                width_nm: nm(1.8),
+                length_nm: nm(2.6),
+                angle_mdeg: Angle::normalized(90_000),
+            },
+            plated: true,
+            offset: PointNm::ORIGIN,
+        });
+        let mut out = Vec::new();
+        fp.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.is_empty(),
+            "valid 1.8x2.6 mm rectangular hole inside 2.6x3.4 mm rect land must pass: {out:?}"
+        );
+
+        // Zero-width rectangular hole is refused.
+        let mut bad = fp.clone();
+        bad.pads[0].hole = Some(Hole {
+            shape: HoleShape::Rect {
+                width_nm: nm(0.0),
+                length_nm: nm(2.6),
+                angle_mdeg: Angle::ZERO,
+            },
+            plated: true,
+            offset: PointNm::ORIGIN,
+        });
+        let mut out = Vec::new();
+        bad.local_findings(DefinitionId(1), &mut out);
+        assert!(
+            out.iter().any(|f| f.code == FindingCode::FootprintHoleShape),
+            "zero-width HoleShape::Rect must emit FootprintHoleShape: {out:?}"
         );
     }
 }

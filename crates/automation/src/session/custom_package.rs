@@ -26,13 +26,14 @@ use sparksmith_core::library::graphics::{
     ShapeNm, Side, designator_placeholder,
 };
 use sparksmith_core::library::pad_table::{
-    self, FootprintFromPads, HoleRow, MaskWindowSpec, PadMaskSpec, PadRow, PadTableReport, SlotRow,
+    self, FootprintFromPads, HoleRow, MaskWindowSpec, PadMaskSpec, PadPasteSpec, PadRow,
+    PadTableReport, SlotRow,
 };
 use sparksmith_core::library::{
     BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
     FootprintDefinition, FootprintKeepout, KeepoutScope, MAX_FOOTPRINT_KEEPOUTS, MAX_LABEL,
     MAX_NOTE, MAX_PADS, ModelPlacement, Outline, PackageDefinition, PackageLead, PackageModel,
-    PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule, Terminal, TerminalClass,
+    PackageTerminal, Pad, PadKind, PadShape, PadSide, Terminal, TerminalClass,
     TerminalMap, designator_prefix_valid, package_fit, symbol_blocks,
 };
 use sparksmith_core::units::{Angle, Nm, PointNm};
@@ -119,9 +120,12 @@ pub struct CustomPadRow {
     /// Exposed thermal pad (`PadKind::ExposedThermal`).
     #[serde(default)]
     pub exposed_thermal: bool,
+    /// Optional per-pad solder-paste mode (`inherit`, `none`, or structured reduction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<PadPasteSpec>,
     /// Optional explicit rectangular solder-paste stencil apertures in pad-local mm.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paste_windows: Vec<PasteWindowSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_windows: Option<Vec<PasteWindowSpec>>,
     /// Optional per-pad solder-mask mode (`inherit`, `tented`, `smd`, `nsmd`, or structured expansion).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<PadMaskSpec>,
@@ -172,6 +176,10 @@ pub struct CreateCustomPackageParams {
     /// the courtyard encloses `max(envelope_mm, envelope_max_mm, pad_extents)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope_max_mm: Option<[f64; 3]>,
+    /// Optional declared depth below `z = 0` (in mm, `0.0..=25.0`) for mid-mount
+    /// connectors whose body intentionally sits inside a board cutout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_mount_depth_mm: Option<f64>,
     /// 1..=512 package terminals with their exact seating-plane contact points.
     pub terminals: Vec<CustomTerminalSpec>,
     /// Optional explicit logical electrical terminals grouping permanently tied
@@ -388,11 +396,11 @@ fn build_custom_pad(
     };
     let terminal = resolve_terminal(package, &row.number, row.terminal.as_deref())?;
 
-    let paste = if row.paste_windows.is_empty() {
-        PasteRule::Inherit
-    } else {
-        pad_table::resolve_pad_paste(&row.number, Some(&row.paste_windows))?
-    };
+    let paste = pad_table::resolve_pad_paste(
+        &row.number,
+        row.paste.as_ref(),
+        row.paste_windows.as_deref(),
+    )?;
 
     let pad_shape = PadShape::Custom { outline };
     let mask = pad_table::resolve_pad_mask(
@@ -802,6 +810,19 @@ impl Session {
                 "courtyard_mm must have 2 positive finite dimensions in 0.01..=1000 mm",
             ));
         }
+        let mid_mount_depth_nm = match params.mid_mount_depth_mm {
+            Some(depth) => {
+                if !depth.is_finite() || !(0.0..=25.0).contains(&depth) {
+                    return Err(invalid(format!(
+                        "mid_mount_depth_mm must be finite and within 0..=25 mm (got {depth})"
+                    )));
+                }
+                (depth > 0.0)
+                    .then(|| Nm::from_mm_f64_rounded(depth))
+                    .transpose()?
+            }
+            None => None,
+        };
 
         // 2. Terminal validation (1..=512 unique non-empty designations + finite contacts).
         if !(MIN_TERMINALS..=MAX_CUSTOM_TERMINALS).contains(&params.terminals.len()) {
@@ -924,6 +945,7 @@ impl Session {
             terminals: package_terminals,
             envelope_nm,
             max_envelope_nm,
+            mid_mount_depth_nm,
             model: PackageModel::default(),
             placement: ModelPlacement::default(),
             leads: package_leads,
@@ -1452,7 +1474,7 @@ mod tests {
     use super::*;
     use crate::Request;
     use sparksmith_core::Engine;
-    use sparksmith_core::library::MaskRule;
+    use sparksmith_core::library::{MaskRule, PasteRule};
     use sparksmith_core::library::pad_table::RowShape;
     use sparksmith_core::units::Degrees;
 
@@ -1480,6 +1502,7 @@ mod tests {
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
+            paste: None,
             paste_windows: None,
         }
     }
@@ -1505,6 +1528,7 @@ mod tests {
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
+            paste: None,
             paste_windows: None,
         }
     }
@@ -1545,6 +1569,7 @@ mod tests {
             mounting: MountingStyle::SurfaceMount,
             envelope_mm: [2.50, 2.50, 0.93],
             envelope_max_mm: Some([2.50, 2.50, 1.00]),
+            mid_mount_depth_mm: None,
             terminals,
             logical_terminals: Vec::new(),
             pads,
@@ -1704,6 +1729,7 @@ mod tests {
             mounting: MountingStyle::SurfaceMount,
             envelope_mm: [2.20, 2.00, 0.84],
             envelope_max_mm: Some([2.35, 2.15, 0.99]),
+            mid_mount_depth_mm: None,
             terminals: vec![
                 CustomTerminalSpec {
                     designation: "1".into(),
@@ -1794,6 +1820,7 @@ mod tests {
             mounting: MountingStyle::ThroughHole,
             envelope_mm: [6.0, 6.0, 4.3],
             envelope_max_mm: None,
+            mid_mount_depth_mm: None,
             terminals: vec![
                 CustomTerminalSpec {
                     designation: "1".into(),
@@ -1921,7 +1948,8 @@ mod tests {
             terminal: Some("TAB".into()),
             mechanical: false,
             exposed_thermal: true,
-            paste_windows: vec![
+            paste: None,
+            paste_windows: Some(vec![
                 PasteWindowSpec {
                     at: [-1.50, -2.00],
                     size: [3.20, 3.00],
@@ -1938,7 +1966,7 @@ mod tests {
                     at: [2.50, 2.20],
                     size: [2.80, 3.40],
                 },
-            ],
+            ]),
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
@@ -1953,6 +1981,7 @@ mod tests {
             mounting: MountingStyle::SurfaceMount,
             envelope_mm: [10.16, 9.20, 4.57],
             envelope_max_mm: Some([10.54, 9.65, 4.70]),
+            mid_mount_depth_mm: None,
             terminals,
             logical_terminals: vec![
                 LogicalTerminalSpec {
@@ -2106,7 +2135,8 @@ mod tests {
             terminal: Some("EP".into()),
             mechanical: false,
             exposed_thermal: true,
-            paste_windows: Vec::new(),
+            paste: None,
+            paste_windows: None,
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
@@ -2604,6 +2634,249 @@ mod tests {
         });
         let r_bad = session.respond(Caller::Operator, bad_keepout);
         assert_eq!(r_bad["ok"], false, "degenerate keepout polygon must be refused: {r_bad}");
+        Ok(())
+    }
+
+    #[test]
+    fn g1b_explicit_no_paste_and_empty_paste_windows_refusal_on_pads_and_custom_pads()
+    -> TestResult {
+        use crate::gate::Caller;
+
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        // Positive: paste: "none" produces PasteRule::None on both pads and custom_pads,
+        // and omitting both paste and paste_windows produces PasteRule::Inherit.
+        let good = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "No-Paste Test Pkg",
+                "designator_prefix": "U",
+                "provenance": "g1b test",
+                "mounting": "surface_mount",
+                "envelope_mm": [4.0, 4.0, 1.0],
+                "terminals": [
+                    {"designation": "1", "contact_mm": [-1.5, 0.0]},
+                    {"designation": "2", "contact_mm": [1.5, 0.0]},
+                    {"designation": "3", "contact_mm": [0.0, 1.5]},
+                    {"designation": "4", "contact_mm": [0.0, -1.5]}
+                ],
+                "pads": [
+                    {"number": "1", "at": [-1.5, 0.0], "size": [0.6, 0.8], "terminal": "1", "paste": "none"},
+                    {"number": "2", "at": [1.5, 0.0], "size": [0.6, 0.8], "terminal": "2"}
+                ],
+                "custom_pads": [
+                    {
+                        "number": "3",
+                        "at": [0.0, 1.5],
+                        "outline": [[-0.4, -0.3], [0.4, -0.3], [0.4, 0.3], [-0.4, 0.3]],
+                        "terminal": "3",
+                        "paste": "none"
+                    },
+                    {
+                        "number": "4",
+                        "at": [0.0, -1.5],
+                        "outline": [[-0.4, -0.3], [0.4, -0.3], [0.4, 0.3], [-0.4, 0.3]],
+                        "terminal": "4"
+                    }
+                ],
+                "dry_run": false,
+                "expected_revision": rev
+            }
+        });
+        let applied = session.respond(Caller::Operator, good);
+        assert_eq!(applied["ok"], true, "{applied}");
+        let fp_id = rev_id(&applied["result"], 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        let paste_of = |num: &str| {
+            fp.pads
+                .iter()
+                .find(|p| p.number == num)
+                .map(|p| p.paste.clone())
+        };
+        assert_eq!(paste_of("1"), Some(PasteRule::None));
+        assert_eq!(paste_of("2"), Some(PasteRule::Inherit));
+        assert_eq!(paste_of("3"), Some(PasteRule::None));
+        assert_eq!(paste_of("4"), Some(PasteRule::Inherit));
+
+        // Negative: paste_windows: [] is refused on BOTH pads and custom_pads (never silently Inherit).
+        let rev2 = session.engine().revision();
+        let empty_pad_pw = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Empty Pad Paste Windows",
+                "designator_prefix": "U",
+                "provenance": "g1b negative",
+                "mounting": "surface_mount",
+                "envelope_mm": [4.0, 4.0, 1.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "pads": [{"number": "1", "at": [0.0, 0.0], "size": [0.8, 0.8], "terminal": "1", "paste_windows": []}],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_pad = session.respond(Caller::Operator, empty_pad_pw);
+        assert_eq!(r_pad["ok"], false, "pads[].paste_windows: [] must be refused: {r_pad}");
+
+        let empty_custom_pw = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Empty Custom Pad Paste Windows",
+                "designator_prefix": "U",
+                "provenance": "g1b negative",
+                "mounting": "surface_mount",
+                "envelope_mm": [4.0, 4.0, 1.0],
+                "terminals": [{"designation": "1", "contact_mm": [0.0, 0.0]}],
+                "custom_pads": [{
+                    "number": "1",
+                    "at": [0.0, 0.0],
+                    "outline": [[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]],
+                    "terminal": "1",
+                    "paste_windows": []
+                }],
+                "dry_run": true,
+                "expected_revision": rev2
+            }
+        });
+        let r_custom = session.respond(Caller::Operator, empty_custom_pw);
+        assert_eq!(
+            r_custom["ok"], false,
+            "custom_pads[].paste_windows: [] must be refused (never silently PasteRule::Inherit): {r_custom}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g6a_and_g6b_rect_slot_and_mid_mount_depth_roundtrip_and_cross_check() -> TestResult {
+        use crate::gate::Caller;
+        use sparksmith_core::library::HoleShape;
+
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        // G6a: Bourns PEC11R style rectangular plated opening (1.8 x 2.6 mm) in custom package.
+        let pec11r = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Bourns PEC11R",
+                "designator_prefix": "SW",
+                "provenance": "Bourns PEC11R datasheet p. 2",
+                "mounting": "through_hole",
+                "envelope_mm": [12.5, 13.2, 6.5],
+                "terminals": [
+                    {"designation": "A", "contact_mm": [-2.5, -7.0]},
+                    {"designation": "C", "contact_mm": [0.0, -7.0]},
+                    {"designation": "B", "contact_mm": [2.5, -7.0]}
+                ],
+                "pads": [
+                    {"number": "A", "at": [-2.5, -7.0], "size": [1.8, 1.8], "shape": "circle", "drill": 1.0, "terminal": "A"},
+                    {"number": "C", "at": [0.0, -7.0], "size": [1.8, 1.8], "shape": "circle", "drill": 1.0, "terminal": "C"},
+                    {"number": "B", "at": [2.5, -7.0], "size": [1.8, 1.8], "shape": "circle", "drill": 1.0, "terminal": "B"}
+                ],
+                "slots": [
+                    {"number": "MP1", "at": [-5.6, 0.0], "slot": [1.8, 2.6], "land": [2.4, 3.2], "shape": "rect", "plated": true, "mechanical": true},
+                    {"number": "MP2", "at": [5.6, 0.0], "slot": [1.8, 2.6], "land": [2.4, 3.2], "shape": "rect", "plated": true, "mechanical": true}
+                ],
+                "dry_run": false,
+                "expected_revision": rev
+            }
+        });
+        let applied = session.respond(Caller::Operator, pec11r);
+        assert_eq!(applied["ok"], true, "{applied}");
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
+        let fp_id = rev_id(&applied["result"], 3)?;
+        let Definition::Footprint(fp) = &session.engine().drafts().get(fp_id).unwrap().definition
+        else {
+            return Err("expected footprint".into());
+        };
+        let mp1 = fp.pads.iter().find(|p| p.number == "MP1").ok_or("MP1")?;
+        assert!(matches!(mp1.shape, PadShape::Rect { .. }));
+        assert!(matches!(
+            mp1.hole.as_ref().map(|h| h.shape),
+            Some(HoleShape::Rect { .. })
+        ));
+
+        // G6b: Mid-mount USB-C package with mid_mount_depth_mm: 0.8 + matching 3D body passes,
+        // while mismatched mid_mount_depth between package and part file is refused!
+        let rev2 = session.engine().revision();
+        let usbc = json!({
+            "command": "library.create_custom_package",
+            "params": {
+                "name": "Mid-Mount USB-C",
+                "designator_prefix": "J",
+                "provenance": "USB-C mid-mount datasheet p. 3",
+                "mounting": "surface_mount",
+                "envelope_mm": [9.0, 7.5, 3.2],
+                "mid_mount_depth_mm": 0.8,
+                "terminals": [
+                    {"designation": "1", "contact_mm": [0.0, 3.75]}
+                ],
+                "pads": [
+                    {"number": "1", "at": [0.0, 3.75], "size": [0.4, 0.8], "terminal": "1"}
+                ],
+                "dry_run": false,
+                "expected_revision": rev2
+            }
+        });
+        let usbc_applied = session.respond(Caller::Operator, usbc);
+        assert_eq!(usbc_applied["ok"], true, "{usbc_applied}");
+        let pkg_id = rev_id(&usbc_applied["result"], 2)?;
+        let Definition::Package(pkg) = &session.engine().drafts().get(pkg_id).unwrap().definition
+        else {
+            return Err("expected package".into());
+        };
+        assert!((pkg.mid_mount_depth_mm() - 0.8).abs() < 1e-6);
+
+        // Matching mid_mount_depth_mm = 0.8 in author_part_file succeeds.
+        let body_ok = session.respond(
+            Caller::Operator,
+            json!({
+                "command": "library.author_part_file",
+                "params": {
+                    "package": pkg_id,
+                    "name": "Mid-Mount USB-C",
+                    "dry_run": true,
+                    "spec": {
+                        "title": "Mid-Mount USB-C",
+                        "mid_mount_depth_mm": 0.8,
+                        "operations": [
+                            {"op": "box", "name": "shell", "body_name": "shell", "corner": [-4.5, -3.75, -0.8], "length": 9.0, "width": 7.5, "height": 3.2, "material": "nickel-silver"},
+                            {"op": "box", "name": "lead1", "body_name": "lead1", "corner": [-0.2, 3.35, 0.0], "length": 0.4, "width": 0.8, "height": 0.15, "material": "gold"}
+                        ]
+                    }
+                }
+            }),
+        );
+        assert_eq!(body_ok["ok"], true, "{body_ok}");
+        assert_eq!(body_ok["result"]["ok"], true, "{body_ok}");
+
+        // Mismatched mid_mount_depth_mm = 1.2 vs package 0.8 is refused!
+        let body_mismatch = session.respond(
+            Caller::Operator,
+            json!({
+                "command": "library.author_part_file",
+                "params": {
+                    "package": pkg_id,
+                    "name": "Mid-Mount USB-C",
+                    "dry_run": true,
+                    "spec": {
+                        "title": "Mid-Mount USB-C",
+                        "mid_mount_depth_mm": 1.2,
+                        "operations": [
+                            {"op": "box", "name": "shell", "body_name": "shell", "corner": [-4.5, -3.75, -1.2], "length": 9.0, "width": 7.5, "height": 3.2, "material": "nickel-silver"},
+                            {"op": "box", "name": "lead1", "body_name": "lead1", "corner": [-0.2, 3.35, 0.0], "length": 0.4, "width": 0.8, "height": 0.15, "material": "gold"}
+                        ]
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            body_mismatch["ok"], false,
+            "mismatched mid_mount_depth between package and part file must be refused: {body_mismatch}"
+        );
         Ok(())
     }
 }

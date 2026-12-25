@@ -61,6 +61,7 @@ enum HoleChoice {
     None,
     Round,
     Slot,
+    Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,10 +472,12 @@ fn hole_rows(ui: &mut Ui, pad: &mut Pad) {
     }
     choices.push((HoleChoice::Round, "Round drill".to_owned()));
     choices.push((HoleChoice::Slot, "Slot".to_owned()));
+    choices.push((HoleChoice::Rect, "Rect opening".to_owned()));
     let current = match pad.hole.map(|h| h.shape) {
         None => HoleChoice::None,
         Some(HoleShape::Round { .. }) => HoleChoice::Round,
         Some(HoleShape::Slot { .. }) => HoleChoice::Slot,
+        Some(HoleShape::Rect { .. }) => HoleChoice::Rect,
     };
     let mut choice = current;
     if kit::choice_row(ui, "Hole", &mut choice, &choices) && choice != current {
@@ -489,6 +492,9 @@ fn hole_rows(ui: &mut Ui, pad: &mut Pad) {
             HoleChoice::Round => HoleShape::round_mm(short).ok(),
             HoleChoice::Slot => {
                 HoleShape::slot_mm(short, 0.5 * w.max(h), if w >= h { 0.0 } else { 90.0 }).ok()
+            }
+            HoleChoice::Rect => {
+                HoleShape::rect_mm(short, 0.5 * w.max(h), if w >= h { 0.0 } else { 90.0 }).ok()
             }
         };
         pad.hole = shape.map(|shape| Hole {
@@ -509,6 +515,11 @@ fn hole_rows(ui: &mut Ui, pad: &mut Pad) {
             nm_row(ui, "Diameter", diameter_nm, SIZE);
         }
         HoleShape::Slot {
+            width_nm,
+            length_nm,
+            angle_mdeg,
+        }
+        | HoleShape::Rect {
             width_nm,
             length_nm,
             angle_mdeg,

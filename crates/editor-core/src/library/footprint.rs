@@ -600,6 +600,13 @@ pub enum HoleShape {
         length_nm: Nm,
         angle_mdeg: Angle,
     },
+    /// A milled rectangular opening: `length_nm` along `angle_mdeg` and
+    /// `width_nm` perpendicular to it (pad frame).
+    Rect {
+        width_nm: Nm,
+        length_nm: Nm,
+        angle_mdeg: Angle,
+    },
 }
 
 impl HoleShape {
@@ -614,6 +621,16 @@ impl HoleShape {
     /// rounding crossing.
     pub fn slot_mm(width: f64, length: f64, angle_deg: f64) -> Result<Self> {
         Ok(Self::Slot {
+            width_nm: Nm::from_mm_f64_rounded(width)?,
+            length_nm: Nm::from_mm_f64_rounded(length)?,
+            angle_mdeg: Angle::from_degrees_f64_rounded(angle_deg)?,
+        })
+    }
+
+    /// A rectangular opening of `width` and `length` mm along `angle_deg`,
+    /// through the rounding crossing.
+    pub fn rect_mm(width: f64, length: f64, angle_deg: f64) -> Result<Self> {
+        Ok(Self::Rect {
             width_nm: Nm::from_mm_f64_rounded(width)?,
             length_nm: Nm::from_mm_f64_rounded(length)?,
             angle_mdeg: Angle::from_degrees_f64_rounded(angle_deg)?,
@@ -760,7 +777,9 @@ impl Pad {
         let hole = match self.hole {
             Some(mut hole) => {
                 hole.offset = turn_point(hole.offset)?;
-                if let HoleShape::Slot { angle_mdeg, .. } = &mut hole.shape {
+                if let HoleShape::Slot { angle_mdeg, .. } | HoleShape::Rect { angle_mdeg, .. } =
+                    &mut hole.shape
+                {
                     *angle_mdeg = Angle::normalized(
                         i64::from(angle_mdeg.rotated_by(removed).millidegrees())
                             % i64::from(crate::units::MILLIDEGREES_PER_TURN / 2),

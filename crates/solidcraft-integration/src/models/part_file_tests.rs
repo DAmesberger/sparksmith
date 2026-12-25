@@ -850,3 +850,96 @@ fn bushing_and_stake_retention_bodies_pass_seating_while_sunken_housing_names_of
     );
     Ok(())
 }
+
+#[test]
+fn g6b_mid_mount_depth_allows_straddling_body_and_refuses_buried_or_undeclared() -> Fallible {
+    let build_mid_mount = |z_min: f64, height: f64, depth_param: Option<&str>| -> Vec<u8> {
+        crate::ensure_engine_commands();
+        let mut s = Session::default();
+        s.execute("file.new", &json!({"name": "usbc_midmount"}))
+            .unwrap();
+        if let Some(expr) = depth_param {
+            let rows = json!([{
+                "name": "mid_mount_depth",
+                "expression": expr,
+                "unit": "mm",
+                "comment": "mid-mount depth below z = 0"
+            }]);
+            s.execute(
+                "parameters.import",
+                &json!({ "text": serde_json::to_string(&rows).unwrap() }),
+            )
+            .unwrap();
+        }
+        let made = s
+            .execute(
+                "solid.box",
+                &json!({
+                    "corner": [-4.5, -3.75, z_min],
+                    "length": 9.0,
+                    "width": 7.5,
+                    "height": height,
+                    "name": "shell_box",
+                    "body_name": "shell"
+                }),
+            )
+            .unwrap();
+        let body = made["created_bodies"][0].clone();
+        s.execute(
+            "appearance.assign",
+            &json!({"bodies": [body], "name": "nickel-silver", "color": "#b0b0b0", "opacity": 1.0}),
+        )
+        .unwrap();
+        solidcraft_engine::io::write_design(&s.doc).unwrap()
+    };
+
+    // 1. Mid-mount USB-C body at z = -0.800..+2.400 mm WITH mid_mount_depth = 0.8 mm passes!
+    let ok_bytes = build_mid_mount(-0.8, 3.2, Some("0.8 mm"));
+    let ok_part = evaluate(&ok_bytes, &PartValues::new())?;
+    assert!(
+        !ok_part.blocked(),
+        "mid-mount USB-C body at z = -0.8..+2.4 mm with mid_mount_depth = 0.8 must pass: {:?}",
+        ok_part.findings
+    );
+    assert!((ok_part.mid_mount_depth_mm() - 0.8).abs() < 1e-6);
+
+    // 2. Same body WITHOUT mid_mount_depth is still refused with part_file.seating!
+    let no_param = build_mid_mount(-0.8, 3.2, None);
+    let refused = evaluate(&no_param, &PartValues::new())?;
+    assert!(
+        refused
+            .findings
+            .iter()
+            .any(|f| f.code == "part_file.seating" && f.blocking),
+        "body at z = -0.8 mm without mid_mount_depth must be refused: {:?}",
+        refused.findings
+    );
+
+    // 3. Body completely buried below z = 0 (z = -0.800..-0.100 mm) WITH mid_mount_depth = 0.8 mm
+    //    is still refused because it does not extend above z = 0 or have terminations at z = 0!
+    let buried = build_mid_mount(-0.8, 0.7, Some("0.8 mm"));
+    let buried_eval = evaluate(&buried, &PartValues::new())?;
+    assert!(
+        buried_eval
+            .findings
+            .iter()
+            .any(|f| f.code == "part_file.seating" && f.blocking),
+        "completely buried body below z = 0 must be refused even with mid_mount_depth: {:?}",
+        buried_eval.findings
+    );
+
+    // 4. Out-of-range mid_mount_depth (< 0 or > 25 mm) is refused!
+    for bad_expr in ["-0.5 mm", "30 mm"] {
+        let bad = build_mid_mount(-0.8, 3.2, Some(bad_expr));
+        let bad_eval = evaluate(&bad, &PartValues::new())?;
+        assert!(
+            bad_eval
+                .findings
+                .iter()
+                .any(|f| f.code == "part_file.seating" && f.blocking),
+            "invalid mid_mount_depth {bad_expr} must be refused: {:?}",
+            bad_eval.findings
+        );
+    }
+    Ok(())
+}

@@ -80,6 +80,8 @@ pub use copper::{BoardCopper, CURVE_SLACK_MM, CopperChanges, CopperRing, ItemKey
 #[cfg(test)]
 pub(crate) use courtyard::limit_finding as courtyard_limit_finding;
 pub use courtyard::{PlacedCourtyard, placed_courtyards, placement_overlap_conflict};
+#[cfg(test)]
+pub(crate) use pad_hole::annular_ring;
 pub use pad_hole::{PadHoleIndex, items as pad_hole_items};
 pub use placed::{
     BoardDrawing, GraphicOwner, PlacedBridge, PlacedGraphic, PlacedHole, PlacedItem, PlacedKeepout,

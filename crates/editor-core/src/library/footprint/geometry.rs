@@ -337,6 +337,20 @@ impl HoleShape {
                         mirror: false,
                     })
             }
+            Self::Rect {
+                width_nm,
+                length_nm,
+                angle_mdeg,
+            } => {
+                let (width, length) = (width_nm.to_mm_f64(), length_nm.to_mm_f64());
+                Shape::rect([-length / 2.0, -width / 2.0], [length / 2.0, width / 2.0]).transformed(
+                    &Transform2 {
+                        translate: [0.0, 0.0],
+                        rotation_deg: angle_mdeg.to_degrees_f64(),
+                        mirror: false,
+                    },
+                )
+            }
         }
     }
 

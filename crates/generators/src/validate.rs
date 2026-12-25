@@ -305,6 +305,10 @@ fn footprint(
                     positive("slot size", size[0])?;
                     positive("slot size", size[1])?;
                 }
+                HoleShape::Rect { size, .. } => {
+                    positive("rect hole size", size[0])?;
+                    positive("rect hole size", size[1])?;
+                }
             }
             if let Some(offset) = &hole.offset {
                 point(offset)?;

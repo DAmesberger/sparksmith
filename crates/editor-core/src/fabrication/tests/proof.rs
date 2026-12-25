@@ -866,6 +866,18 @@ fn everything_the_files_hold_is_the_design() -> Fallible<()> {
                         near(at, h.from) && near(at, h.to),
                     crate::layout::physical::HoleFeature::Slot { from, to, .. } =>
                         near(from, h.from) && near(to, h.to) || near(from, h.to) && near(to, h.from),
+                    crate::layout::physical::HoleFeature::Rect {
+                        at,
+                        size,
+                        rotation_deg,
+                    } => {
+                        let (from, to, _) = crate::layout::physical::HoleFeature::rect_slot_endpoints(
+                            at,
+                            size,
+                            rotation_deg,
+                        );
+                        near(from, h.from) && near(to, h.to) || near(from, h.to) && near(to, h.from)
+                    }
                 }),
             "{h:?} is not drawn"
         );

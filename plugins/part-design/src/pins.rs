@@ -1530,8 +1530,8 @@ fn page_has_sign_token(page_text: &str, sign: char) -> bool {
     })
 }
 
-fn matches_shared_label_sign_parts(page_text: &str, base: &str, sign: char) -> bool {
-    if base.is_empty() || !page_has_sign_token(page_text, sign) {
+fn matches_shared_label_base(page_text: &str, base: &str) -> bool {
+    if base.is_empty() {
         return false;
     }
     if printed(page_text, base) {
@@ -1557,6 +1557,13 @@ fn matches_shared_label_sign_parts(page_text: &str, base: &str, sign: char) -> b
         return true;
     }
     false
+}
+
+fn matches_shared_label_sign_parts(page_text: &str, base: &str, sign: char) -> bool {
+    if base.is_empty() || !page_has_sign_token(page_text, sign) {
+        return false;
+    }
+    matches_shared_label_base(page_text, base)
 }
 
 /// Match a pin name carrying a trailing or leading `+` / `-` sign qualifier
@@ -2119,6 +2126,36 @@ fn row_has_unverified_overbar(state: &State, row: &Seen, page_text: &str) -> boo
     base_printed && !row_name_printed(state, row, page_text)
 }
 
+/// True when `row` carries a leading or trailing `+` / `-` sign qualifier
+/// (e.g. `Inputs 1 +`, `Inputs 2 +`, `INA+`, `VCC+`) whose stripped `base`
+/// (`base.len() >= 2`) IS printed in `page_text`, yet the sign token itself
+/// is absent from extracted text (drawn as vector artwork on the pinout).
+fn row_has_unverified_shared_sign(state: &State, row: &Seen, page_text: &str) -> bool {
+    if row.unnamed {
+        return false;
+    }
+    let trimmed = row.name.trim();
+    let mut base_printed = false;
+    if let Some(last) = trimmed.chars().next_back()
+        && matches!(last, '+' | '-' | '\u{2212}' | '\u{2013}')
+    {
+        let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
+        if base.len() >= 2 && matches_shared_label_base(page_text, base) {
+            base_printed = true;
+        }
+    }
+    if !base_printed
+        && let Some(first) = trimmed.chars().next()
+        && matches!(first, '+' | '-' | '\u{2212}' | '\u{2013}')
+    {
+        let base = trimmed[first.len_utf8()..].trim();
+        if base.len() >= 2 && matches_shared_label_base(page_text, base) {
+            base_printed = true;
+        }
+    }
+    base_printed && !row_name_printed(state, row, page_text)
+}
+
 fn row_is_unverified_overbar_on_text(
     state: &State,
     row: &Seen,
@@ -2138,16 +2175,101 @@ fn row_is_unverified_overbar_on_text(
             }))
 }
 
-/// True when at least one row in `state.chunk_rows` has an unverified overbar
-/// (`row_has_unverified_overbar`), and every other row passes normal name,
-/// type, and unnamed-on-table checks.
-fn only_unverified_overbars(state: &State, text: &str) -> bool {
+fn row_is_unverified_shared_sign_on_text(
+    state: &State,
+    row: &Seen,
+    pin_pages: &[u32],
+    pages: &BTreeMap<u32, String>,
+    raw_text: &str,
+) -> bool {
+    let page_text = pin_page_text_for_row(pin_pages, pages, raw_text, row);
+    row_has_unverified_shared_sign(state, row, page_text)
+        || (row.page.is_none()
+            && !pages.is_empty()
+            && pin_pages.len() > 1
+            && pin_pages.iter().any(|p| {
+                pages
+                    .get(p)
+                    .is_some_and(|t| row_has_unverified_shared_sign(state, row, t))
+            }))
+}
+
+fn row_is_unverified_visual_qualifier_on_text(
+    state: &State,
+    row: &Seen,
+    pin_pages: &[u32],
+    pages: &BTreeMap<u32, String>,
+    raw_text: &str,
+) -> bool {
+    row_is_unverified_overbar_on_text(state, row, pin_pages, pages, raw_text)
+        || row_is_unverified_shared_sign_on_text(state, row, pin_pages, pages, raw_text)
+}
+
+/// Returns `Some((has_overbar, has_shared_sign))` when at least one row in
+/// `state.chunk_rows` has an unverified overbar or unverified shared-label
+/// sign qualifier, and every other row passes normal name, type, and
+/// unnamed-on-table checks.
+fn only_unverified_visual_qualifiers(state: &State, text: &str) -> Option<(bool, bool)> {
+    if state.chunk_rows.is_empty() {
+        return None;
+    }
+    let pages = crate::rules::sections(text);
+    let pin_pages = state.pages.pin_page_list();
+    let mut saw_overbar = false;
+    let mut saw_shared_sign = false;
+    for row in &state.chunk_rows {
+        let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
+        if row.unnamed {
+            if page_names_terminal_number(page_text, &row.number, state.terminals) {
+                return None;
+            }
+            continue;
+        }
+        let type_ok = no_type(&row.code)
+            || printed(page_text, &row.code)
+            || (row.page.is_none()
+                && !pages.is_empty()
+                && pin_pages.len() > 1
+                && pin_pages
+                    .iter()
+                    .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
+        if !type_ok {
+            return None;
+        }
+        let name_ok = row_name_printed(state, row, page_text)
+            || two_terminal_evidence(state, row, page_text).is_some()
+            || (is_exposed_pad_row(row)
+                && find_exposed_pad_page(state, row, &pages, text).is_some())
+            || (row.page.is_none()
+                && !pages.is_empty()
+                && pin_pages.len() > 1
+                && pin_pages
+                    .iter()
+                    .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
+        if name_ok {
+            continue;
+        }
+        if row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text) {
+            saw_overbar = true;
+        } else if row_is_unverified_shared_sign_on_text(state, row, &pin_pages, &pages, text) {
+            saw_shared_sign = true;
+        } else {
+            return None;
+        }
+    }
+    (saw_overbar || saw_shared_sign).then_some((saw_overbar, saw_shared_sign))
+}
+
+/// True when at least one row in `state.chunk_rows` fails normal text check
+/// AND every such failing row carries an explicit `PinErratum`, while no
+/// `unnamed` row is contradicted by a structured pin table.
+fn only_erratum_unprinted_rows(state: &State, text: &str) -> bool {
     if state.chunk_rows.is_empty() {
         return false;
     }
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
-    let mut saw_unverified_overbar = false;
+    let mut saw_erratum_unprinted = false;
     for row in &state.chunk_rows {
         let page_text = pin_page_text_for_row(&pin_pages, &pages, text, row);
         if row.unnamed {
@@ -2164,9 +2286,6 @@ fn only_unverified_overbars(state: &State, text: &str) -> bool {
                 && pin_pages
                     .iter()
                     .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
-        if !type_ok {
-            return false;
-        }
         let name_ok = row_name_printed(state, row, page_text)
             || two_terminal_evidence(state, row, page_text).is_some()
             || (is_exposed_pad_row(row)
@@ -2177,25 +2296,25 @@ fn only_unverified_overbars(state: &State, text: &str) -> bool {
                 && pin_pages
                     .iter()
                     .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
-        if name_ok {
+        if name_ok && type_ok {
             continue;
         }
-        if row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text) {
-            saw_unverified_overbar = true;
+        if row.erratum.is_some() {
+            saw_erratum_unprinted = true;
         } else {
             return false;
         }
     }
-    saw_unverified_overbar
+    saw_erratum_unprinted
 }
 
-fn overbar_pages_to_render(state: &State, text: &str) -> Vec<u32> {
+fn visual_qualifier_pages_to_render(state: &State, text: &str) -> Vec<u32> {
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
     let mut cited: Vec<u32> = state
         .chunk_rows
         .iter()
-        .filter(|row| row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text))
+        .filter(|row| row_is_unverified_visual_qualifier_on_text(state, row, &pin_pages, &pages, text))
         .filter_map(|r| r.page)
         .filter(|p| pin_pages.is_empty() || pin_pages.contains(p))
         .collect();
@@ -2208,20 +2327,30 @@ fn overbar_pages_to_render(state: &State, text: &str) -> Vec<u32> {
     cited
 }
 
-fn accept_unverified_overbars(state: &mut State, text: &str) -> Vec<Request> {
+fn accept_unverified_visual_qualifiers(state: &mut State, text: &str) -> Vec<Request> {
     let pages = crate::rules::sections(text);
     let pin_pages = state.pages.pin_page_list();
-    let overbar_flags: Vec<bool> = state
+    let qualifier_flags: Vec<(bool, bool)> = state
         .chunk_rows
         .iter()
-        .map(|row| row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text))
+        .map(|row| {
+            let is_ov = row_is_unverified_overbar_on_text(state, row, &pin_pages, &pages, text);
+            let is_sign =
+                !is_ov && row_is_unverified_shared_sign_on_text(state, row, &pin_pages, &pages, text);
+            (is_ov, is_sign)
+        })
         .collect();
     let mut overbar_pins: Vec<String> = Vec::new();
-    for (row, is_ov) in state.chunk_rows.iter_mut().zip(overbar_flags) {
+    let mut sign_pins: Vec<String> = Vec::new();
+    for (row, (is_ov, is_sign)) in state.chunk_rows.iter_mut().zip(qualifier_flags) {
         if is_ov {
             row.overbar_unverified = true;
             row.text_verified = false;
             overbar_pins.push(format!("{} ({})", row.number, row.name));
+        } else if is_sign {
+            row.overbar_unverified = false;
+            row.text_verified = false;
+            sign_pins.push(format!("{} ({})", row.number, row.name));
         } else {
             row.overbar_unverified = false;
             row.text_verified = !row.unnamed;
@@ -2229,14 +2358,26 @@ fn accept_unverified_overbars(state: &mut State, text: &str) -> Vec<Request> {
     }
     state.pin_page_blind = false;
     state.pin_page_diagram = false;
-    state.flag(
-        "pin.overbar_unverified",
-        None,
-        format!(
-            "Overbar pin(s) {} have bare names in extracted text without explicit active-low wording; overbar requires visual confirmation.",
-            overbar_pins.join(", ")
-        ),
-    );
+    if !overbar_pins.is_empty() {
+        state.flag(
+            "pin.overbar_unverified",
+            None,
+            format!(
+                "Overbar pin(s) {} have bare names in extracted text without explicit active-low wording; overbar requires visual confirmation.",
+                overbar_pins.join(", ")
+            ),
+        );
+    }
+    if !sign_pins.is_empty() {
+        state.flag(
+            "pin.page_image",
+            None,
+            format!(
+                "Sign-qualified pin(s) {} have base names in extracted text without printed +/- tokens; confirmed from rendered page image (page_image; unverified visual reading requires person confirmation).",
+                sign_pins.join(", ")
+            ),
+        );
+    }
     check_errata_and_advance(state, text)
 }
 
@@ -2278,7 +2419,27 @@ fn is_unit_or_heading_word(tok: &str) -> bool {
             | "tested" | "valid" | "subject" | "unless"
             | "amps" | "amp" | "volts" | "volt" | "ohms" | "mohm" | "mohms"
             | "vac" | "vdc" | "watts" | "watt" | "nts" | "scale" | "dwg" | "rms"
+            | "position" | "positions" | "pos" | "plcs" | "uses" | "use" | "molded"
+            | "staked" | "each" | "qty" | "req" | "lead" | "leads" | "style" | "styles"
+            | "option" | "options" | "series" | "type" | "types" | "only" | "complementary"
     )
+}
+
+fn has_unbalanced_close_paren(line: &str) -> bool {
+    let mut depth: usize = 0;
+    for b in line.bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn starts_with_part_num_prefix(s: &str) -> bool {
@@ -2302,8 +2463,12 @@ fn looks_like_pin_ident(tok: &str) -> bool {
 
 fn parse_small_pin_num(tok: &str, max_pin: u32) -> Option<String> {
     // Do NOT strip trailing `.` so numbered prose lines (`1. See ...`, `2. The ...`)
-    // are never misread as pin-table rows.
-    let t = tok.trim_matches(|c: char| matches!(c, ':' | ',' | ';' | '(' | ')'));
+    // are never misread as pin-table rows, and only unwrap balanced `(...)` so list
+    // bullets (`1)`, `2)`) and unclosed leading `(` (`(6`, `(3`) are rejected.
+    let mut t = tok.trim_matches(|c: char| matches!(c, ':' | ',' | ';'));
+    while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        t = &t[1..t.len() - 1];
+    }
     if t.is_empty() || t.contains('.') {
         return None;
     }
@@ -2327,20 +2492,30 @@ fn parse_small_pin_num(tok: &str, max_pin: u32) -> Option<String> {
 
 fn is_title_case_word(tok: &str) -> bool {
     let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '.'));
-    let mut chars = clean.chars();
-    let Some(first) = chars.next() else {
+    let mut parts = clean.split('-');
+    let Some(first_part) = parts.next() else {
         return false;
     };
-    let rest: Vec<char> = chars.collect();
-    first.is_ascii_uppercase()
-        && !rest.is_empty()
-        && rest.iter().all(|c| c.is_ascii_lowercase())
+    let is_cap = |seg: &str| {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        let rest: Vec<char> = chars.collect();
+        first.is_ascii_uppercase()
+            && !rest.is_empty()
+            && rest.iter().all(|c| c.is_ascii_lowercase())
+    };
+    let is_low = |seg: &str| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_lowercase());
+    is_cap(first_part) && parts.all(|part| is_cap(part) || is_low(part))
 }
 
 fn is_lowercase_prose_word(tok: &str) -> bool {
     let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '.'));
     !clean.is_empty()
-        && clean.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '/'))
         && clean.chars().any(|c| c.is_ascii_lowercase())
 }
 
@@ -2409,9 +2584,12 @@ fn structured_pin_table_row_numbers(page_text: &str, terminal_count: u32) -> Vec
             continue;
         }
         if !is_prose_or_url_line(&toks, 0)
+            && !toks[0].starts_with('(')
+            && !toks[0].ends_with(':')
+            && !has_unbalanced_close_paren(line)
             && looks_like_pin_ident(toks[0])
             && let Some(num) = parse_small_pin_num(toks[1], max_pin)
-            && !toks.get(2).is_some_and(|w| w.eq_ignore_ascii_case("of"))
+            && !toks.get(2).is_some_and(|w| *w == "&" || w.eq_ignore_ascii_case("of"))
             && toks.get(2).is_none_or(|t| !is_unit_or_heading_word(t))
             && !ident_first.contains(&num)
         {
@@ -2692,6 +2870,7 @@ pub fn page_image_replied(
         state.pin_image_pages.clear();
         state.pin_images.clear();
         state.pin_page_image_read = false;
+        state.pin_page_image_forced = false;
         let prev = state.note.clone();
         return refused(
             state,
@@ -2706,7 +2885,12 @@ pub fn page_image_replied(
         return ask(state, "pin-page-image", Phase::PinText);
     }
     let note_low = state.note.to_ascii_lowercase();
-    if !note_low.contains("overbar") && !note_low.contains("exposed pad") {
+    if !state.pin_page_image_forced
+        && !note_low.contains("overbar")
+        && !note_low.contains("exposed pad")
+        && !note_low.contains("sign qualifier")
+        && !note_low.contains("erratum")
+    {
         state.note = format!(
             "The extracted text of {} lacks a usable printed pin table. Read every pin number, name, and type directly from the rendered page image(s).",
             state.pages.pin_pages_words()
@@ -2735,7 +2919,11 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
 
     let ep_only_missing = missing_only_exposed_pad(state, text);
     let lacks_table = page_lacks_usable_pin_table(state, text);
-    if (image_covers_chunk && lacks_table) || ((image_covers_chunk || image_covers_ep) && ep_only_missing) {
+    let erratum_unprinted = only_erratum_unprinted_rows(state, text);
+    if (image_covers_chunk
+        && (lacks_table || state.pin_page_image_forced || erratum_unprinted))
+        || ((image_covers_chunk || image_covers_ep) && ep_only_missing)
+    {
         if let Some(why) = footnote_refusal(state, text) {
             return refused(state, why);
         }
@@ -2743,7 +2931,7 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
             return refused(state, why);
         }
         // Record per-row text verification so rows that ARE printed in text
-        // stay `Settled` while drawing-only / EP rows stay `Unverified` / `page_image`.
+        // stay `Settled` while drawing-only / EP / erratum rows stay `Unverified` / `page_image`.
         let pages = crate::rules::sections(text);
         let pin_pages = state.pages.pin_page_list();
         let verified_flags: Vec<bool> = state
@@ -2757,8 +2945,21 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 let name_ok = row_name_printed(state, row, pt)
                     || two_terminal_evidence(state, row, pt).is_some()
                     || (is_exposed_pad_row(row)
-                        && find_exposed_pad_page(state, row, &pages, text).is_some());
-                let type_ok = no_type(&row.code) || printed(pt, &row.code);
+                        && find_exposed_pad_page(state, row, &pages, text).is_some())
+                    || (row.page.is_none()
+                        && !pages.is_empty()
+                        && pin_pages.len() > 1
+                        && pin_pages
+                            .iter()
+                            .any(|p| pages.get(p).is_some_and(|t| row_name_printed(state, row, t))));
+                let type_ok = no_type(&row.code)
+                    || printed(pt, &row.code)
+                    || (row.page.is_none()
+                        && !pages.is_empty()
+                        && pin_pages.len() > 1
+                        && pin_pages
+                            .iter()
+                            .any(|p| pages.get(p).is_some_and(|t| printed(t, &row.code))));
                 name_ok && type_ok
             })
             .collect();
@@ -2769,7 +2970,17 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
         state.pin_page_blind = false;
         state.pin_page_diagram = false;
         state.any_pin_page_image = true;
-        let flag_msg = if ep_only_missing && !lacks_table {
+        let flag_msg = if state.pin_page_image_forced {
+            format!(
+                "Pin names on {} were escalated via pages/revise to rendered page image reading (page_image; unverified visual reading requires person confirmation).",
+                state.pages.pin_pages_words()
+            )
+        } else if erratum_unprinted && !lacks_table {
+            format!(
+                "Erratum pin name(s) on {} were confirmed from rendered page image with verified erratum citation (page_image; unverified visual reading requires person confirmation).",
+                state.pages.pin_pages_words()
+            )
+        } else if ep_only_missing && !lacks_table {
             format!(
                 "Exposed pad on {} was confirmed from rendered package page image (page_image; unverified visual reading requires person confirmation).",
                 state.pages.pin_pages_words()
@@ -2784,12 +2995,14 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
         return check_errata_and_advance(state, text);
     }
 
-    let ob_pages = overbar_pages_to_render(state, text);
-    let image_covers_overbars = state.pin_page_image_read
+    let qual_pages = visual_qualifier_pages_to_render(state, text);
+    let image_covers_qualifiers = state.pin_page_image_read
         && !state.pin_images.is_empty()
-        && !ob_pages.is_empty()
-        && ob_pages.iter().all(|p| state.pin_image_pages.contains(p));
-    if (image_covers_chunk || image_covers_overbars) && only_unverified_overbars(state, text) {
+        && !qual_pages.is_empty()
+        && qual_pages.iter().all(|p| state.pin_image_pages.contains(p));
+    if (image_covers_chunk || image_covers_qualifiers)
+        && only_unverified_visual_qualifiers(state, text).is_some()
+    {
         if let Some(why) = footnote_refusal(state, text) {
             return refused(state, why);
         }
@@ -2797,7 +3010,7 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
             return refused(state, why);
         }
         state.any_pin_page_image = true;
-        return accept_unverified_overbars(state, text);
+        return accept_unverified_visual_qualifiers(state, text);
     }
 
     let check = not_on_page(state, text);
@@ -2830,7 +3043,9 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                 );
                 return check_errata_and_advance(state, text);
             }
-            if only_unverified_overbars(state, text) {
+            if let Some((has_overbar, has_shared_sign)) =
+                only_unverified_visual_qualifiers(state, text)
+            {
                 if let Some(fwhy) = footnote_refusal(state, text) {
                     return refused(state, fwhy);
                 }
@@ -2838,16 +3053,54 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                     return refused(state, dwhy);
                 }
                 if state.host_vision {
-                    state.pin_image_pages = ob_pages;
+                    state.pin_image_pages = qual_pages;
                     state.pin_images.clear();
                     state.pin_page_image_read = false;
-                    state.note = format!(
-                        "The extracted text of {} prints bare pin names without overbar characters. Confirm visually from the rendered page image(s) whether each overbarred pin actually has a printed overbar, and return the rows.",
-                        state.pages.pin_pages_words()
-                    );
+                    state.note = match (has_overbar, has_shared_sign) {
+                        (true, false) => format!(
+                            "The extracted text of {} prints bare pin names without overbar characters. Confirm visually from the rendered page image(s) whether each overbarred pin actually has a printed overbar, and return the rows.",
+                            state.pages.pin_pages_words()
+                        ),
+                        (false, true) => format!(
+                            "The extracted text of {} prints base pin names without +/- sign qualifier characters. Confirm visually from the rendered page image(s) whether each +/- pin sign qualifier is printed on the pinout, and return the rows.",
+                            state.pages.pin_pages_words()
+                        ),
+                        _ => format!(
+                            "The extracted text of {} prints bare pin names without overbar or +/- sign qualifier characters. Confirm visually from the rendered page image(s) each overbar and +/- sign qualifier, and return the rows.",
+                            state.pages.pin_pages_words()
+                        ),
+                    };
                     return ask(state, "pin-page-image", Phase::PinText);
                 }
-                return accept_unverified_overbars(state, text);
+                if !has_shared_sign {
+                    return accept_unverified_visual_qualifiers(state, text);
+                }
+            }
+            if erratum_unprinted && state.host_vision {
+                if let Some(fwhy) = footnote_refusal(state, text) {
+                    return refused(state, fwhy);
+                }
+                if let Some(dwhy) = duplicate_pin_refusal(state, text) {
+                    return refused(state, dwhy);
+                }
+                let pages = crate::rules::sections(text);
+                return match verify_errata_on_pages(state, &pages, text) {
+                    Ok(pending) if !pending.is_empty() => {
+                        ask(state, "pin-erratum-image-cite", Phase::PinCite)
+                    }
+                    Ok(_) => {
+                        state.pin_image_pages = needed_pages;
+                        state.pin_images.clear();
+                        state.pin_page_image_read = false;
+                        state.note = format!(
+                            "Verified erratum citation for {} of {}; confirm the erratum pin name(s) visually from the rendered page image(s) and return the rows.",
+                            state.pages.pin_pages_words(),
+                            state.pages.document
+                        );
+                        ask(state, "pin-page-image", Phase::PinText)
+                    }
+                    Err(ewhy) => refused(state, ewhy),
+                };
             }
             if (lacks_table || (!allow_ep_fallback && ep_only_missing)) && state.host_vision {
                 state.note = why;
@@ -2924,11 +3177,12 @@ pub(crate) fn check_errata_and_advance(state: &mut State, text: &str) -> Vec<Req
     }
 }
 
-/// Handle `pin-erratum-cite` reply.
+/// Handle `pin-erratum-cite` / `pin-erratum-image-cite` reply.
 pub fn erratum_cite_replied(
     state: &mut State,
     text: &str,
     refusal: Option<&sparksmith_generator_sdk::step::wire::Refusal>,
+    needs_page_image: bool,
 ) -> Vec<Request> {
     if let Some(refusal) = refusal {
         return refused(
@@ -2937,6 +3191,17 @@ pub fn erratum_cite_replied(
         );
     }
     match verify_errata_fetched(state, text) {
+        Ok(()) if needs_page_image => {
+            state.pin_image_pages = pages_to_render_for_chunk(state);
+            state.pin_images.clear();
+            state.pin_page_image_read = false;
+            state.note = format!(
+                "Verified erratum citation for {} of {}; confirm the erratum pin name(s) visually from the rendered page image(s) and return the rows.",
+                state.pages.pin_pages_words(),
+                state.pages.document
+            );
+            ask(state, "pin-page-image", Phase::PinText)
+        }
         Ok(()) => crate::advance_after_pin_cite(state),
         Err(why) => refused(state, why),
     }
@@ -3929,12 +4194,20 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             "model",
         )
     } else if row.overbar_unverified {
-        (
-            vec![verified(
-                "overbar-on-page",
+        let mut checks = vec![verified(
+            "overbar-on-page",
+            false,
+            "bare name printed in text; overbar requires visual confirmation",
+        )];
+        if state.pin_page_image_read {
+            checks.push(verified(
+                "page_image",
                 false,
-                "bare name printed in text; overbar requires visual confirmation",
-            )],
+                "read_from_page_image; unverified visual reading requires confirmation",
+            ));
+        }
+        (
+            checks,
             Confidence::Low,
             Status::Unverified,
             if state.pin_page_image_read {
@@ -4311,6 +4584,50 @@ fn normalize_role(role: &Role) -> Role {
             .map(ToString::to_string),
         required_when_used: role.required_when_used,
     }
+}
+
+/// True when `text` names more than one pin number, matching the expansion
+/// rules of `assist::expand_numbers`: splits on `,` / `;` and expands `~` or
+/// `<alpha><digits>-<alpha><digits>` ranges with identical alpha prefix
+/// (`"1, 5, 6"`, `"1-3"`, `"1~4"`, `"A1-A4"`), while single hyphenated
+/// designations like `"EP-1"`, `"NC-1"`, `"TAB-A"` have length 1.
+fn is_grouped_pin_number(text: &str) -> bool {
+    fn split(token: &str) -> Option<(&str, u32)> {
+        let at = token.find(|c: char| c.is_ascii_digit())?;
+        let (letters, digits) = token.split_at(at);
+        if letters.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((letters, digits.parse().ok()?))
+    }
+    let mut count: usize = 0;
+    for token in text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let ranged = token.split_once('~').or_else(|| {
+            token
+                .split_once('-')
+                .filter(|(a, b)| split(a.trim()).is_some() && split(b.trim()).is_some())
+        });
+        if let Some((a, b)) = ranged {
+            if let (Some((la, from)), Some((lb, to))) = (split(a.trim()), split(b.trim()))
+                && la == lb
+                && to >= from
+            {
+                count = count.saturating_add(usize::try_from(to - from + 1).unwrap_or(usize::MAX));
+            } else {
+                count = count.saturating_add(1);
+            }
+        } else {
+            count = count.saturating_add(1);
+        }
+        if count > 1 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Merge two definitions of the same `(peripheral, role)` within a chunk,
@@ -4795,6 +5112,12 @@ fn chunk_edit(
                 }
             }
         };
+        if class != "electrical" && is_grouped_pin_number(&number) {
+            return Err(format!(
+                "Pin {number} ({}): {class} pins must not be grouped on one row because grouping declares them electrically tied; emit one separate row per pin number.",
+                row.name.trim()
+            ));
+        }
         if row.unnamed && class == "electrical" && functions.is_empty() {
             functions.push(Function {
                 label: number.clone(),
@@ -5151,7 +5474,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 &[],
             )
         }
-        "pin-erratum-cite" => {
+        "pin-erratum-cite" | "pin-erratum-image-cite" => {
             let pages = erratum_pages_to_read(state)
                 .into_iter()
                 .map(|p| p.to_string())
@@ -5472,34 +5795,44 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 &["/text"],
             )
         }
-        "pages-revise" => Request::Decide {
-            id,
-            decision: crate::Decision {
-                id: "pages/revise".into(),
-                kind: crate::KIND_PAGES.into(),
-                question: cut(format!(
-                    "Pin table on {} of {} failed ({}). Revise page range or give up?",
-                    state.pages.pin_pages_words(),
-                    state.pages.document,
-                    crate::cut_to(&state.note, 96)
-                )),
-                candidates: vec![
-                    Candidate {
-                        value: "give_up".into(),
-                        title: "Leave the pins unread".into(),
-                        evidence: Vec::new(),
-                    },
-                    Candidate {
-                        value: "revise_pages".into(),
-                        title: "Revise pin-table pages (reply with \"18-20\" or fields pin_table/pin_table_last)".into(),
-                        evidence: Vec::new(),
-                    },
-                ],
-                answer: None,
-                status: Status::Person,
-            },
-            recommended: String::new(),
-        },
+        "pages-revise" => {
+            let mut candidates = vec![
+                Candidate {
+                    value: "give_up".into(),
+                    title: "Leave the pins unread".into(),
+                    evidence: Vec::new(),
+                },
+                Candidate {
+                    value: "revise_pages".into(),
+                    title: "Revise pin-table pages (reply with \"18-20\" or fields pin_table/pin_table_last)".into(),
+                    evidence: Vec::new(),
+                },
+            ];
+            if state.host_vision {
+                candidates.push(Candidate {
+                    value: "page_image".into(),
+                    title: "Read pin names from rendered page image (stored as unverified; requires visual confirmation)".into(),
+                    evidence: Vec::new(),
+                });
+            }
+            Request::Decide {
+                id,
+                decision: crate::Decision {
+                    id: "pages/revise".into(),
+                    kind: crate::KIND_PAGES.into(),
+                    question: cut(format!(
+                        "Pin table on {} of {} failed ({}). Revise page range or give up?",
+                        state.pages.pin_pages_words(),
+                        state.pages.document,
+                        crate::cut_to(&state.note, 96)
+                    )),
+                    candidates,
+                    answer: None,
+                    status: Status::Person,
+                },
+                recommended: String::new(),
+            }
+        }
         "pin-edit" => call(
             "assist.pinout_edit",
             state.pin_edit.clone(),
@@ -5671,6 +6004,7 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.pin_images.clear();
     state.pin_image_pages.clear();
     state.pin_page_image_read = false;
+    state.pin_page_image_forced = false;
     state.committed_pins.clear();
     // The pins are held to the made package's own count; the one read off
     // the pages (none for a module, or a wrong one) is kept to say so.
@@ -10495,6 +10829,401 @@ DWG 2
         assert!(matches_name_before_paren("55  PB3(JTDO/TRACES\nWO)  I/O", "PB3"));
         assert!(!matches_name_before_paren("55  PB3(JTDO/TRACES\n\nWO)  I/O", "PB3"));
         assert!(!matches_name_before_paren("55  PB3(JTDO\nTRACE\nSWO)  I/O", "PB3"));
+        Ok(())
+    }
+
+    #[test]
+    fn g1a_refuses_grouped_nc_and_reserved_rows_allows_single_hyphenated_and_electrical()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut st = crate::tests::started("Maxim MAX30102")?;
+        st.code = "OLGA-14".into();
+        st.terminals = 14;
+        st.pages.document = "max30102.pdf".into();
+        st.pages.pin_table = 12;
+
+        // 1. 0411 MAX30102 grouped reserved N.C. row MUST be refused.
+        let grouped_reserved = r#"{
+            "peripherals": [],
+            "pins": [
+                {"number":"1, 5, 6, 7, 8, 14","name":"N.C.","class":"reserved","functions":[]}
+            ]
+        }"#;
+        let Err(err) = edit_params(&st, grouped_reserved) else {
+            return Err("grouped reserved N.C. row must be refused".into());
+        };
+        assert!(
+            err.contains("reserved") && err.contains("must not be grouped"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Range forms on device_nc / reserved (`1-3`, `1~4`, `A1-A4`, implicit NC `5, 6`) MUST be refused.
+        for bad_json in [
+            r#"{"peripherals":[],"pins":[{"number":"1-3","name":"NC","class":"device_nc","functions":[]}]}"#,
+            r#"{"peripherals":[],"pins":[{"number":"1~4","name":"NC","class":"device_nc","functions":[]}]}"#,
+            r#"{"peripherals":[],"pins":[{"number":"A1-A4","name":"DNC","class":"reserved","functions":[]}]}"#,
+            r#"{"peripherals":[],"pins":[{"number":"5, 6","name":"NC","functions":[]}]}"#,
+        ] {
+            assert!(
+                edit_params(&st, bad_json).is_err(),
+                "grouped non-electrical pin row must be refused: {bad_json}"
+            );
+        }
+
+        // 3. Single hyphenated designations (`NC-1`, `EP-1`, `TAB-A`) on device_nc/reserved MUST pass.
+        let single_hyphen = r#"{
+            "peripherals": [],
+            "pins": [
+                {"number":"NC-1","name":"NC","class":"device_nc","functions":[]},
+                {"number":"EP-1","name":"N.C.","class":"reserved","functions":[]},
+                {"number":"TAB-A","name":"NC","class":"device_nc","functions":[]}
+            ]
+        }"#;
+        let ok = edit_params(&st, single_hyphen)?;
+        assert_eq!(ok.seen.len(), 3);
+
+        // 4. Grouped electrical row (`"1, 2"` GND) MUST still pass.
+        let grouped_elec = r#"{
+            "peripherals": [],
+            "pins": [
+                {"number":"1, 2","name":"GND","class":"electrical","functions":[{"label":"GND","direction":"power_input","signal":"power"}]}
+            ]
+        }"#;
+        let ok_elec = edit_params(&st, grouped_elec)?;
+        assert_eq!(ok_elec.seen.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn g5b_hardens_structured_pin_table_for_1640_and_2507_keeps_real_tables() {
+        // 1640 p.1 / p.2 mechanical/CAD callout lines must NOT be misclassified as pin rows.
+        let page_1640 = "\
+USES 1 EHA-02 & 1 FTSH-EJ)
+(POSITION 13, 17, 20 & 25 AVAILABLE WITH
+(6 POSITION MINIMUM FOR EJECTOR SHROUD)
+(MOLDED: 3 POS MIN; STAKED: 6 POS MIN)
+(3 PLCS TYP)
+(2 REQ PER ASSEMBLY)
+";
+        assert!(
+            structured_pin_table_row_numbers(page_1640, 25).is_empty(),
+            "1640 mechanical callout lines must return empty: {:?}",
+            structured_pin_table_row_numbers(page_1640, 25)
+        );
+
+        // 2507 p.1 numbered feature/prose bullets must NOT be misclassified as pin rows.
+        let page_2507 = "\
+Features
+1) Built-In Biasing Resistors Enable the Configuration of an Inverter Circuit
+2) Built-in bias resistors enable easy circuit design
+3) Only the on/off conditions need to be set for operation
+";
+        assert!(
+            structured_pin_table_row_numbers(page_2507, 3).is_empty(),
+            "2507 numbered feature bullets must return empty: {:?}",
+            structured_pin_table_row_numbers(page_2507, 3)
+        );
+
+        // Existing positive pin-table layouts must stay intact.
+        assert_eq!(structured_pin_table_row_numbers("1 SIGA\n2 SIGB\n", 4), vec!["1", "2"]);
+        assert_eq!(
+            structured_pin_table_row_numbers("1 VDD P Supply\n2 GND P Ground\n", 4),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            structured_pin_table_row_numbers("GND 1, 2, 3\nVCC 4, 5, 6\n", 8),
+            vec!["1", "4"]
+        );
+        assert_eq!(
+            structured_pin_table_row_numbers("1OE 1 I\n2OE 19 I\n", 20),
+            vec!["1", "19"]
+        );
+    }
+
+    #[test]
+    fn g5a_unverified_shared_label_sign_triggers_page_image_and_keeps_text_rows_settled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2925 LM833DR2G: page text prints `Output 1`, `Inputs 1`, `VEE`, `Inputs 2`, `Output 2`, `VCC`,
+        // while `+`/`-` polarity markers are vector artwork missing from extracted text.
+        let lm833_page = "=== page 2 ===\nPin Connections\n1 Output 1\n2 Inputs 1\n3 Inputs 1\n4 VEE\n5 Inputs 2\n6 Inputs 2\n7 Output 2\n8 VCC\n";
+        let make_rows = || {
+            vec![
+                Seen { number: "1".into(), name: "Output 1".into(), directions: vec!["output".into()], page: Some(2), ..Default::default() },
+                Seen { number: "2".into(), name: "Inputs 1 -".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
+                Seen { number: "3".into(), name: "Inputs 1 +".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
+                Seen { number: "4".into(), name: "VEE".into(), directions: vec!["power_input".into()], page: Some(2), ..Default::default() },
+                Seen { number: "5".into(), name: "Inputs 2 +".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
+                Seen { number: "6".into(), name: "Inputs 2 -".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
+                Seen { number: "7".into(), name: "Output 2".into(), directions: vec!["output".into()], page: Some(2), ..Default::default() },
+                Seen { number: "8".into(), name: "VCC".into(), directions: vec!["power_input".into()], page: Some(2), ..Default::default() },
+            ]
+        };
+
+        // 1. `not_on_page` stays STRICT (must NOT be weakened).
+        let mut st = crate::tests::started("onsemi LM833DR2G")?;
+        st.host_vision = true;
+        st.terminals = 8;
+        st.pages.document = "lm833.pdf".into();
+        st.pages.pin_table = 2;
+        st.chunk_rows = make_rows();
+        assert!(
+            not_on_page(&st, lm833_page).is_some(),
+            "not_on_page must stay strict when +/- tokens are absent from text"
+        );
+
+        // 2. Inside `handle_cite` with `host_vision = true`, requests `pin-page-image` for ONLY page 2.
+        let reqs1 = handle_cite(&mut st, lm833_page, true);
+        assert!(
+            reqs1.iter().any(|r| matches!(r, Request::Call { entry, params, .. } if entry == "assist.document_page" && params.contains("\"page\":2"))),
+            "vision host must request pin-page-image for unverified shared-label signs: {reqs1:?}"
+        );
+        assert_eq!(st.pin_image_pages, vec![2]);
+
+        let reqs2 = page_image_replied(&mut st, "blob:lm833_p2".into(), None);
+        assert!(reqs2.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")));
+        assert!(
+            st.note.to_ascii_lowercase().contains("sign qualifier"),
+            "page_image_replied must preserve sign-qualifier note: {}",
+            st.note
+        );
+
+        st.pin_page_image_read = true;
+        let reqs3 = handle_cite(&mut st, lm833_page, true);
+        let decs: Vec<_> = reqs3
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .collect();
+        for settled_id in ["pin/1", "pin/4", "pin/7", "pin/8"] {
+            let d = decs.iter().find(|d| d.id == settled_id).ok_or(settled_id)?;
+            assert_eq!(d.status, Status::Settled, "{settled_id} must stay Settled");
+            assert_eq!(d.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
+        }
+        for unverified_id in ["pin/2", "pin/3", "pin/5", "pin/6"] {
+            let d = decs.iter().find(|d| d.id == unverified_id).ok_or(unverified_id)?;
+            assert_eq!(d.status, Status::Unverified, "{unverified_id} must be Unverified");
+            assert!(d.answer.as_ref().is_some_and(|a| {
+                a.by == "page_image"
+                    && a.confidence == Confidence::Low
+                    && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
+            }));
+        }
+        assert!(st.review_notes.iter().any(|n| n.code == "pin.page_image"));
+
+        // 3. Negative control: non-vision host MUST strictly refuse shared-label sign without +/- on page.
+        let mut st_nv = crate::tests::started("onsemi LM833DR2G")?;
+        st_nv.host_vision = false;
+        st_nv.attempts_pins = 3;
+        st_nv.chunk_attempt = 1;
+        st_nv.terminals = 8;
+        st_nv.pages.pin_table = 2;
+        st_nv.chunk_rows = make_rows();
+        let reqs_nv = handle_cite(&mut st_nv, lm833_page, true);
+        assert!(
+            reqs_nv.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            "non-vision host must refuse unverified +/- signs: {reqs_nv:?}"
+        );
+
+        // 4. Negative control: unprinted channel `Inputs 3 +` MUST be strictly refused even with vision.
+        let mut st_bad = crate::tests::started("onsemi LM833DR2G")?;
+        st_bad.host_vision = true;
+        st_bad.attempts_pins = 3;
+        st_bad.chunk_attempt = 1;
+        st_bad.terminals = 8;
+        st_bad.pages.pin_table = 2;
+        st_bad.chunk_rows = vec![
+            Seen { number: "1".into(), name: "Output 1".into(), page: Some(2), ..Default::default() },
+            Seen { number: "3".into(), name: "Inputs 3 +".into(), page: Some(2), ..Default::default() },
+        ];
+        let reqs_bad = handle_cite(&mut st_bad, lm833_page, true);
+        assert!(
+            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            "unprinted base channel Inputs 3 + must be strictly refused: {reqs_bad:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g5b_verified_erratum_name_row_enters_page_image_and_refuses_fabricated_quote()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_generator_sdk::step::wire::Event;
+
+        let mut st = crate::tests::started("TI SN74HCT574DWR")?;
+        st.host_vision = true;
+        st.code = "SOIC-20".into();
+        st.terminals = 4;
+        st.attempts_pins = 3;
+        st.chunk_attempt = 1;
+        st.pages.document = "sn74hct574.pdf".into();
+        st.pages.pin_table = 4;
+        st.pin_text = "blob:p4_text".into();
+        st.sheets = vec![crate::Sheet { title: "sn74hct574.pdf".into(), pages: 24 }];
+        st.chunk_rows = vec![
+            Seen { number: "1".into(), name: "OE".into(), code: "I".into(), labels: vec!["OE".into()], directions: vec!["input".into()], page: Some(4), ..Default::default() },
+            Seen {
+                number: "2".into(),
+                name: "1D".into(),
+                code: "I".into(),
+                labels: vec!["1D".into()],
+                directions: vec!["input".into()],
+                page: Some(4),
+                erratum: Some(PinErratum {
+                    reason: "Page 4 table garbles 1D; page 3 pinout diagram labels pin 2 as 1D".into(),
+                    support_page: 3,
+                    quote: "1D data input".into(),
+                }),
+                ..Default::default()
+            },
+            Seen { number: "3".into(), name: "GND".into(), code: "P".into(), labels: vec!["GND".into()], directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
+            Seen { number: "4".into(), name: "VCC".into(), code: "P".into(), labels: vec!["VCC".into()], directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
+        ];
+        st.open.clear();
+
+        // Page 4 prints a normal structured table for OE, GND, VCC, but misprints pin 2 as `D_ERR`.
+        let p4_text = "=== page 4 ===\nPin  Name   Type  Description\n1    OE     I     Output enable\n2    D_ERR  I     Garbled input\n3    GND    P     Ground\n4    VCC    P     Supply\n";
+        let cite_entry = crate::open(&mut st, "pin-cite", 0);
+        let (st_pending, reqs) = crate::step(
+            Some(st),
+            Event::Reply {
+                id: cite_entry.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", p4_text.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let err_cite_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("erratum name row must fetch support_page 3 first: {reqs:?}"))?;
+
+        // Negative control: fabricated erratum quote on page 3 MUST be refused and NEVER call assist.document_page!
+        let (_st_bad, reqs_bad) = crate::step(
+            Some(st_pending.clone()),
+            Event::Reply {
+                id: err_cite_id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", "=== page 3 ===\nPackage overview only\n".into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            !reqs_bad.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "fabricated erratum quote must NEVER trigger assist.document_page: {reqs_bad:?}"
+        );
+        assert!(
+            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            "fabricated erratum quote must be refused back to pin-table: {reqs_bad:?}"
+        );
+
+        // Positive path: verified erratum quote on page 3 -> triggers `assist.document_page` on page 4!
+        let (st_img, reqs_img) = crate::step(
+            Some(st_pending),
+            Event::Reply {
+                id: err_cite_id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let img_id = reqs_img
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_page" && params.contains("\"page\":4") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("verified erratum must trigger assist.document_page on pin table page 4: {reqs_img:?}"))?;
+
+        let (mut st_after_img, reqs_model) = crate::step(
+            Some(st_img),
+            Event::Reply {
+                id: img_id,
+                handle: "blob:p4_img".into(),
+                view: "{}".into(),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            reqs_model.iter().any(|r| matches!(r, Request::Model { prompt, context, .. } if prompt == "pin-table" && context.iter().any(|c| c == "blob:p4_img"))),
+            "must re-ask pin-table with rendered page 4 image: {reqs_model:?}"
+        );
+        assert!(st_after_img.note.to_ascii_lowercase().contains("erratum"));
+
+        // After image read, `pin-cite` verifies erratum again, keeps text rows Settled, and marks
+        // erratum row Unverified with BOTH `page_image: false` and `erratum_override: true`!
+        st_after_img.pin_page_image_read = true;
+        st_after_img.open.clear();
+        let cite2 = crate::open(&mut st_after_img, "pin-cite", 0);
+        let (st_cite2, reqs_cite2) = crate::step(
+            Some(st_after_img),
+            Event::Reply {
+                id: cite2.id,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", p4_text.into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let err_cite2 = reqs_cite2
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected erratum support page verification before advancing: {reqs_cite2:?}"))?;
+        let (_st_done, reqs_done) = crate::step(
+            Some(st_cite2),
+            Event::Reply {
+                id: err_cite2,
+                handle: String::new(),
+                view: crate::text_map(&[("/text", "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into())]),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        let decs: Vec<_> = reqs_done
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .collect();
+        let d_oe = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
+        let d_1d = decs.iter().find(|d| d.id == "pin/2").ok_or("missing pin/2")?;
+        assert_eq!(d_oe.status, Status::Settled);
+        assert_eq!(d_oe.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
+        assert_eq!(d_1d.status, Status::Unverified);
+        assert!(d_1d.answer.as_ref().is_some_and(|a| {
+            a.by == "page_image"
+                && a.confidence == Confidence::Low
+                && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
+                && a.verified.iter().any(|v| v.by == "erratum_override" && v.ok)
+        }));
         Ok(())
     }
 }

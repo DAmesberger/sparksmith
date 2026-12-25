@@ -158,6 +158,23 @@ fn same_hole(a: HoleFeature, b: HoleFeature) -> bool {
                 width: v,
             },
         ) => w == v && ((near(a, c) && near(b, d)) || (near(a, d) && near(b, c))),
+        (
+            HoleFeature::Rect {
+                at: a,
+                size: sa,
+                rotation_deg: ra,
+            },
+            HoleFeature::Rect {
+                at: b,
+                size: sb,
+                rotation_deg: rb,
+            },
+        ) => {
+            near(a, b)
+                && (sa[0] - sb[0]).abs() < 1e-6
+                && (sa[1] - sb[1]).abs() < 1e-6
+                && ((ra - rb).rem_euclid(180.0)).min((rb - ra).rem_euclid(180.0)) < 1e-4
+        }
         _ => false,
     }
 }

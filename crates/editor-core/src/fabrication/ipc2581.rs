@@ -1230,6 +1230,18 @@ fn write_drill_layer(
                     fmt_mm(to[1]),
                 );
             }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let corners = HoleFeature::rect_corners(at, size, rotation_deg);
+                xml.push_str("            <Features>\n");
+                xml.push_str("              <Contour>\n");
+                write_polygon_ring(xml, "                ", "Polygon", &corners);
+                xml.push_str("              </Contour>\n");
+                xml.push_str("            </Features>\n");
+            }
         }
     }
     xml.push_str("          </Set>\n");

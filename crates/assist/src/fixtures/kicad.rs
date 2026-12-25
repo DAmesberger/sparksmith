@@ -227,7 +227,7 @@ pub fn part_sheet_with(path: &Path, number: &str, pin4: &str) -> Result<()> {
                 "PIN 1 IN PIN 2 GND PIN 3 EN ",
             ),
             &words(
-                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM SPAN 3.3 MM",
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(

@@ -173,6 +173,14 @@ fn abi_pad(pad: &Pad, key: String, terminal: String) -> Result<v1::Pad, String> 
                 size: [length_nm.get(), width_nm.get()],
                 rot_mdeg: Some(i64::from(angle_mdeg.millidegrees())),
             },
+            HoleShape::Rect {
+                width_nm,
+                length_nm,
+                angle_mdeg,
+            } => v1::HoleShape::Rect {
+                size: [length_nm.get(), width_nm.get()],
+                rot_mdeg: Some(i64::from(angle_mdeg.millidegrees())),
+            },
         },
         plated: hole.plated,
         offset: (hole.offset != PointNm::ORIGIN).then(|| point(hole.offset)),

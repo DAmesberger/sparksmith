@@ -444,27 +444,30 @@ fn the_ap2112k_3v3_is_its_datasheets_part() -> Result<(), Vec<Problem>> {
     Ok(())
 }
 
-/// The bend's room may equal the lead thickness: a SOT-23 drawing of body
-/// 1.6, span 2.8, foot 0.45 and lead 0.15 leaves (2.8 − 1.6) / 2 − 0.45 =
-/// 0.15 mm, a bend of zero inner radius, and is made. A nanometre less
-/// room is still refused, on the span.
+/// The bend's room must exceed half the lead thickness per side: TI's DBV
+/// SOT-23-6 midpoints (body 1.60, span 2.80, foot 0.45, lead 0.16) leave
+/// 0.15 mm per side (> 0.08 mm) and are made; at lead 0.15 mm, 0.075001 mm
+/// per side is made while 0.075 mm (= t / 2) is refused on `span`.
 #[test]
-fn a_bend_room_equal_to_the_lead_thickness_is_made_and_less_is_refused() {
-    let sot = |foot_length: i64| {
+fn a_bend_room_above_half_lead_thickness_is_made_and_less_is_refused() {
+    let sot = |foot_length: i64, lead_thickness: i64| {
         let mut params = preset("tabbed-sot-23-6");
         params.extend([
             kv("body_width", 1_600_000),
             kv("span", 2_800_000),
             kv("foot_length", foot_length),
-            kv("lead_thickness", 150_000),
+            kv("lead_thickness", lead_thickness),
         ]);
         sdk::generate::<Tabbed>(&request(Scope::Component, &params))
     };
-    assert!(sot(450_000).is_ok(), "{:?}", sot(450_000).err());
-    let refused = sot(450_001).err().unwrap_or_default();
+    // TI DBV SOT-23-6 (`0789`) exact midpoints: room = 0.15 mm > 0.08 mm = t / 2.
+    assert!(sot(450_000, 160_000).is_ok(), "{:?}", sot(450_000, 160_000).err());
+    // Boundary at t = 0.15 mm: room = 0.075001 mm succeeds, 0.075 mm (= t / 2) is refused.
+    assert!(sot(524_999, 150_000).is_ok(), "{:?}", sot(524_999, 150_000).err());
+    let refused = sot(525_000, 150_000).err().unwrap_or_default();
     assert!(
         refused.iter().any(|p| p.field.as_deref() == Some("span")
-            && p.message.contains("at least a lead thickness")),
+            && p.message.contains("more than half a lead thickness")),
         "{refused:?}"
     );
 }

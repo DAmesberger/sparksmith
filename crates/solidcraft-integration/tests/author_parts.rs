@@ -7100,3 +7100,102 @@ fn tht_and_grid_parts_have_explicit_marking_surfaces() {
         approx(area.origin()[2], 0.9, "LGA-64 top z");
     }
 }
+
+/// G7a SolidCraft 3D evaluation proof:
+/// 1. TI DBV SOT-23-6 (`0789`) midpoints (`body_width=1.60, span=2.80,
+///    lead_thickness=0.16, foot_length=0.45`) evaluate cleanly in both
+///    `gull-wing-two-sided.solidcraft` and `tabbed-rows.solidcraft` (plus near
+///    the `t/2` bend-room threshold).
+/// 2. TI VSSOP-8 DCU with derived `body_height = 0.85 mm` (`overall_height_max
+///    = 0.90 mm`, `standoff = 0.05 mm`) evaluates cleanly with top Z = 0.90 mm.
+#[test]
+fn g7a_gull_wing_and_tabbed_tight_foot_and_vssop_evaluate_cleanly() {
+    use sparksmith_core::library::package_model::PartValue;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let load = |rel: &str| {
+        let path = root.join(rel);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    };
+    let nm_val = |mm: f64| PartValue::Nm((mm * 1_000_000.0).round() as i64);
+
+    // 1. Gull-wing two-sided with TI DBV SOT-23-6 midpoints.
+    {
+        let bytes = load("generators/gull-wing/parts/gull-wing-two-sided.solidcraft");
+        let mut vals = BTreeMap::new();
+        vals.insert("leads".into(), PartValue::Count(3));
+        vals.insert("pitch".into(), nm_val(0.95));
+        vals.insert("body_length".into(), nm_val(2.90));
+        vals.insert("body_width".into(), nm_val(1.60));
+        vals.insert("body_height".into(), nm_val(1.10));
+        vals.insert("standoff".into(), nm_val(0.075));
+        vals.insert("span".into(), nm_val(2.80));
+        vals.insert("lead_width".into(), nm_val(0.40));
+        vals.insert("lead_thickness".into(), nm_val(0.16));
+        vals.insert("foot_length".into(), nm_val(0.45));
+        let part = part_file::evaluate(&bytes, &vals).expect("gull-wing DBV evaluate");
+        assert!(!part.blocked(), "gull-wing DBV blocked: {:?}", part.findings);
+        assert!(!part.bodies.is_empty());
+    }
+
+    // 2. Tabbed rows with TI DBV SOT-23-6 midpoints and near t/2 boundary.
+    {
+        let bytes = load("generators/tabbed/parts/tabbed-rows.solidcraft");
+        for (label, foot, thick) in [
+            ("tabbed DBV midpoints", 0.45, 0.16),
+            ("tabbed tight t/2", 0.52, 0.15),
+        ] {
+            let mut vals = BTreeMap::new();
+            vals.insert("row_s_leads".into(), PartValue::Count(3));
+            vals.insert("row_s_step".into(), PartValue::Count(1));
+            vals.insert("row_n_leads".into(), PartValue::Count(3));
+            vals.insert("row_n_step".into(), PartValue::Count(1));
+            vals.insert("pitch".into(), nm_val(0.95));
+            vals.insert("body_length".into(), nm_val(2.90));
+            vals.insert("body_width".into(), nm_val(1.60));
+            vals.insert("body_height".into(), nm_val(1.10));
+            vals.insert("standoff".into(), nm_val(0.075));
+            vals.insert("span".into(), nm_val(2.80));
+            vals.insert("lead_width".into(), nm_val(0.40));
+            vals.insert("lead_thickness".into(), nm_val(thick));
+            vals.insert("foot_length".into(), nm_val(foot));
+            vals.insert("corner_round".into(), nm_val(0.12));
+            vals.insert("edge_round".into(), nm_val(0.05));
+            let part = part_file::evaluate(&bytes, &vals)
+                .unwrap_or_else(|e| panic!("{label}: evaluate failed: {e}"));
+            assert!(!part.blocked(), "{label}: blocked {:?}", part.findings);
+            assert!(!part.bodies.is_empty(), "{label}: no bodies");
+        }
+    }
+
+    // 3. Gull-wing two-sided with TI VSSOP-8 DCU derived body_height = 0.85 mm.
+    {
+        let bytes = load("generators/gull-wing/parts/gull-wing-two-sided.solidcraft");
+        let mut vals = BTreeMap::new();
+        vals.insert("leads".into(), PartValue::Count(4));
+        vals.insert("pitch".into(), nm_val(0.50));
+        vals.insert("body_length".into(), nm_val(2.00));
+        vals.insert("body_width".into(), nm_val(2.30));
+        vals.insert("body_height".into(), nm_val(0.85));
+        vals.insert("standoff".into(), nm_val(0.05));
+        vals.insert("span".into(), nm_val(3.10));
+        vals.insert("lead_width".into(), nm_val(0.22));
+        vals.insert("lead_thickness".into(), nm_val(0.13));
+        vals.insert("foot_length".into(), nm_val(0.25));
+        let part = part_file::evaluate(&bytes, &vals).expect("gull-wing VSSOP-8 DCU evaluate");
+        assert!(
+            !part.blocked(),
+            "gull-wing VSSOP-8 DCU blocked: {:?}",
+            part.findings
+        );
+        let max_z = part
+            .bodies
+            .iter()
+            .map(|b| b.bounds_mm[1][2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (max_z - 0.90).abs() < 1e-3,
+            "expected VSSOP-8 DCU top Z ≈ 0.90 mm, got {max_z}"
+        );
+    }
+}

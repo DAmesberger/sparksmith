@@ -53,6 +53,11 @@ pub const MAX_PATTERN_INSTANCES: u32 = 256;
 pub struct PartFileSpec {
     /// Design title (1..=128 printable characters).
     pub title: String,
+    /// Optional declared depth below the seating plane (`z = 0`) in mm for
+    /// mid-mount connectors whose body intentionally sits inside a board cutout
+    /// (`0.0..=25.0`). Emits a `mid_mount_depth` length parameter when > 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_mount_depth_mm: Option<f64>,
     /// Optional user parameters (at most 64).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<PartParamSpec>,
@@ -355,6 +360,35 @@ fn validate_spec(spec: &PartFileSpec) -> Result<Vec<ParamRow>> {
             unit,
             comment,
         })?;
+    }
+
+    if let Some(depth) = spec.mid_mount_depth_mm {
+        if !depth.is_finite() || !(0.0..=25.0).contains(&depth) {
+            return Err(Error::Invalid(format!(
+                "part_file_author.mid_mount_depth: mid_mount_depth_mm must be finite and within 0..=25 mm (got {depth})"
+            )));
+        }
+        if let Some(existing) = spec
+            .parameters
+            .iter()
+            .find(|p| p.name == "mid_mount_depth")
+        {
+            match existing.value_mm {
+                Some(v) if (v - depth).abs() <= 1e-6 => {}
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "part_file_author.mid_mount_depth: mid_mount_depth_mm ({depth} mm) conflicts with explicit parameter 'mid_mount_depth'"
+                    )));
+                }
+            }
+        } else if depth > 0.0 {
+            add_param(ParamRow {
+                name: "mid_mount_depth".into(),
+                expression: format!("{depth} mm"),
+                unit: "mm",
+                comment: "mid-mount body depth below board seating plane z = 0".into(),
+            })?;
+        }
     }
 
     let mut has_pin1 = false;

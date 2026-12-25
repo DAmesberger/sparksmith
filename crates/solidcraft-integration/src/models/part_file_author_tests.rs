@@ -38,6 +38,7 @@ fn authors_bme280_lga8_with_vent_and_exact_bounds() {
     let _ctx = crate::looks::test_context().map(|c| c.enter());
     let spec = PartFileSpec {
         title: "Bosch BME280 LGA-8".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![PartParamSpec {
             name: "vent_diameter".into(),
             value_mm: Some(0.30),
@@ -179,6 +180,7 @@ fn authors_ws2812b_2020_v7_castellated_led() {
     let _ctx = crate::looks::test_context().map(|c| c.enter());
     let spec = PartFileSpec {
         title: "WS2812B-2020-V7 LED".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![
             // Stepped ceramic base: lower 2.20 x 2.00 x 0.34, upper 2.00 x 1.80 x 0.30 (joined)
@@ -282,6 +284,7 @@ fn authors_omron_b3f_1000_tht_tactile_switch() {
     let _ctx = crate::looks::test_context().map(|c| c.enter());
     let spec = PartFileSpec {
         title: "Omron B3F-1000 Tactile Switch".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![
             // Switch body (6.0 x 6.0 x 3.5 mm) seated at z = 0
@@ -364,6 +367,7 @@ fn authors_ti_lm2596s_ddpak_to263_5_with_extrude_polygon() {
     let _ctx = crate::looks::test_context().map(|c| c.enter());
     let spec = PartFileSpec {
         title: "TI LM2596S KTT0005B TO-263-5".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![
             // Chamfered polygonal heatsink flange at z = 0 (thickness 1.27 mm)
@@ -466,6 +470,7 @@ fn authors_chamfer_appearance_and_datum_opening() {
     let _ctx = crate::looks::test_context().map(|c| c.enter());
     let spec = PartFileSpec {
         title: "Connector With Opening".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![PartParamSpec {
             name: "shell_t".into(),
             value_mm: Some(0.30),
@@ -531,6 +536,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5a. Floating body at z = 0.5 mm -> part_file.seating blocking finding
     let floating = PartFileSpec {
         title: "Floating Box".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -555,6 +561,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5b. Body with no appearance -> part_file.material blocking finding
     let no_material = PartFileSpec {
         title: "No Material".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -579,6 +586,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5c. Unknown material name -> refused with part_file.material
     let unknown_mat = PartFileSpec {
         title: "Unknown Material".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -601,6 +609,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5d. Out-of-bounds coordinate (> 1000 mm)
     let oob_coord = PartFileSpec {
         title: "Too Far".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -619,6 +628,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5e. Non-positive dimension
     let zero_dim = PartFileSpec {
         title: "Zero Height".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -637,6 +647,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5f. Non-finite coordinate (NaN)
     let nan_coord = PartFileSpec {
         title: "NaN Coord".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::Box {
             name: "body".into(),
@@ -655,6 +666,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5g. Empty operations
     let empty_ops = PartFileSpec {
         title: "Empty".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![],
     };
@@ -663,6 +675,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5h. Pattern total instances > 256 (e.g., 32 x 32 = 1024)
     let huge_pattern = PartFileSpec {
         title: "Huge Pattern".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![
             SolidOp::Box {
@@ -694,6 +707,7 @@ fn rejects_floating_body_unknown_material_and_out_of_bounds_specs() {
     // 5i. ExtrudePolygon with < 3 points
     let bad_poly = PartFileSpec {
         title: "Two Points".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::ExtrudePolygon {
             name: "bad".into(),
@@ -721,6 +735,7 @@ fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
     // sloped rear from (y=4.0, z=2.5) to (y=1.5, z=5.0)), extruded across x in [-5.0, +5.0].
     let yz_spec = PartFileSpec {
         title: "Sloped-Rear Housing YZ".into(),
+        mid_mount_depth_mm: None,
         parameters: vec![],
         operations: vec![SolidOp::ExtrudePolygon {
             name: "housing_profile".into(),
@@ -772,4 +787,104 @@ fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
         xz.report.findings
     );
     assert_bounds_close(xz.report.bounds_mm, [[-4.0, -3.0, 0.0], [4.0, 3.0, 4.0]], 1e-3);
+}
+
+#[test]
+fn g6b_author_mid_mount_usb_c_and_reject_conflicts() {
+    let _ctx = crate::looks::test_context().map(|c| c.enter());
+
+    // 1. Mid-mount USB-C body at z = -0.800..+2.400 mm with mid_mount_depth_mm: Some(0.8).
+    let ok_spec = PartFileSpec {
+        title: "Mid-Mount USB-C".into(),
+        mid_mount_depth_mm: Some(0.8),
+        parameters: vec![],
+        operations: vec![
+            SolidOp::Box {
+                name: "shell".into(),
+                body_name: Some("shell".into()),
+                corner: [-4.5, -3.75, -0.8],
+                length: 9.0,
+                width: 7.5,
+                height: 3.2,
+                operation: BoolOp::New,
+                targets: vec![],
+                material: Some("nickel-silver".into()),
+            },
+            SolidOp::Box {
+                name: "lead_1".into(),
+                body_name: Some("lead_1".into()),
+                corner: [-0.2, 3.75, 0.0],
+                length: 0.4,
+                width: 0.8,
+                height: 0.15,
+                operation: BoolOp::New,
+                targets: vec![],
+                material: Some("gold".into()),
+            },
+        ],
+    };
+    let authored = build_and_check(&ok_spec).expect("mid-mount USB-C spec builds");
+    assert!(
+        authored.report.ok,
+        "mid-mount USB-C with mid_mount_depth_mm = 0.8 must pass cleanly: {:?}",
+        authored.report.findings
+    );
+    assert!((authored.evaluated.mid_mount_depth_mm() - 0.8).abs() < 1e-6);
+
+    // 2. Same body without mid_mount_depth_mm fails part_file.seating!
+    let mut no_depth = ok_spec.clone();
+    no_depth.mid_mount_depth_mm = None;
+    let res = build_and_check(&no_depth).expect("builds then fails seating");
+    assert!(!res.report.ok);
+    assert!(
+        blocking_codes(&res.report).contains(&"part_file.seating"),
+        "expected part_file.seating without mid_mount_depth_mm: {:?}",
+        res.report.findings
+    );
+
+    // 3. Completely buried body below z = 0 fails part_file.seating even with mid_mount_depth_mm!
+    let buried = PartFileSpec {
+        title: "Buried Mid-Mount".into(),
+        mid_mount_depth_mm: Some(0.8),
+        parameters: vec![],
+        operations: vec![SolidOp::Box {
+            name: "shell".into(),
+            body_name: Some("shell".into()),
+            corner: [-4.5, -3.75, -0.8],
+            length: 9.0,
+            width: 7.5,
+            height: 0.6,
+            operation: BoolOp::New,
+            targets: vec![],
+            material: Some("nickel-silver".into()),
+        }],
+    };
+    let buried_res = build_and_check(&buried).expect("buried builds then fails seating");
+    assert!(!buried_res.report.ok);
+    assert!(blocking_codes(&buried_res.report).contains(&"part_file.seating"));
+
+    // 4. Conflicting explicit mid_mount_depth parameter vs mid_mount_depth_mm is refused!
+    let mut conflict = ok_spec.clone();
+    conflict.parameters.push(PartParamSpec {
+        name: "mid_mount_depth".into(),
+        value_mm: Some(1.2),
+        value_deg: None,
+        value_number: None,
+        value_count: None,
+        comment: None,
+    });
+    assert!(
+        build_and_check(&conflict).is_err(),
+        "conflicting mid_mount_depth parameter must be refused"
+    );
+
+    // 5. Negative or > 25 mm mid_mount_depth_mm is refused!
+    for bad_d in [-0.1, 26.0, f64::NAN] {
+        let mut bad = ok_spec.clone();
+        bad.mid_mount_depth_mm = Some(bad_d);
+        assert!(
+            build_and_check(&bad).is_err(),
+            "out-of-range mid_mount_depth_mm = {bad_d} must be refused"
+        );
+    }
 }

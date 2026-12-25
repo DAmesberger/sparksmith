@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "no-lead.wasm",
-    "sha256": "702e59be3488ca492ec30f2ab5c1dbd1c668350bfd40f5b3aad76708862bea30"
+    "sha256": "738521ab0233c29185f6b7d02f9ea2540122b88605601282042606324a010b8a"
   },
   "name": "no-lead",
   "parts": [

@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "usb-c-receptacle.wasm",
-    "sha256": "648959074c9ea9e1ec8ea89d635df8a691329e79b1d51d848503da1e3c6d13b3"
+    "sha256": "7f46b9a6cf7f31475f3e5309bbe1f66a8c776cf295e75f4a3068db3676f45461"
   },
   "name": "usb-c-receptacle",
   "parts": [

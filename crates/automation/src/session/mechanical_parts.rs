@@ -212,7 +212,8 @@ pub fn footprint_lands(engine: &Engine, footprint: FootprintRef) -> Result<Vec<M
         .map(|(k, pad)| {
             let hole = pad.hole.as_ref().and_then(|h| match h.shape {
                 sparksmith_core::library::HoleShape::Round { diameter_nm } => Some(diameter_nm),
-                sparksmith_core::library::HoleShape::Slot { .. } => None,
+                sparksmith_core::library::HoleShape::Slot { .. }
+                | sparksmith_core::library::HoleShape::Rect { .. } => None,
             });
             let name: String = if pad.number.trim().is_empty() {
                 (k + 1).to_string()

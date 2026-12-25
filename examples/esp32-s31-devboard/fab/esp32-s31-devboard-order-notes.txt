@@ -1,5 +1,5 @@
 ORDER NOTES: ESP32-S31 dev board
-Release 6621ab0ae5a94378
+Release cd82a713a10acfe5
 JLCPCB 4-layer: 4 copper layers, 1.586 mm
 Stackup: JLC04161H-7628 (jlc04161h-7628)
 

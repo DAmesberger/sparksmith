@@ -1515,6 +1515,13 @@ pub enum HoleShape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rot_mdeg: Option<i64>,
     },
+    /// A milled rectangular opening of `size` (`[length_nm, width_nm]`),
+    /// rotated by `rot_mdeg` from the pad frame's x axis.
+    Rect {
+        size: Point,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rot_mdeg: Option<i64>,
+    },
 }
 
 /// A mask or paste opening relative to the pad.

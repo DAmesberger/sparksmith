@@ -711,3 +711,104 @@ fn an_unqualified_mark_on_a_package_is_local() -> crate::Result<()> {
     }));
     Ok(())
 }
+
+#[test]
+fn g6a_rect_plated_opening_layout_and_fabrication_emission() -> crate::Result<()> {
+    use crate::library::{Hole as PadHoleSpec, HoleShape, PadKind, PadShape};
+    let (engine, _) = gate_board()?;
+    let mut file = engine.to_file();
+    let fp = &mut file
+        .project
+        .library
+        .footprints
+        .first_mut()
+        .ok_or_else(|| Error::NotFound("footprint".into()))?
+        .definition;
+    let next = fp.next_local.max(100);
+    fp.next_local = next + 1;
+    let mut stake = fp
+        .pads
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::NotFound("pad".into()))?;
+    stake.id = PadId(next);
+    stake.kind = PadKind::Mechanical;
+    stake.terminal = None;
+    stake.number = "MP1".into();
+    stake.position = pt([0.0, -4.0]);
+    stake.shape = PadShape::Rect {
+        size: pt([2.4, 3.2]),
+    };
+    stake.hole = Some(PadHoleSpec {
+        shape: HoleShape::rect_mm(1.8, 2.6, 90.0)?,
+        plated: true,
+        offset: Default::default(),
+    });
+    fp.pads.push(stake);
+
+    let engine = Engine::from_file(file)?;
+    let project = engine.project();
+
+    // 1. Physical inventory records HoleFeature::Rect with diameter() == 1.8 mm and exact ring.
+    let phys_holes = crate::layout::physical::holes(project);
+    let rect_hole = phys_holes
+        .iter()
+        .find(|h| matches!(h.feature, crate::layout::physical::HoleFeature::Rect { .. }))
+        .ok_or_else(|| Error::NotFound("expected HoleFeature::Rect in physical::holes".into()))?;
+    assert!((rect_hole.feature.diameter() - 1.8).abs() < 1e-6);
+    assert!(rect_hole.feature.is_slot());
+    assert_eq!(rect_hole.feature.ring().ring.len(), 4);
+
+    // 2. Annular ring check passes cleanly (0.30 mm ring at all 4 corners).
+    let annular = findings(&engine, "board.pth_annular_ring");
+    assert!(
+        annular.is_empty(),
+        "unexpected annular ring finding on 1.8x2.6 rect hole in 2.4x3.2 rect land: {annular:?}"
+    );
+
+    // 3. Excellon emits a valid routed slot + RECT comment and parses cleanly.
+    let drill_holes = crate::fabrication::drill::holes(project);
+    let table = crate::fabrication::drill::table(&drill_holes);
+    let drl = crate::fabrication::excellon::excellon(
+        project,
+        &Default::default(),
+        &Default::default(),
+        &drill_holes,
+        &table,
+        true,
+        project.stackup.layers().len(),
+    )?;
+    let drl_text = std::str::from_utf8(&drl).map_err(|_| Error::Invalid("utf8".into()))?;
+    assert!(drl_text.contains("; RECT 2.600x1.800"), "{drl_text}");
+    assert!(drl_text.contains("G85"), "{drl_text}");
+    let parsed = sparksmith_fabcheck::excellon::parse(drl_text)
+        .map_err(|e| Error::Invalid(format!("excellon parse: {e}")))?;
+    assert!(
+        parsed
+            .hits
+            .iter()
+            .any(|h| matches!(h, sparksmith_fabcheck::excellon::Hit::Slot { .. })),
+        "expected parsed G85 slot hit in Excellon: {parsed:?}"
+    );
+
+    // 4. IPC-2581 emits a <Contour><Polygon>...</Polygon></Contour> on DRILL_PTH.
+    let ipc_text = crate::fabrication::ipc2581::render(
+        project,
+        &Default::default(),
+        &Default::default(),
+    )?;
+    assert!(ipc_text.contains("<Contour>"), "expected <Contour> in IPC-2581");
+    let doc = sparksmith_fabcheck::ipc2581::parse(&ipc_text)
+        .map_err(|e| Error::Invalid(format!("ipc2581 parse: {e}")))?;
+    let pth = doc
+        .steps
+        .values()
+        .next()
+        .and_then(|s| s.layer_features.get("DRILL_PTH"))
+        .ok_or_else(|| Error::NotFound("DRILL_PTH".into()))?;
+    assert!(
+        !pth.surfaces.is_empty(),
+        "expected rectangular opening contour parsed on DRILL_PTH: {pth:?}"
+    );
+    Ok(())
+}

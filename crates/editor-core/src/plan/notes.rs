@@ -1149,6 +1149,13 @@ impl ObstacleIndex {
                 HoleFeature::Slot { from, to, width } => {
                     ObstacleShape::from_stadium(from, to, width * 0.5)
                 }
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => ObstacleShape::from_ring(
+                    HoleFeature::rect_corners(at, size, rotation_deg).to_vec(),
+                ),
             };
             let Some(shape) = shape else {
                 continue;

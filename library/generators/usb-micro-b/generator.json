@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "usb-micro-b.wasm",
-    "sha256": "52dd78198ee2fdaa0a1107fd038b6f720f69d6eee4a27419bd74bfaac031c95f"
+    "sha256": "330d13ea8fab6b2c48bdad06becb009c399dbf90b263af31c80081dbd3aaab21"
   },
   "name": "usb-micro-b",
   "parts": [

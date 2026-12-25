@@ -304,6 +304,11 @@ pub fn build_anonymized_reproducer(
         let drill_nm = placed.pad.hole.as_ref().map(|h| match h.shape {
             HoleShape::Round { diameter_nm } => diameter_nm.get().abs().max(1),
             HoleShape::Slot { width_nm, .. } => width_nm.get().abs().max(1),
+            HoleShape::Rect {
+                width_nm,
+                length_nm,
+                ..
+            } => width_nm.min(length_nm).get().abs().max(1),
         });
         let net_index = placed.net.and_then(|id| net_id_to_idx.get(&id).copied());
         let pad_idx = pads.len() as u32;

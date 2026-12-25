@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "standoff.wasm",
-    "sha256": "533ac0f9615e08d96023e9c885a06cd78f02ef252417cf5112a9f35f44532c94"
+    "sha256": "dd2f9ce90bc4e75f24991890b243edc6847697841397b467c0b2a89f9c053e26"
   },
   "name": "standoff",
   "parts": [

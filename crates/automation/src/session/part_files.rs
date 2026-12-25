@@ -655,6 +655,16 @@ impl Session {
 
         let (leads_matched, leads_total, unmatched_leads) = if let Some(pkg_id) = params.package {
             let package = package_draft(&self.engine, pkg_id)?;
+            let pkg_depth = package.mid_mount_depth_mm();
+            let part_depth = authored.evaluated.mid_mount_depth_mm();
+            if (package.mid_mount_depth_nm.is_some() || part_depth > 0.0)
+                && (pkg_depth - part_depth).abs() > part_file::SEATING_TOLERANCE_MM
+            {
+                return Err(invalid(format!(
+                    "part_file.mid_mount_depth: package declares mid_mount_depth_mm = {pkg_depth:.3} mm but part file declares mid_mount_depth = {part_depth:.3} mm; they must match within {:.3} mm",
+                    part_file::SEATING_TOLERANCE_MM
+                )));
+            }
             let contacts = package_lead_contacts(&self.engine, pkg_id, &package);
             let total = contacts.len();
             let bound = part_file::lead_bodies(&authored.evaluated, &contacts, false)

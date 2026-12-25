@@ -368,8 +368,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ],
         },
         Rule {
-            text: "The span leaves at least a lead thickness outside the body for the bend: \
-                   (span − body width) / 2 − foot length ≥ lead thickness"
+            text: "The span leaves more than half a lead thickness outside the body for the bend: \
+                   (span − body width) / 2 − foot length > lead thickness / 2"
                 .into(),
             fields: vec![
                 "span".into(),
@@ -743,11 +743,14 @@ fn problems(d: &Dims) -> Vec<Problem> {
                  more than 1.5 × lead thickness above the seating plane.",
             );
             rule(
-                // Equality is a bend of zero inner radius: a real lead.
-                d.span - 2 * d.foot_length - d.body_width >= 2 * t,
+                // More than half a lead thickness per side keeps the foot's inner
+                // miter (`t / 2 × tan(θ / 2)`) clear of the body wall; `bends_fit`
+                // checks both fillet radii against the actual lead segments.
+                d.span - 2 * d.foot_length - d.body_width > t,
                 "span",
-                "The span must leave at least a lead thickness outside the body for the lead to bend \
-                 down to its foot ((span − body width) / 2 − foot length ≥ lead thickness).",
+                "The span must leave more than half a lead thickness outside the body for the \
+                 lead to bend down to its foot ((span − body width) / 2 − foot length > lead \
+                 thickness / 2).",
             );
         }
     }
@@ -768,10 +771,10 @@ fn problems(d: &Dims) -> Vec<Problem> {
     }
     match d.tab {
         Tab::Lead => rule(
-            d.span - 2 * d.tab_length - d.body_width > 2 * t,
+            d.span - 2 * d.tab_length - d.body_width > t,
             "tab_length",
-            "The tab lead's foot must leave more than a lead thickness outside the body to bend \
-             ((span − body width) / 2 − tab length > lead thickness).",
+            "The tab lead's foot must leave more than half a lead thickness outside the body to \
+             bend ((span − body width) / 2 − tab length > lead thickness / 2).",
         ),
         Tab::Flange => rule(
             d.tab_length <= d.body_width + d.flange,

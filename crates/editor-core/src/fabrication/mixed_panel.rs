@@ -833,7 +833,7 @@ pub fn check_mixed_resolved(
                     at,
                     diameter_mm: diameter,
                 }),
-                HoleFeature::Slot { .. } => None,
+                HoleFeature::Slot { .. } | HoleFeature::Rect { .. } => None,
             })
             .collect(),
         fiducials: resolved
@@ -890,6 +890,24 @@ pub fn mixed_panel_span_holes(
                     to: slot.transform.apply(to),
                     width,
                 },
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => {
+                    let center = slot.transform.apply(at);
+                    let (c, s) = crate::geometry::cos_sin(rotation_deg);
+                    let axis_end = slot.transform.apply([at[0] + c, at[1] + s]);
+                    let rot = (axis_end[1] - center[1])
+                        .atan2(axis_end[0] - center[0])
+                        .to_degrees()
+                        .rem_euclid(180.0);
+                    HoleFeature::Rect {
+                        at: center,
+                        size,
+                        rotation_deg: rot,
+                    }
+                }
             };
             out.push(drill::SpanDrillHole {
                 hole: DrillHole {

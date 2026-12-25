@@ -96,6 +96,18 @@ fn design(
                     feature: Feature::Slot { from, to },
                     diameter: width,
                 },
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => {
+                    let (from, to, width) =
+                        HoleFeature::rect_slot_endpoints(at, size, rotation_deg);
+                    DrillHit {
+                        feature: Feature::Slot { from, to },
+                        diameter: width,
+                    }
+                }
             })
             .collect();
         let wanted: Vec<DrillHit> = oracle::holes(project)?
@@ -385,7 +397,7 @@ fn holes(r: &mut Reading<'_, '_>, data: &DrawingData, name: &str, pages: &[Page]
         .iter()
         .filter_map(|h| match h.feature {
             HoleFeature::Round { at, diameter } => Some((at, diameter / 2.0 * scale)),
-            HoleFeature::Slot { .. } => None,
+            HoleFeature::Slot { .. } | HoleFeature::Rect { .. } => None,
         })
         .collect();
     let slots: Vec<(Point, Point, f64)> = data
@@ -393,7 +405,7 @@ fn holes(r: &mut Reading<'_, '_>, data: &DrawingData, name: &str, pages: &[Page]
         .iter()
         .filter_map(|h| match h.feature {
             HoleFeature::Slot { from, to, width } => Some((from, to, width * scale)),
-            HoleFeature::Round { .. } => None,
+            HoleFeature::Round { .. } | HoleFeature::Rect { .. } => None,
         })
         .collect();
     // Where the board's corner is on paper: the overall dimensions start

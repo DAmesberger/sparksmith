@@ -1281,17 +1281,48 @@ fn edit(
 /// number given as text that lists several (`"1, 2, 26, 72~90"`) becomes
 /// the list of each, ranges expanded, so the row is one terminal on every
 /// pad it names. A malformed range refuses the edit, naming it.
+/// `device_nc` and `reserved` rows are refused if any variant names more
+/// than one pin number, because non-electrical pins are not electrically
+/// tied and must each have their own row.
 fn printed_numbers(pin: &mut Map<String, Value>) -> std::result::Result<(), String> {
+    let non_electrical_class = pin
+        .get("class")
+        .and_then(Value::as_str)
+        .filter(|c| matches!(*c, "device_nc" | "reserved"))
+        .map(str::to_owned);
+    let row = pin
+        .get("row")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let Some(Value::Object(numbers)) = pin.get_mut("number") else {
         return Ok(());
     };
     for value in numbers.values_mut() {
-        let Value::String(text) = value else {
-            continue;
-        };
-        let each = expand_numbers(text)?;
-        if each.len() > 1 {
-            *value = Value::Array(each.into_iter().map(Value::String).collect());
+        match value {
+            Value::String(text) => {
+                let each = expand_numbers(text)?;
+                if each.len() > 1 {
+                    if let Some(class) = &non_electrical_class {
+                        return Err(format!(
+                            "pin row '{row}' is class {class} with {} pin numbers ({text}): \
+                             device_nc and reserved pins are not electrically tied and must each have their own row",
+                            each.len()
+                        ));
+                    }
+                    *value = Value::Array(each.into_iter().map(Value::String).collect());
+                }
+            }
+            Value::Array(arr) if arr.len() > 1 => {
+                if let Some(class) = &non_electrical_class {
+                    return Err(format!(
+                        "pin row '{row}' is class {class} with {} pin numbers: \
+                         device_nc and reserved pins are not electrically tied and must each have their own row",
+                        arr.len()
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2287,5 +2318,58 @@ mod tests {
             pin("r26", "GND"),
         ];
         assert_eq!(renamed_rows(&doc, &updates), vec!["r26: IO26, now GND"]);
+    }
+
+    #[test]
+    fn printed_numbers_refuses_grouped_nc_and_reserved_allows_electrical_and_single_hyphenated() {
+        let mut gnd = serde_json::from_value::<Map<String, Value>>(json!({
+            "row": "gnd",
+            "class": "electrical",
+            "number": { "QFN-16": "1, 2, 5~7" }
+        }))
+        .unwrap();
+        assert!(printed_numbers(&mut gnd).is_ok());
+        assert_eq!(gnd["number"]["QFN-16"], json!(["1", "2", "5", "6", "7"]));
+
+        // Single hyphenated designations stay length 1 and pass for both electrical and NC/reserved.
+        for (class, num) in [
+            ("electrical", "EP-1"),
+            ("device_nc", "NC-1"),
+            ("reserved", "EP-1"),
+        ] {
+            let mut single = serde_json::from_value::<Map<String, Value>>(json!({
+                "row": "r1",
+                "class": class,
+                "number": { "QFN-16": num }
+            }))
+            .unwrap();
+            assert!(
+                printed_numbers(&mut single).is_ok(),
+                "single hyphenated {num} for {class} must pass"
+            );
+            assert_eq!(single["number"]["QFN-16"], json!(num));
+        }
+
+        // Grouped device_nc and reserved (both string list/range and array) must be refused.
+        for (class, num) in [
+            ("device_nc", json!("3, 4")),
+            ("device_nc", json!("3~5")),
+            ("device_nc", json!(["3", "4"])),
+            ("reserved", json!("6, 7")),
+            ("reserved", json!("6-8")),
+            ("reserved", json!(["6", "7"])),
+        ] {
+            let mut grouped = serde_json::from_value::<Map<String, Value>>(json!({
+                "row": "nc_grp",
+                "class": class,
+                "number": { "QFN-16": num }
+            }))
+            .unwrap();
+            let err = printed_numbers(&mut grouped);
+            assert!(
+                err.as_ref().is_err_and(|m| m.contains(class) && m.contains("own row")),
+                "expected refusal for grouped {class} {num}, got {err:?}"
+            );
+        }
     }
 }

@@ -13389,9 +13389,10 @@
         {
           "key": "body_height",
           "label": "Body thickness (excluding standoff)",
+          "help": "Moulded body thickness excluding standoff (JEDEC dimension A2); 0 derives body_height = overall_height_max − standoff when overall_height_max is given.",
           "type": {
             "length": {
-              "min_nm": 10000,
+              "min_nm": 0,
               "max_nm": 1000000000
             }
           },
@@ -15476,7 +15477,7 @@
   {
     "id": "generator/gull-wing#body_height",
     "title": "Body thickness (excluding standoff)",
-    "summary": "Body thickness (excluding standoff)",
+    "summary": "Moulded body thickness excluding standoff (JEDEC dimension A2); 0 derives body_height = overall_height_max − standoff when overall_height_max is given.",
     "since": "0.1.0",
     "facts": {
       "kind": "generator",
@@ -15484,9 +15485,10 @@
         {
           "key": "body_height",
           "label": "Body thickness (excluding standoff)",
+          "help": "Moulded body thickness excluding standoff (JEDEC dimension A2); 0 derives body_height = overall_height_max − standoff when overall_height_max is given.",
           "type": {
             "length": {
-              "min_nm": 10000,
+              "min_nm": 0,
               "max_nm": 1000000000
             }
           },

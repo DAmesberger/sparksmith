@@ -694,6 +694,18 @@ pub(super) fn holes(project: &Project) -> Fallible<Vec<HoleOn>> {
                     let along = Affine::turn(angle_mdeg.to_degrees_f64());
                     (along.of([(l - w) / 2.0, 0.0]), w)
                 }
+                HoleShape::Rect {
+                    width_nm,
+                    length_nm,
+                    angle_mdeg,
+                } => {
+                    let (w, l) = (width_nm.to_mm_f64(), length_nm.to_mm_f64());
+                    let short = w.min(l);
+                    let long = w.max(l);
+                    let deg = angle_mdeg.to_degrees_f64() + if w > l { 90.0 } else { 0.0 };
+                    let along = Affine::turn(deg);
+                    (along.of([(long - short) / 2.0, 0.0]), short)
+                }
             };
             out.push(HoleOn {
                 from: pad.to_board.of(sub(at, half)),

@@ -1970,6 +1970,14 @@ fn render_drill_layer(project: &Project, holes: &[DrillHole], plated: bool) -> R
             HoleFeature::Slot { from, to, .. } => {
                 w.line(from, to, sym, &attrs);
             }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let (from, to, _) = HoleFeature::rect_slot_endpoints(at, size, rotation_deg);
+                w.line(from, to, sym, &attrs);
+            }
         }
     }
     Ok(w.finish())

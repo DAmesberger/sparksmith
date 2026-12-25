@@ -217,41 +217,99 @@ pub fn washers(project: &Project) -> Vec<Land> {
         .collect()
 }
 
-/// A round hit or a routed slot (round ends of `width`, centre line from
-/// `from` to `to`), board millimetres.
+/// A round hit, a routed slot (round ends of `width`, centre line from
+/// `from` to `to`), or a milled rectangular opening (`size` = `[length, width]`
+/// rotated by `rotation_deg`), board millimetres.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum HoleFeature {
-    Round { at: Point, diameter: f64 },
-    Slot { from: Point, to: Point, width: f64 },
+    Round {
+        at: Point,
+        diameter: f64,
+    },
+    Slot {
+        from: Point,
+        to: Point,
+        width: f64,
+    },
+    Rect {
+        at: Point,
+        size: Point,
+        rotation_deg: f64,
+    },
 }
 
 impl HoleFeature {
-    /// The tool diameter: the drill or the slot width.
+    /// The exact board-space rectangle shape for a [`Self::Rect`] opening.
+    pub fn rect_shape(at: Point, size: Point, rotation_deg: f64) -> Shape {
+        Shape::rect([-size[0] / 2.0, -size[1] / 2.0], [size[0] / 2.0, size[1] / 2.0]).transformed(
+            &crate::geometry::Transform2 {
+                translate: at,
+                rotation_deg,
+                mirror: false,
+            },
+        )
+    }
+
+    /// The four counter-clockwise board-space corners of a [`Self::Rect`] opening.
+    pub fn rect_corners(at: Point, size: Point, rotation_deg: f64) -> [Point; 4] {
+        let (c, s) = crate::geometry::cos_sin(rotation_deg);
+        let hx = size[0] / 2.0;
+        let hy = size[1] / 2.0;
+        let pt = |x: f64, y: f64| [at[0] + c * x - s * y, at[1] + s * x + c * y];
+        [pt(-hx, -hy), pt(hx, -hy), pt(hx, hy), pt(-hx, hy)]
+    }
+
+    /// Equivalent routed-slot spine `(from, to, tool_width)` for a [`Self::Rect`]
+    /// opening (used by slot-only formats such as Excellon `G85` and ODB++).
+    pub fn rect_slot_endpoints(at: Point, size: Point, rotation_deg: f64) -> (Point, Point, f64) {
+        let short = size[0].min(size[1]);
+        let long = size[0].max(size[1]);
+        let half = (long - short) / 2.0;
+        let deg = if size[0] >= size[1] {
+            rotation_deg
+        } else {
+            rotation_deg + 90.0
+        };
+        let (c, s) = crate::geometry::cos_sin(deg);
+        (
+            [at[0] - c * half, at[1] - s * half],
+            [at[0] + c * half, at[1] + s * half],
+            short,
+        )
+    }
+
+    /// The tool diameter: the drill, the slot width, or the rectangle's short side.
     pub fn diameter(&self) -> f64 {
         match *self {
             Self::Round { diameter, .. } => diameter,
             Self::Slot { width, .. } => width,
+            Self::Rect { size, .. } => size[0].min(size[1]),
         }
     }
 
     pub fn is_slot(&self) -> bool {
-        matches!(self, Self::Slot { .. })
+        matches!(self, Self::Slot { .. } | Self::Rect { .. })
     }
 
-    /// Its outline as clearance measures it: a disc, or the stadium of a
-    /// slot, both exact from their centre lines.
+    /// Its outline as clearance measures it: a disc, the stadium of a
+    /// slot, or the exact rotated rectangle of a milled opening.
     pub fn ring(&self) -> CopperRing {
         match *self {
             Self::Round { at, diameter } => CopperRing::of_circle(at, diameter),
             Self::Slot { from, to, width } => CopperRing::of_stadium(from, to, width),
+            Self::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => CopperRing::of_shape(&Self::rect_shape(at, size, rotation_deg), false),
         }
     }
 
-    /// Where it is: a hit's centre, a slot's midpoint.
+    /// Where it is: a hit's centre, a slot's midpoint, or a rectangle's centre.
     pub fn at(&self) -> Point {
         match *self {
-            Self::Round { at, .. } => at,
+            Self::Round { at, .. } | Self::Rect { at, .. } => at,
             Self::Slot { from, to, .. } => [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0],
         }
     }
@@ -381,6 +439,26 @@ pub fn pad_holes(pad: &PlacedPad) -> Vec<(HoleFeature, bool)> {
                     from: t.apply([o[0] - c * half, o[1] - s * half]),
                     to: t.apply([o[0] + c * half, o[1] + s * half]),
                     width,
+                }
+            }
+            HoleShape::Rect {
+                width_nm,
+                length_nm,
+                angle_mdeg,
+            } => {
+                let (width, length) = (width_nm.to_mm_f64(), length_nm.to_mm_f64());
+                let (c, s) = crate::geometry::cos_sin(angle_mdeg.to_degrees_f64());
+                let o = hole.offset();
+                let center = t.apply(o);
+                let axis_end = t.apply([o[0] + c, o[1] + s]);
+                let rotation_deg = (axis_end[1] - center[1])
+                    .atan2(axis_end[0] - center[0])
+                    .to_degrees()
+                    .rem_euclid(180.0);
+                HoleFeature::Rect {
+                    at: center,
+                    size: [length, width],
+                    rotation_deg,
                 }
             }
         };

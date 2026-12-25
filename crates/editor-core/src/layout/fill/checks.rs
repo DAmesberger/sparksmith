@@ -403,6 +403,11 @@ impl<'a> Audit<'a> {
                 HoleFeature::Slot { from, to, width } => {
                     geom::stadium(from, to, width / 2.0, FILL_CHORD_MM)
                 }
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => HoleFeature::rect_corners(at, size, rotation_deg).to_vec(),
             };
             obstacles.push(Obstacle {
                 object: hole.object(),

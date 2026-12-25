@@ -188,6 +188,17 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
                     "row ‘{row}’ gives 1–{MAX_ROW_NUMBERS} numbers in variant ‘{variant}’"
                 )));
             }
+            if pin.class != PinoutClass::Electrical && numbers.len() > 1 {
+                let class = match pin.class {
+                    PinoutClass::DeviceNc => "device_nc",
+                    _ => "reserved",
+                };
+                return Err(Error::Invalid(format!(
+                    "pinout.class_numbers: row ‘{row}’ is class {class} with {} pin numbers in variant ‘{variant}’: \
+                     device_nc and reserved pins are not electrically tied and must each have their own row (one pin number per row)",
+                    numbers.len()
+                )));
+            }
             let mut seen = BTreeSet::new();
             for number in numbers.iter() {
                 if !text_ok(number, MAX_LABEL) {
@@ -2406,6 +2417,82 @@ mod typed_tests {
         assert!(!terminal_differs(&comp.terminals[0], &modified));
         modified.note = Some("Pull up to 3V3 via 10k.".into());
         assert!(terminal_differs(&comp.terminals[0], &modified));
+        Ok(())
+    }
+
+    #[test]
+    fn check_document_refuses_grouped_nc_and_reserved_allows_grouped_electrical_and_single_hyphenated()
+    -> Result<()> {
+        let valid_json = r#"{
+            "format": 1,
+            "device": {
+                "name": "GEN-IC",
+                "reference": { "title": "GEN-IC Datasheet" }
+            },
+            "variants": [
+                { "name": "QFN-8", "terminal_count": 8 }
+            ],
+            "peripherals": [],
+            "pins": [
+                {
+                    "row": "gnd",
+                    "number": { "QFN-8": ["1", "2", "EP-1"] },
+                    "name": "GND",
+                    "class": "electrical",
+                    "functions": [
+                        {
+                            "label": "GND",
+                            "direction": "power_input",
+                            "signal": "power",
+                            "drive": "none"
+                        }
+                    ]
+                },
+                {
+                    "row": "nc1",
+                    "number": { "QFN-8": "NC-1" },
+                    "name": "NC",
+                    "class": "device_nc",
+                    "note": "Internally unconnected.",
+                    "functions": []
+                },
+                {
+                    "row": "rsvd1",
+                    "number": { "QFN-8": "4" },
+                    "name": "RSVD",
+                    "class": "reserved",
+                    "note": "Leave open.",
+                    "functions": []
+                }
+            ],
+            "rules": []
+        }"#;
+        let doc: PinoutDocument = serde_json::from_str(valid_json)?;
+        check_document(&doc, &PinoutAccept::All)?;
+
+        // Grouped device_nc pin row must be refused.
+        let mut grouped_nc = doc.clone();
+        grouped_nc.pins[1].number.insert(
+            "QFN-8".into(),
+            crate::library::pinout::PinNumbers::Several(vec!["3".into(), "5".into()]),
+        );
+        let err = check_document(&grouped_nc, &PinoutAccept::All);
+        assert!(
+            matches!(&err, Err(Error::Invalid(msg)) if msg.contains("device_nc") && msg.contains("own row")),
+            "expected grouped device_nc refusal, got: {err:?}"
+        );
+
+        // Grouped reserved pin row must be refused.
+        let mut grouped_rsvd = doc.clone();
+        grouped_rsvd.pins[2].number.insert(
+            "QFN-8".into(),
+            crate::library::pinout::PinNumbers::Several(vec!["4".into(), "6".into()]),
+        );
+        let err = check_document(&grouped_rsvd, &PinoutAccept::All);
+        assert!(
+            matches!(&err, Err(Error::Invalid(msg)) if msg.contains("reserved") && msg.contains("own row")),
+            "expected grouped reserved refusal, got: {err:?}"
+        );
         Ok(())
     }
 }

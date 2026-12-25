@@ -676,7 +676,9 @@ impl Preview {
                 };
                 let drill = pad.hole.as_ref().map(|h| match &h.shape {
                     v1::HoleShape::Round { diameter_nm } => mm(*diameter_nm),
-                    v1::HoleShape::Slot { size, .. } => mm(size[0].min(size[1])),
+                    v1::HoleShape::Slot { size, .. } | v1::HoleShape::Rect { size, .. } => {
+                        mm(size[0].min(size[1]))
+                    }
                 });
                 let unplated = pad.hole.as_ref().is_some_and(|h| !h.plated);
                 let pin_one = !pin_one_marked && !pin1.is_empty() && pad.terminal == pin1;

@@ -28,6 +28,10 @@ pub struct PackageDefinition {
     /// max). When set, each axis is >= `envelope_nm[i]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_envelope_nm: Option<[Nm; 3]>,
+    /// Optional declared depth below the board seating plane (`z = 0`) for
+    /// mid-mount connectors whose body intentionally sits inside a board cutout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_mount_depth_nm: Option<Nm>,
     /// Where the 3D model comes from and its body materials.
     pub model: PackageModel,
     /// The model in the datum frame (`model_frame`).
@@ -160,6 +164,11 @@ impl PackageDefinition {
         self.clearance_envelope_nm().map(Nm::to_mm_f64)
     }
 
+    /// Declared mid-mount body depth below `z = 0` in millimetres (0 when not mid-mount).
+    pub fn mid_mount_depth_mm(&self) -> f64 {
+        self.mid_mount_depth_nm.map_or(0.0, Nm::to_mm_f64)
+    }
+
     /// A positive finite envelope (the placement is in range by type): the
     /// condition for a native envelope model.
     pub fn envelope_valid(&self) -> bool {
@@ -232,6 +241,9 @@ impl PackageDefinition {
                         .zip(self.envelope_nm)
                         .all(|(&max, nom)| max >= nom)
             })
+            && self
+                .mid_mount_depth_nm
+                .is_none_or(|d| d >= Nm::ZERO && d.to_mm_f64() <= 25.0)
             && self.datums.len() <= super::datum::MAX_PACKAGE_DATUMS
             && self.ports.len() <= MAX_PACKAGE_PORTS
             && self.ports.iter().all(MatingPort::within_bounds)
@@ -250,6 +262,9 @@ impl PackageDefinition {
             && self
                 .max_envelope_nm
                 .is_none_or(|m| finite_within(&m.map(Nm::to_mm_f64)))
+            && self
+                .mid_mount_depth_nm
+                .is_none_or(|d| finite_within(&[d.to_mm_f64()]))
             && self.ports.iter().all(MatingPort::geometry_finite)
     }
 

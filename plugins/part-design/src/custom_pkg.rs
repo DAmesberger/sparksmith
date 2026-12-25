@@ -75,6 +75,8 @@ pub struct CustomPkgWork {
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_envelope_max: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub has_mid_mount_depth: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_logical_terminals: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_pads: bool,
@@ -113,6 +115,7 @@ impl CustomPkgWork {
         self.has_package_code = false;
         self.has_mounting = false;
         self.has_envelope_max = false;
+        self.has_mid_mount_depth = false;
         self.has_logical_terminals = false;
         self.has_pads = false;
         self.has_custom_pads = false;
@@ -327,6 +330,9 @@ fn create_package_params(state: &State, dry_run: bool) -> String {
     if state.custom.has_envelope_max {
         push_ref(&mut parts, "envelope_max_mm", "/envelope_max_mm");
     }
+    if state.custom.has_mid_mount_depth {
+        push_ref(&mut parts, "mid_mount_depth_mm", "/mid_mount_depth_mm");
+    }
     push_ref(&mut parts, "terminals", "/terminals");
     if state.custom.has_logical_terminals {
         push_ref(&mut parts, "logical_terminals", "/logical_terminals");
@@ -446,6 +452,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 "/mounting".into(),
                 "/envelope_mm/0".into(),
                 "/envelope_max_mm/0".into(),
+                "/mid_mount_depth_mm".into(),
                 "/terminals/*/designation".into(),
                 "/terminals/*/unlanded".into(),
                 "/logical_terminals/0/name".into(),
@@ -762,6 +769,8 @@ pub fn replied(
                 envelope_mm: Option<IgnoredAny>,
                 #[serde(rename = "/envelope_max_mm/0", default)]
                 envelope_max_mm: Option<IgnoredAny>,
+                #[serde(rename = "/mid_mount_depth_mm", default)]
+                mid_mount_depth_mm: Option<IgnoredAny>,
                 #[serde(rename = "/terminals/*/designation", default)]
                 terminals: Vec<String>,
                 #[serde(rename = "/terminals/*/unlanded", default)]
@@ -844,6 +853,7 @@ pub fn replied(
             state.custom.has_package_code = has_text(&seen.package_code);
             state.custom.has_mounting = has_text(&seen.mounting);
             state.custom.has_envelope_max = seen.envelope_max_mm.is_some();
+            state.custom.has_mid_mount_depth = seen.mid_mount_depth_mm.is_some();
             state.custom.has_logical_terminals = seen.logical_terminals.is_some();
             state.custom.has_pads = seen.pads.is_some();
             state.custom.has_custom_pads = seen.custom_pads.is_some();
@@ -1090,10 +1100,16 @@ mod tests {
         assert!(params.contains(r#""pads":{"$ref":"blob:custom-to252","at":"/pads"}"#), "{params}");
         assert!(params.contains(r#""custom_pads":{"$ref":"blob:custom-to252","at":"/custom_pads"}"#), "{params}");
 
-        // Verify the custom-package schema and prompt document C2, C3, and E1 fields.
+        // Verify the custom-package schema and prompt document C2, C3, E1, G1b, G6a, and G6b fields.
         let schema = include_str!("../../../library/assist/workflows/part-design/harnesses/baseline/schemas/custom-package.json");
         let prompt = include_str!("../../../library/assist/workflows/part-design/harnesses/baseline/prompts/custom-package.md");
-        for needle in ["mask_expansion_mm", "mask_windows", "unlanded", "keepouts"] {
+        for needle in [
+            "mask_expansion_mm",
+            "mask_windows",
+            "unlanded",
+            "keepouts",
+            "mid_mount_depth_mm",
+        ] {
             assert!(schema.contains(needle), "custom-package.json schema must document {needle}");
             assert!(prompt.contains(needle), "custom-package.md prompt must document {needle}");
         }

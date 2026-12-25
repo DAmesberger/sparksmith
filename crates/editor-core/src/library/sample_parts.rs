@@ -104,6 +104,7 @@ fn sample(name: &str, kind: Kind<'_>, refs: SampleRefs, layout: Layout) -> Resul
             .collect(),
         envelope_nm: layout.envelope.map(typical_nm),
         max_envelope_nm: None,
+        mid_mount_depth_nm: None,
         model: PackageModel::default(),
         // An envelope keeps the layout's lift above the lands. A chip's
         // lead contacts are on the seating plane, so its body lifts only

@@ -711,6 +711,15 @@ fn fabrication_sheets(data: &DrawingData) -> Result<Vec<Page>> {
                     k,
                 );
             }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let corners = HoleFeature::rect_corners(at, size, rotation_deg);
+                page.polyline(&view.map_all(&corners), true, &Stroke::new(0.08, FAINT));
+                symbol(&mut page, view.map(at), sym_r, k);
+            }
         }
     }
     // Overall dimensions.

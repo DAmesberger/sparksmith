@@ -392,6 +392,14 @@ pub fn hole_contour(hole: &Hole, grow: f64) -> Option<Contour> {
             let r = width / 2.0;
             rounded([length, width], grow, [r; 4])?.rotated(angle_mdeg.to_degrees_f64())
         }
+        HoleShape::Rect {
+            width_nm,
+            length_nm,
+            angle_mdeg,
+        } => {
+            let (width, length) = (width_nm.to_mm_f64(), length_nm.to_mm_f64());
+            rounded([length, width], grow, [0.0; 4])?.rotated(angle_mdeg.to_degrees_f64())
+        }
     };
     Some(contour.translated(hole.offset()))
 }
@@ -720,6 +728,34 @@ mod tests {
             drilled(&round, 0.025),
             Some(Contour::Circle { radius, .. }) if (radius - 0.525).abs() < 1e-12
         ));
+
+        // Bourns PEC11R 1.8 x 2.6 mm rectangular plated opening rotated 90 deg:
+        // exact 1.8 x 2.6 mm bore, grown by 0.025 mm plating wall on each side.
+        let rect_hole = Hole {
+            shape: HoleShape::Rect {
+                width_nm: nm(1.8),
+                length_nm: nm(2.6),
+                angle_mdeg: deg(90.0),
+            },
+            plated: true,
+            offset: pt([0.0, 0.0]),
+        };
+        let rect_bore = bore(&rect_hole).ok_or_else(|| Error::Verification("none".into()))?;
+        assert!(matches!(rect_bore, Contour::Outline(_)));
+        let (blo, bhi) = rect_bore.bounds(1e-5)?;
+        close(blo[0], -0.9, 1e-4);
+        close(bhi[0], 0.9, 1e-4);
+        close(blo[1], -1.3, 1e-4);
+        close(bhi[1], 1.3, 1e-4);
+        close(rect_bore.area(), 1.8 * 2.6, 1e-4);
+
+        let rect_wall =
+            drilled(&rect_hole, 0.025).ok_or_else(|| Error::Verification("none".into()))?;
+        let (wlo, whi) = rect_wall.bounds(1e-5)?;
+        close(wlo[0], -0.925, 1e-4);
+        close(whi[0], 0.925, 1e-4);
+        close(wlo[1], -1.325, 1e-4);
+        close(whi[1], 1.325, 1e-4);
         Ok(())
     }
 

@@ -1286,7 +1286,7 @@ fn ap2112k_ratings_recover_nominal_voltage_and_current_capability_with_citations
 }
 
 /// Minimal WinAnsi-encoded PDF fixture so `°`, `±`, `µ`, `§` and `–` extract
-/// back as exact Unicode characters from `pdf-extract`.
+/// back as exact Unicode characters from `hayro`.
 fn winansi_text_pdf(pages: &[&str]) -> Vec<u8> {
     let escape = |line: &str| -> String {
         let mut out = String::with_capacity(line.len());

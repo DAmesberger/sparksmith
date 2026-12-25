@@ -1,5 +1,5 @@
 //! How datasheets reach a model: each is read on this computer, its text
-//! taken from each page (`pdf-extract`), and for a model with vision any
+//! taken from each page (`hayro-interpret`), and for a model with vision any
 //! page rendered on request (`assist.document_page`, `hayro`), so drawings
 //! are one call away and only the pages it asks for cost context.
 //!
@@ -285,28 +285,41 @@ struct TextSpan {
     last_y: f64,
     last_glyph_w: f64,
     last_fs: f64,
+    last_glyph_text: String,
+    last_has_positive_width: bool,
+    has_positive_width: bool,
     along_start: f64,
     along_end: f64,
+    non_space_end: f64,
+    non_space_last_x: f64,
+    non_space_last_y: f64,
+    non_space_last_glyph_w: f64,
+    non_space_last_fs: f64,
+    trailing_spaces: u32,
     perp: f64,
     max_fs: f64,
     starts_with_space: bool,
     ends_with_space: bool,
 }
 
-/// Layout-aware `pdf_extract::OutputDev` that:
-/// - honors PDF page `/Rotate` (`90`/`180`/`270`) into upright viewer space,
+/// Layout-aware text accumulator driven by [`HayroLayoutDevice`] that:
+/// - works in viewer-upright coordinates (`page.initial_transform(true)`),
+///   honoring PDF `/Rotate` (`90`/`180`/`270`) and `/CropBox`,
+/// - deduplicates fake-bold overprints (`Fill`+`Stroke` and shifted overprint
+///   passes) when positive font metrics exist without harming narrow double
+///   letters (`ll`) or zero-width CAD font strings (`"48.00"`),
 /// - groups characters along each run's own rotated baseline vector `(ux, uy)`
 ///   so vertical pin labels (`PD3`) and sideways tables stay intact,
-/// - checks horizontal gaps and baseline jumps on **every** character so
-///   adjacent table columns separated by `Tc`, `TJ`, `Td`/`Tm`, or CTM shifts
-///   never fuse,
+/// - sorts stream-contiguous same-line span groups visually left-to-right to
+///   recover RTL character streams and out-of-order subscripts without
+///   interleaving multi-column prose,
+/// - trims trailing spaces on spans overlapped by a following subscript span,
 /// - rejoins wrapped left-column table cells split across vertically centered
 ///   sibling columns, and
 /// - maps Symbol-font PUA codepoints (`U+F020..=U+F0FF`) to real Unicode.
+#[derive(Default)]
 struct LayoutTextOutput {
     out: String,
-    rotation_deg: i32,
-    page_ctm: pdf_extract::Transform,
     spans: Vec<TextSpan>,
 }
 
@@ -411,42 +424,109 @@ fn unit_baseline(bx: f64, by: f64) -> (f64, f64) {
     }
 }
 
-/// Build the affine transform mapping PDF user space into upright top-down
-/// viewer coordinates for a page with `/Rotate` = `rotation_deg`.
-fn page_viewer_ctm(media_box: &pdf_extract::MediaBox, rotation_deg: i32) -> pdf_extract::Transform {
-    match rotation_deg.rem_euclid(360) {
-        90 => pdf_extract::Transform::row_major(
-            0.0,
-            1.0,
-            1.0,
-            0.0,
-            -media_box.lly,
-            -media_box.llx,
-        ),
-        180 => pdf_extract::Transform::row_major(
-            -1.0,
-            0.0,
-            0.0,
-            1.0,
-            media_box.urx,
-            -media_box.lly,
-        ),
-        270 => pdf_extract::Transform::row_major(
-            0.0,
-            -1.0,
-            -1.0,
-            0.0,
-            media_box.ury,
-            media_box.urx,
-        ),
-        _ => pdf_extract::Transform::row_major(
-            1.0,
-            0.0,
-            0.0,
-            -1.0,
-            -media_box.llx,
-            media_box.ury,
-        ),
+/// Partition `spans` into stream-contiguous same-baseline groups, stable-sort
+/// each group visually left-to-right by `along_start`, and drop duplicate
+/// fake-bold overprinted spans within each group.
+fn sort_same_line_groups_and_dedup(spans: &mut Vec<TextSpan>) {
+    if spans.len() < 2 {
+        return;
+    }
+    let mut keep = vec![true; spans.len()];
+    let mut start = 0;
+    while start < spans.len() {
+        let g_ux = spans[start].ux;
+        let g_uy = spans[start].uy;
+        let mut g_anchor_perp = spans[start].perp;
+        let mut g_max_fs = spans[start].max_fs;
+        let mut end = start + 1;
+        while end < spans.len() {
+            let same_orient = spans[end].ux * g_ux + spans[end].uy * g_uy >= SAME_ORIENT_DOT;
+            let ref_fs = g_max_fs.max(spans[end].max_fs).max(1.0);
+            let same_line = (spans[end].perp - g_anchor_perp).abs() <= ref_fs * 0.5;
+            if !(same_orient && same_line) {
+                break;
+            }
+            if spans[end].max_fs > g_max_fs {
+                g_max_fs = spans[end].max_fs;
+                g_anchor_perp = spans[end].perp;
+            }
+            end += 1;
+        }
+        if end - start > 1 {
+            spans[start..end].sort_by(|a, b| a.along_start.total_cmp(&b.along_start));
+            let mut last_kept = start;
+            for idx in (start + 1)..end {
+                let prev = &spans[last_kept];
+                let curr = &spans[idx];
+                let prev_trimmed = prev.text.trim();
+                let curr_trimmed = curr.text.trim();
+                let is_dup = curr.has_positive_width
+                    && prev.has_positive_width
+                    && !curr_trimmed.is_empty()
+                    && curr_trimmed == prev_trimmed
+                    && {
+                        let ref_fs = curr.max_fs.max(prev.max_fs).max(1.0);
+                        let span_w = (curr.along_end - curr.along_start)
+                            .min(prev.along_end - prev.along_start)
+                            .max(curr.first_glyph_w.min(prev.first_glyph_w));
+                        let max_dx = (0.12 * ref_fs).min(0.25 * span_w);
+                        (curr.along_start - prev.along_start).abs() <= max_dx
+                            && (curr.perp - prev.perp).abs() <= 0.12 * ref_fs
+                    };
+                if is_dup {
+                    keep[idx] = false;
+                } else {
+                    last_kept = idx;
+                }
+            }
+        }
+        start = end;
+    }
+    if keep.iter().any(|&k| !k) {
+        let mut idx = 0;
+        spans.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+}
+
+/// Trim trailing whitespace from any span whose padded trailing spaces overlap
+/// the following same-line span (e.g. `"V   "` followed by subscript `"CC"`).
+fn trim_overlapping_trailing_spaces(spans: &mut Vec<TextSpan>) {
+    let mut dropped_any = false;
+    for i in 0..spans.len().saturating_sub(1) {
+        if !spans[i].ends_with_space {
+            continue;
+        }
+        let same_orient =
+            spans[i].ux * spans[i + 1].ux + spans[i].uy * spans[i + 1].uy >= SAME_ORIENT_DOT;
+        if !same_orient {
+            continue;
+        }
+        let ref_fs = spans[i].max_fs.max(spans[i + 1].max_fs).max(1.0);
+        let d_perp = (spans[i + 1].perp - spans[i].perp).abs();
+        if d_perp <= ref_fs * 0.5 && spans[i].along_end > spans[i + 1].along_start + ref_fs * 0.1 {
+            let trimmed_len = spans[i].text.trim_end().len();
+            if trimmed_len < spans[i].text.len() {
+                spans[i].text.truncate(trimmed_len);
+                spans[i].ends_with_space = false;
+                spans[i].trailing_spaces = 0;
+                if trimmed_len > 0 {
+                    spans[i].along_end = spans[i].non_space_end;
+                    spans[i].last_x = spans[i].non_space_last_x;
+                    spans[i].last_y = spans[i].non_space_last_y;
+                    spans[i].last_glyph_w = spans[i].non_space_last_glyph_w;
+                    spans[i].last_fs = spans[i].non_space_last_fs;
+                } else {
+                    dropped_any = true;
+                }
+            }
+        }
+    }
+    if dropped_any {
+        spans.retain(|s| !s.text.is_empty());
     }
 }
 
@@ -513,32 +593,129 @@ fn reorder_wrapped_cells(spans: &mut [TextSpan]) {
 impl LayoutTextOutput {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_rotation(0)
+        Self::default()
     }
 
-    fn with_rotation(rotation_deg: i32) -> Self {
-        Self {
-            out: String::new(),
-            rotation_deg: match rotation_deg.rem_euclid(360) {
-                90 => 90,
-                180 => 180,
-                270 => 270,
-                _ => 0,
-            },
-            page_ctm: pdf_extract::Transform::identity(),
-            spans: Vec::new(),
+    #[allow(clippy::too_many_arguments)]
+    fn push_glyph(
+        &mut self,
+        ch: &str,
+        x: f64,
+        y: f64,
+        ux: f64,
+        uy: f64,
+        fs: f64,
+        glyph_w: f64,
+        has_positive_width: bool,
+    ) {
+        if ch.is_empty() {
+            return;
         }
+        let mapped = symbol_pua::map_symbol_pua(ch);
+        let is_space = mapped.chars().all(char::is_whitespace);
+        let along = x * ux + y * uy;
+        let perp = -x * uy + y * ux;
+
+        if let Some(span) = self.spans.last_mut() {
+            let same_orient = ux * span.ux + uy * span.uy >= SAME_ORIENT_DOT;
+            if same_orient {
+                let ref_fs = fs.max(span.last_fs).max(1.0);
+                let dx = x - span.last_x;
+                let dy = y - span.last_y;
+                let step_along = dx * ux + dy * uy;
+                let d_perp = (-dx * uy + dy * ux).abs();
+                if has_positive_width
+                    && span.last_has_positive_width
+                    && !is_space
+                    && span.last_glyph_text == mapped.as_ref()
+                {
+                    let max_dx = (0.12 * ref_fs).min(0.25 * glyph_w.min(span.last_glyph_w));
+                    if step_along.abs() <= max_dx && d_perp <= 0.12 * ref_fs {
+                        return;
+                    }
+                }
+                let gap = step_along - span.last_glyph_w;
+                let split_after_padding =
+                    !is_space && has_positive_width && span.trailing_spaces >= 2;
+                if !split_after_padding
+                    && d_perp <= ref_fs * 0.5
+                    && gap <= ref_fs * SPAN_GAP_RATIO
+                    && step_along >= -ref_fs * 0.05
+                {
+                    let gap_fs = fs.min(span.last_fs).max(1.0);
+                    if !is_space && !span.ends_with_space && gap > gap_fs * WORD_GAP_RATIO {
+                        span.text.push(' ');
+                    }
+                    span.text.push_str(&mapped);
+                    span.last_x = x;
+                    span.last_y = y;
+                    span.last_glyph_w = glyph_w;
+                    span.last_fs = fs;
+                    span.last_glyph_text.clear();
+                    span.last_glyph_text.push_str(&mapped);
+                    span.last_has_positive_width = has_positive_width;
+                    span.has_positive_width = span.has_positive_width && has_positive_width;
+                    span.along_start = span.along_start.min(along);
+                    span.along_end = span.along_end.max(along + glyph_w);
+                    span.max_fs = span.max_fs.max(fs);
+                    span.ends_with_space = is_space;
+                    if is_space {
+                        span.trailing_spaces = span.trailing_spaces.saturating_add(1);
+                    } else {
+                        span.trailing_spaces = 0;
+                        span.non_space_end = span.non_space_end.max(along + glyph_w);
+                        span.non_space_last_x = x;
+                        span.non_space_last_y = y;
+                        span.non_space_last_glyph_w = glyph_w;
+                        span.non_space_last_fs = fs;
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.spans.push(TextSpan {
+            text: mapped.as_ref().to_owned(),
+            ux,
+            uy,
+            first_x: x,
+            first_y: y,
+            first_glyph_w: glyph_w,
+            first_fs: fs,
+            last_x: x,
+            last_y: y,
+            last_glyph_w: glyph_w,
+            last_fs: fs,
+            last_glyph_text: mapped.into_owned(),
+            last_has_positive_width: has_positive_width,
+            has_positive_width,
+            along_start: along,
+            along_end: along + glyph_w,
+            non_space_end: if is_space { along } else { along + glyph_w },
+            non_space_last_x: x,
+            non_space_last_y: y,
+            non_space_last_glyph_w: glyph_w,
+            non_space_last_fs: fs,
+            trailing_spaces: u32::from(is_space),
+            perp,
+            max_fs: fs,
+            starts_with_space: is_space,
+            ends_with_space: is_space,
+        });
     }
 
     fn flush_spans(&mut self) {
         if self.spans.is_empty() {
             return;
         }
+        sort_same_line_groups_and_dedup(&mut self.spans);
+        trim_overlapping_trailing_spaces(&mut self.spans);
         reorder_wrapped_cells(&mut self.spans);
         let mut prev: Option<&TextSpan> = None;
         for span in &self.spans {
             if let Some(prev) = prev {
                 let ref_fs = span.first_fs.max(prev.last_fs).max(1.0);
+                let gap_fs = span.first_fs.min(prev.last_fs).max(1.0);
                 let same_orient = span.ux * prev.ux + span.uy * prev.uy >= SAME_ORIENT_DOT;
                 if !same_orient {
                     let prev_end_x = prev.last_x + prev.last_glyph_w * prev.ux;
@@ -568,7 +745,7 @@ impl LayoutTextOutput {
                     if !broke_line
                         && !span.starts_with_space
                         && !prev.ends_with_space
-                        && (gap > ref_fs * WORD_GAP_RATIO
+                        && (gap > gap_fs * WORD_GAP_RATIO
                             || step_along + span.first_glyph_w < -ref_fs * 0.5)
                     {
                         self.out.push(' ');
@@ -587,119 +764,124 @@ impl LayoutTextOutput {
     }
 }
 
-impl pdf_extract::OutputDev for LayoutTextOutput {
-    fn begin_page(
+/// `hayro_interpret::Device` that captures positioned Unicode glyphs in upright
+/// viewer coordinates and feeds them into [`LayoutTextOutput`].
+#[derive(Default)]
+struct HayroLayoutDevice {
+    layout: LayoutTextOutput,
+    /// `(glyph_count, rounded_first_x, rounded_first_y)` of the immediately
+    /// preceding `DrawMode::Fill` run, used to skip the duplicate `Stroke` pass
+    /// of PDF `FillStroke` (`2 Tr`) fake-bold text.
+    last_fill_sig: Option<(usize, i64, i64)>,
+}
+
+impl HayroLayoutDevice {
+    fn finish(self) -> String {
+        self.layout.finish()
+    }
+}
+
+impl hayro_interpret::Device<'_> for HayroLayoutDevice {
+    fn draw_path(
         &mut self,
-        _page_num: u32,
-        media_box: &pdf_extract::MediaBox,
-        _art_box: Option<(f64, f64, f64, f64)>,
-    ) -> std::result::Result<(), pdf_extract::OutputError> {
-        self.flush_spans();
-        self.page_ctm = page_viewer_ctm(media_box, self.rotation_deg);
-        Ok(())
+        _: &hayro::kurbo::BezPath,
+        _: hayro_interpret::DrawProps<'_>,
+        _: &hayro_interpret::DrawMode,
+    ) {
     }
 
-    fn end_page(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
-        self.flush_spans();
-        Ok(())
+    fn push_clip_path(&mut self, _: &hayro_interpret::ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro_interpret::SoftMask<'_>>,
+        _: hayro_interpret::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
     }
 
-    fn output_character(
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_image(
         &mut self,
-        trm: &pdf_extract::Transform,
-        width: f64,
-        _spacing: f64,
-        font_size: f64,
-        ch: &str,
-    ) -> std::result::Result<(), pdf_extract::OutputError> {
-        if ch.is_empty() {
-            return Ok(());
+        _: hayro_interpret::Image<'_, '_>,
+        _: hayro_interpret::ImageDrawProps<'_>,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &hayro_interpret::font::GlyphRun<'_, '_>,
+        props: hayro_interpret::DrawProps<'_>,
+        draw_mode: &hayro_interpret::DrawMode,
+    ) {
+        if matches!(draw_mode, hayro_interpret::DrawMode::Invisible) {
+            return;
         }
-        let mapped = symbol_pua::map_symbol_pua(ch);
-        let position = trm.post_transform(&self.page_ctm);
-        let (x, y) = (position.m31, position.m32);
-        let (ux, uy) = unit_baseline(position.m11, position.m12);
-        let sx = trm.m11.hypot(trm.m12);
-        let sy = trm.m21.hypot(trm.m22);
-        let scale = if sx > 0.0 && sy > 0.0 {
-            (sx * sy).sqrt()
+        let glyphs = glyph_run.glyphs();
+        if glyphs.is_empty() {
+            return;
+        }
+        let first_t = props.transform * glyphs[0].transform();
+        let [_, _, _, _, fe, ff] = first_t.as_coeffs();
+        let sig = (
+            glyphs.len(),
+            (fe * 10.0).round() as i64,
+            (ff * 10.0).round() as i64,
+        );
+        if matches!(draw_mode, hayro_interpret::DrawMode::Stroke(_))
+            && self.last_fill_sig == Some(sig)
+        {
+            self.last_fill_sig = None;
+            return;
+        }
+        if matches!(draw_mode, hayro_interpret::DrawMode::Fill(_)) {
+            self.last_fill_sig = Some(sig);
         } else {
-            sx.max(sy)
-        };
-        let fs = (font_size.abs() * scale).max(1.0);
-        let effective_w = if width.is_finite() && width > 0.0 {
-            width.min(2.0)
-        } else {
-            fallback_glyph_width(&mapped)
-        };
-        let advance_scale = if sx > 0.0 { sx } else { scale };
-        let glyph_w = effective_w * font_size.abs() * advance_scale;
-        let is_space = mapped.chars().all(char::is_whitespace);
-        let along = x * ux + y * uy;
-        let perp = -x * uy + y * ux;
+            self.last_fill_sig = None;
+        }
 
-        if let Some(span) = self.spans.last_mut() {
-            let same_orient = ux * span.ux + uy * span.uy >= SAME_ORIENT_DOT;
-            if same_orient {
-                let ref_fs = fs.max(span.last_fs).max(1.0);
-                let dx = x - span.last_x;
-                let dy = y - span.last_y;
-                let step_along = dx * ux + dy * uy;
-                let d_perp = (-dx * uy + dy * ux).abs();
-                let gap = step_along - span.last_glyph_w;
-                if d_perp <= ref_fs * 0.5
-                    && gap <= ref_fs * SPAN_GAP_RATIO
-                    && step_along + glyph_w >= -ref_fs * 0.5
-                {
-                    if !is_space && !span.ends_with_space && gap > ref_fs * WORD_GAP_RATIO {
-                        span.text.push(' ');
-                    }
-                    span.text.push_str(&mapped);
-                    span.last_x = x;
-                    span.last_y = y;
-                    span.last_glyph_w = glyph_w;
-                    span.last_fs = fs;
-                    span.along_start = span.along_start.min(along);
-                    span.along_end = span.along_end.max(along + glyph_w);
-                    span.max_fs = span.max_fs.max(fs);
-                    span.ends_with_space = is_space;
-                    return Ok(());
-                }
+        for glyph in glyphs {
+            let Some(bf) = glyph.as_unicode() else {
+                continue;
+            };
+            let raw_str: String = match bf {
+                hayro_cmap::BfString::Char(c) => c.to_string(),
+                hayro_cmap::BfString::String(s) => s,
+            };
+            if raw_str.is_empty() {
+                continue;
             }
+            let mapped = symbol_pua::map_symbol_pua(&raw_str);
+            let t = props.transform * glyph.transform();
+            let [a, b, c, d, x, y] = t.as_coeffs();
+            let (ux, uy) = unit_baseline(a, b);
+            let sx = (a * 1000.0).hypot(b * 1000.0);
+            let sy = (c * 1000.0).hypot(d * 1000.0);
+            let fs = (if sx > 0.0 && sy > 0.0 {
+                (sx * sy).sqrt()
+            } else {
+                sx.max(sy)
+            })
+            .max(1.0);
+            let adv_opt = match &**glyph {
+                hayro_interpret::font::Glyph::Outline(g) => g.advance_width().map(f64::from),
+                hayro_interpret::font::Glyph::Type3(g) => g.advance_width().map(f64::from),
+            };
+            let (glyph_w, has_positive_width) = match adv_opt {
+                Some(w) if w.is_finite() && w > 0.0 => {
+                    let advance_scale = if sx > 0.0 { sx } else { fs };
+                    ((w / 1000.0).min(2.0) * advance_scale, true)
+                }
+                _ => (fallback_glyph_width(&mapped) * fs, false),
+            };
+            self.layout
+                .push_glyph(&mapped, x, y, ux, uy, fs, glyph_w, has_positive_width);
         }
-
-        self.spans.push(TextSpan {
-            text: mapped.into_owned(),
-            ux,
-            uy,
-            first_x: x,
-            first_y: y,
-            first_glyph_w: glyph_w,
-            first_fs: fs,
-            last_x: x,
-            last_y: y,
-            last_glyph_w: glyph_w,
-            last_fs: fs,
-            along_start: along,
-            along_end: along + glyph_w,
-            perp,
-            max_fs: fs,
-            starts_with_space: is_space,
-            ends_with_space: is_space,
-        });
-        Ok(())
-    }
-
-    fn begin_word(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
-        Ok(())
-    }
-
-    fn end_word(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
-        Ok(())
-    }
-
-    fn end_line(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
-        Ok(())
     }
 }
 
@@ -728,161 +910,39 @@ fn catch_pdf_panic<T>(
     }
 }
 
-/// Read the inheritable `/Rotate` degree value (`0`, `90`, `180`, or `270`)
-/// from a PDF page dictionary or its ancestor `/Pages` tree.
-fn page_rotation_degrees(doc: &pdf_extract::Document, page_id: pdf_extract::ObjectId) -> i32 {
-    let mut current = Some(page_id);
-    for _ in 0..32 {
-        let Some(id) = current else {
-            break;
-        };
-        let Ok(dict) = doc.get_dictionary(id) else {
-            break;
-        };
-        if let Ok(obj) = dict.get(b"Rotate") {
-            let resolved = match obj {
-                pdf_extract::Object::Reference(r) => doc.get_object(*r).ok(),
-                other => Some(other),
-            };
-            if let Some(deg) = resolved.and_then(|o| match o {
-                pdf_extract::Object::Integer(i) => Some(*i),
-                pdf_extract::Object::Real(f) if f.is_finite() => Some(f.round() as i64),
-                _ => None,
-            }) {
-                return match deg.rem_euclid(360) {
-                    90 => 90,
-                    180 => 180,
-                    270 => 270,
-                    _ => 0,
-                };
-            }
-        }
-        current = dict.get(b"Parent").and_then(|p| p.as_reference()).ok();
-    }
-    0
+fn open_pdf(bytes: Arc<Vec<u8>>) -> std::result::Result<hayro_syntax::Pdf, String> {
+    hayro_syntax::Pdf::new_with_password(bytes, "")
+        .map_err(|e| format!("the PDF could not be opened: {e:?}"))
 }
 
-fn resolve_pdf_name<'a>(
-    obj: Option<&'a pdf_extract::Object>,
-    indirect_names: &'a BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
-) -> Option<&'a [u8]> {
-    match obj? {
-        pdf_extract::Object::Name(name) => Some(name.as_slice()),
-        pdf_extract::Object::Reference(id) => indirect_names.get(id).map(Vec::as_slice),
-        _ => None,
-    }
-}
+fn extract_pages_with_layout(bytes: Arc<Vec<u8>>) -> std::result::Result<Vec<String>, String> {
+    use hayro_interpret::util::TransformExt as _;
 
-fn sanitize_pdf_dict(
-    dict: &mut pdf_extract::Dictionary,
-    indirect_names: &BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
-    depth: usize,
-) {
-    if depth > 32 {
-        return;
-    }
-    let subtype = resolve_pdf_name(dict.get(b"Subtype").ok(), indirect_names);
-    if subtype == Some(b"Type0") {
-        if let Some(enc) = resolve_pdf_name(dict.get(b"Encoding").ok(), indirect_names)
-            && enc != b"Identity-H"
-            && enc != b"Identity-V"
-        {
-            let replacement = if enc.ends_with(b"-V") {
-                b"Identity-V".to_vec()
-            } else {
-                b"Identity-H".to_vec()
-            };
-            dict.set("Encoding", pdf_extract::Object::Name(replacement));
-        }
-        if let Some(to_unicode) = resolve_pdf_name(dict.get(b"ToUnicode").ok(), indirect_names)
-            && to_unicode != b"Identity-H"
-        {
-            dict.remove(b"ToUnicode");
-        }
-    } else if subtype == Some(b"Type1")
-        && let Some(base_font) = resolve_pdf_name(dict.get(b"BaseFont").ok(), indirect_names)
-        && (base_font == b"ZapfDingbats" || base_font.ends_with(b"+ZapfDingbats"))
-        && dict.has(b"Encoding")
-    {
-        dict.remove(b"Encoding");
-    }
-
-    for (_, value) in dict.iter_mut() {
-        sanitize_pdf_object(value, indirect_names, depth + 1);
-    }
-}
-
-fn sanitize_pdf_object(
-    obj: &mut pdf_extract::Object,
-    indirect_names: &BTreeMap<pdf_extract::ObjectId, Vec<u8>>,
-    depth: usize,
-) {
-    if depth > 32 {
-        return;
-    }
-    match obj {
-        pdf_extract::Object::Dictionary(dict) => sanitize_pdf_dict(dict, indirect_names, depth),
-        pdf_extract::Object::Array(items) => {
-            for item in items {
-                sanitize_pdf_object(item, indirect_names, depth + 1);
-            }
-        }
-        pdf_extract::Object::Stream(stream) => {
-            sanitize_pdf_dict(&mut stream.dict, indirect_names, depth + 1);
-        }
-        _ => {}
-    }
-}
-
-/// Sanitize font dictionaries in `doc` to prevent known `pdf-extract 0.12`
-/// panics:
-/// - `Type0` fonts with non-Identity `/Encoding` names (e.g. `UniGB-UCS2-H`,
-///   `GBK-EUC-H`) or non-`Identity-H` `/ToUnicode` names.
-/// - `Type1` `ZapfDingbats` fonts carrying an `/Encoding` override (which
-///   causes `pdf-extract` to look up dingbat glyph names in `glyphnames`
-///   instead of `zapfglyphnames` and panic).
-fn sanitize_pdf_fonts(doc: &mut pdf_extract::Document) {
-    let indirect_names: BTreeMap<pdf_extract::ObjectId, Vec<u8>> = doc
-        .objects
-        .iter()
-        .filter_map(|(&id, obj)| match obj {
-            pdf_extract::Object::Name(name) => Some((id, name.clone())),
-            _ => None,
-        })
-        .collect();
-    for obj in doc.objects.values_mut() {
-        sanitize_pdf_object(obj, &indirect_names, 0);
-    }
-}
-
-fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
-    let mut doc = catch_pdf_panic("loading PDF", || {
-        let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|e| e.to_string())?;
-        if doc.is_encrypted() {
-            doc.decrypt("").map_err(|e| e.to_string())?;
-        }
-        Ok(doc)
-    })?;
-    sanitize_pdf_fonts(&mut doc);
-    let page_entries: Vec<(u32, pdf_extract::ObjectId)> = catch_pdf_panic("listing pages", || {
-        Ok(doc.get_pages().into_iter().collect())
-    })?;
-    if page_entries.is_empty() {
+    let pdf = catch_pdf_panic("loading PDF", || open_pdf(bytes))?;
+    let page_list = pdf.pages();
+    if page_list.is_empty() {
         return Err("the PDF contains no pages".into());
     }
-    let mut pages = Vec::with_capacity(page_entries.len());
+    let settings = hayro_interpret::InterpreterSettings::default();
+    let cache = hayro_interpret::InterpreterCache::new();
+    let mut pages = Vec::with_capacity(page_list.len());
     let mut first_err: Option<String> = None;
     let mut any_ok = false;
-    for (page_num, page_id) in page_entries {
-        let rotation_deg = catch_pdf_panic(&format!("page {page_num} metadata"), || {
-            Ok(page_rotation_degrees(&doc, page_id))
-        })
-        .unwrap_or(0);
+    for (idx, page) in page_list.iter().enumerate() {
+        let page_num = idx + 1;
         let page_result = catch_pdf_panic(&format!("page {page_num}"), || {
-            let mut output = LayoutTextOutput::with_rotation(rotation_deg);
-            pdf_extract::output_doc_page(&doc, &mut output, page_num)
-                .map_err(|e| e.to_string())?;
-            Ok(output.finish())
+            let (w, h) = page.render_dimensions();
+            let initial = page.initial_transform(true).to_kurbo();
+            let mut ctx = hayro_interpret::Context::new(
+                initial,
+                hayro::kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
+                &cache,
+                pdf.xref(),
+                settings.clone(),
+            );
+            let mut dev = HayroLayoutDevice::default();
+            hayro_interpret::interpret_page(page, &mut ctx, &mut dev);
+            Ok(dev.finish())
         });
         match page_result {
             Ok(text) => {
@@ -890,21 +950,10 @@ fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, S
                 pages.push(text);
             }
             Err(err) => {
-                let fallback = catch_pdf_panic(&format!("page {page_num} lopdf fallback"), || {
-                    doc.extract_text(&[page_num]).map_err(|e| e.to_string())
-                });
-                match fallback {
-                    Ok(text) if !text.trim().is_empty() => {
-                        any_ok = true;
-                        pages.push(text);
-                    }
-                    _ => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        pages.push(String::new());
-                    }
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
+                pages.push(String::new());
             }
         }
     }
@@ -918,7 +967,7 @@ fn extract_pages_with_layout(bytes: &[u8]) -> std::result::Result<Vec<String>, S
 /// blanks shortened: layout whitespace costs tokens and tells a model little,
 /// while table column separators remain distinct.
 pub fn extract_page_text(bytes: Arc<Vec<u8>>) -> std::result::Result<Vec<String>, String> {
-    let pages = isolated(move || extract_pages_with_layout(&bytes))??;
+    let pages = isolated(move || extract_pages_with_layout(bytes))??;
     Ok(pages.iter().map(|p| tidy(p)).collect())
 }
 
@@ -986,7 +1035,7 @@ fn tidy(page: &str) -> String {
 /// The page count of a PDF hayro can open, on its own thread.
 fn renderable_pages(bytes: Arc<Vec<u8>>) -> Option<u32> {
     isolated(move || {
-        let pdf = hayro::hayro_syntax::Pdf::new(bytes).ok()?;
+        let pdf = open_pdf(bytes).ok()?;
         u32::try_from(pdf.pages().len()).ok()
     })
     .ok()
@@ -1460,8 +1509,7 @@ fn page_pixmap(
     page: u32,
     long_side: f32,
 ) -> std::result::Result<hayro::vello_cpu::Pixmap, String> {
-    let pdf = hayro::hayro_syntax::Pdf::new(bytes)
-        .map_err(|e| format!("the PDF could not be opened: {e:?}"))?;
+    let pdf = open_pdf(bytes)?;
     let pages = pdf.pages();
     let index = usize::try_from(page.saturating_sub(1)).map_err(|e| e.to_string())?;
     let Some(page) = pages.get(index) else {
@@ -1474,7 +1522,7 @@ fn page_pixmap(
     Ok(hayro::render(
         page,
         &hayro::RenderCache::new(),
-        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro_interpret::InterpreterSettings::default(),
         &hayro::RenderSettings::default(),
         &hayro::PixmapSettings {
             x_scale: scale,
@@ -2262,34 +2310,17 @@ ET";
 
     #[test]
     fn zero_width_cad_glyphs_stay_intact_while_preserving_words_and_columns() -> Result<()> {
-        use pdf_extract::OutputDev as _;
-
-        let media_box = pdf_extract::MediaBox {
-            llx: 0.0,
-            lly: 0.0,
-            urx: 595.0,
-            ury: 842.0,
-        };
         let mut out = LayoutTextOutput::new();
-        out.begin_page(1, &media_box, None)
-            .map_err(|e| Error::Protocol(e.to_string()))?;
 
         let emit = |out: &mut LayoutTextOutput,
                     scale: f64,
                     font_size: f64,
                     x: f64,
                     y_top: f64,
-                    ch: &str|
-         -> Result<()> {
-            // Invert flip_ctm (y_pdf = ury - y_top).
-            let trm =
-                pdf_extract::Transform::row_major(scale, 0.0, 0.0, scale, x, media_box.ury - y_top);
-            out.begin_word()
-                .map_err(|e| Error::Protocol(e.to_string()))?;
-            out.output_character(&trm, 0.0, 0.0, font_size, ch)
-                .map_err(|e| Error::Protocol(e.to_string()))?;
-            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
-            Ok(())
+                    ch: &str| {
+            let fs = (font_size * scale).max(1.0);
+            let glyph_w = fallback_glyph_width(ch) * fs;
+            out.push_glyph(ch, x, y_top, 1.0, 0.0, fs, glyph_w, false);
         };
 
         // 1. Individually positioned CAD label with missing font widths (width = 0.0)
@@ -2313,7 +2344,7 @@ ET";
             ("m", 146.067),
         ];
         for &(ch, x) in label {
-            emit(&mut out, 1.3399, 6.0, x, 100.0, ch)?;
+            emit(&mut out, 1.3399, 6.0, x, 100.0, ch);
         }
 
         // 2. Positioned CAD dimension callouts ("6.00", "0.875") with width = 0.0.
@@ -2324,7 +2355,7 @@ ET";
             ("0", 118.689),
         ];
         for &(ch, x) in callout_600 {
-            emit(&mut out, 1.3399, 4.0, x, 130.0, ch)?;
+            emit(&mut out, 1.3399, 4.0, x, 130.0, ch);
         }
         let callout_0875: &[(&str, f64)] = &[
             ("0", 123.993),
@@ -2334,7 +2365,7 @@ ET";
             ("5", 134.443),
         ];
         for &(ch, x) in callout_0875 {
-            emit(&mut out, 1.3399, 4.0, x, 150.0, ch)?;
+            emit(&mut out, 1.3399, 4.0, x, 150.0, ch);
         }
 
         // 3. Two words separated purely by a horizontal gap (no explicit space glyph)
@@ -2346,22 +2377,16 @@ ET";
             ("1", 121.341),
         ];
         for &(ch, x) in pin_1 {
-            emit(&mut out, 1.1628, 4.0, x, 170.0, ch)?;
+            emit(&mut out, 1.1628, 4.0, x, 170.0, ch);
         }
 
         // 4. Multi-column table row with width = 0.0 (each cell is a single Tj string
-        //    whose chars share one x coordinate because pdf_extract sees w0 == 0).
+        //    whose chars share one x coordinate because font advance width == 0).
         for &(cell, x) in &[("48.00", 75.866), ("0.80", 122.884), ("29.20", 170.876)] {
-            let trm =
-                pdf_extract::Transform::row_major(1.0, 0.0, 0.0, 1.0, x, media_box.ury - 200.0);
-            out.begin_word()
-                .map_err(|e| Error::Protocol(e.to_string()))?;
             for c in cell.chars() {
                 let mut buf = [0u8; 4];
-                out.output_character(&trm, 0.0, 0.0, 8.0, c.encode_utf8(&mut buf))
-                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                emit(&mut out, 1.0, 8.0, x, 200.0, c.encode_utf8(&mut buf));
             }
-            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
         }
 
         let text = tidy(&out.finish());
@@ -2560,53 +2585,37 @@ ET";
 
     #[test]
     fn vertical_rotated_pin_label_reassembles_intact() -> Result<()> {
-        use pdf_extract::OutputDev as _;
-
-        let media_box = pdf_extract::MediaBox {
-            llx: 0.0,
-            lly: 0.0,
-            urx: 612.0,
-            ury: 792.0,
-        };
         let mut out = LayoutTextOutput::new();
-        out.begin_page(1, &media_box, None)
-            .map_err(|e| Error::Protocol(e.to_string()))?;
 
         // Emit a 90-degree CCW rotated vertical pin label "(TXD1 / INT3) PD3"
-        // at x = 200, then adjacent vertical pin label "(INT5 / AIN3) PD4"
-        // at x = 212 (matching ATmega16U2/ATmega32U4 QFN/TQFP diagrams).
-        let emit_vertical = |out: &mut LayoutTextOutput, x: f64, y_start: f64, label: &str| -> Result<()> {
+        // at x = 200 (baseline goes upward along -Y in top-down viewer coords),
+        // then adjacent vertical pin label "(INT5 / AIN3) PD4" at x = 212
+        // (matching ATmega16U2/ATmega32U4 QFN/TQFP diagrams).
+        let emit_vertical = |out: &mut LayoutTextOutput, x: f64, y_start: f64, label: &str| {
             let fs = 7.0;
             let mut y = y_start;
-            out.begin_word()
-                .map_err(|e| Error::Protocol(e.to_string()))?;
             for c in label.chars() {
                 let mut buf = [0u8; 4];
                 let s = c.encode_utf8(&mut buf);
-                // 90-degree CCW rotation in PDF space: baseline goes along +Y.
-                let trm = pdf_extract::Transform::row_major(0.0, fs, -fs, 0.0, x, y);
                 let w = if c == ' ' { 0.28 } else { 0.62 };
-                out.output_character(&trm, w, 0.0, 1.0, s)
-                    .map_err(|e| Error::Protocol(e.to_string()))?;
-                y += w * fs;
+                let glyph_w = w * fs;
+                out.push_glyph(s, x, y, 0.0, -1.0, fs, glyph_w, true);
+                y -= glyph_w;
             }
-            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
-            Ok(())
         };
 
-        emit_vertical(&mut out, 200.0, 300.0, "(TXD1 / INT3) PD3")?;
-        emit_vertical(&mut out, 212.0, 300.0, "(INT5 / AIN3) PD4")?;
+        emit_vertical(&mut out, 200.0, 492.0, "(TXD1 / INT3) PD3");
+        emit_vertical(&mut out, 212.0, 492.0, "(INT5 / AIN3) PD4");
 
         // Followed by a normal horizontal pin label on the right side of the package.
         let mut hx = 280.0;
         for c in "PB3 (PDO / MISO)".chars() {
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            let trm = pdf_extract::Transform::row_major(7.0, 0.0, 0.0, 7.0, hx, 474.0);
             let w = if c == ' ' { 0.28 } else { 0.62 };
-            out.output_character(&trm, w, 0.0, 1.0, s)
-                .map_err(|e| Error::Protocol(e.to_string()))?;
-            hx += w * 7.0;
+            let glyph_w = w * 7.0;
+            out.push_glyph(s, hx, 318.0, 1.0, 0.0, 7.0, glyph_w, true);
+            hx += glyph_w;
         }
 
         let text = tidy(&out.finish());
@@ -2755,17 +2764,7 @@ ET";
 
     #[test]
     fn symbol_font_pua_characters_map_to_real_unicode_and_unknown_pua_preserved() -> Result<()> {
-        use pdf_extract::OutputDev as _;
-
-        let media_box = pdf_extract::MediaBox {
-            llx: 0.0,
-            lly: 0.0,
-            urx: 612.0,
-            ury: 792.0,
-        };
         let mut out = LayoutTextOutput::new();
-        out.begin_page(1, &media_box, None)
-            .map_err(|e| Error::Protocol(e.to_string()))?;
 
         let lines = [
             "For VR \u{F0B3} 2.5V",
@@ -2778,16 +2777,15 @@ ET";
             "Unknown \u{E123} kept",
         ];
         for (row, line) in lines.iter().enumerate() {
-            let y = 700.0 - (row as f64) * 16.0;
+            let y = 92.0 + (row as f64) * 16.0;
             let mut x = 72.0;
             for ch in line.chars() {
                 let mut buf = [0u8; 4];
                 let s = ch.encode_utf8(&mut buf);
-                let trm = pdf_extract::Transform::row_major(1.0, 0.0, 0.0, 1.0, x, y);
                 let w = if ch == ' ' || ch == '\u{F020}' { 0.28 } else { 0.6 };
-                out.output_character(&trm, w, 0.0, 10.0, s)
-                    .map_err(|e| Error::Protocol(e.to_string()))?;
-                x += w * 10.0;
+                let glyph_w = w * 10.0;
+                out.push_glyph(s, x, y, 1.0, 0.0, 10.0, glyph_w, true);
+                x += glyph_w;
             }
         }
         let text = tidy(&out.finish());
@@ -2818,292 +2816,360 @@ ET";
         assert_eq!(err, Err("corrupt stream".into()));
 
         let panicked: std::result::Result<i32, String> = catch_pdf_panic("page 3", || {
-            std::panic::resume_unwind(Box::new("simulated pdf-extract panic"))
+            std::panic::resume_unwind(Box::new("simulated pdf reader panic"))
         });
         assert!(
-            matches!(&panicked, Err(msg) if msg.contains("page 3") && msg.contains("simulated pdf-extract panic")),
+            matches!(&panicked, Err(msg) if msg.contains("page 3") && msg.contains("simulated pdf reader panic")),
             "expected clean Err from panicking extractor, got {panicked:?}"
         );
     }
 
-    #[test]
-    fn type0_cjk_encoding_font_sanitizes_and_extracts_ascii_without_panic() -> Result<()> {
-        use pdf_extract::{Dictionary, Document, Object, Stream};
-
-        let mut doc = Document::with_version("1.4");
-        let pages_id = doc.new_object_id();
-
-        let fd_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"FontDescriptor".to_vec())),
-            ("FontName", Object::Name(b"SimSun".to_vec())),
-            ("Flags", Object::Integer(4)),
-            (
-                "FontBBox",
-                Object::Array(vec![
-                    Object::Integer(0),
-                    Object::Integer(-141),
-                    Object::Integer(1000),
-                    Object::Integer(859),
-                ]),
-            ),
-            ("ItalicAngle", Object::Integer(0)),
-            ("Ascent", Object::Integer(859)),
-            ("Descent", Object::Integer(-141)),
-            ("CapHeight", Object::Integer(683)),
-            ("StemV", Object::Integer(0)),
-        ])));
-
-        let cid_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
-            ("BaseFont", Object::Name(b"SimSun".to_vec())),
-            (
-                "CIDSystemInfo",
-                Object::Dictionary(Dictionary::from_iter([
-                    ("Registry", Object::string_literal("Adobe")),
-                    ("Ordering", Object::string_literal("GB1")),
-                    ("Supplement", Object::Integer(2)),
-                ])),
-            ),
-            ("FontDescriptor", Object::Reference(fd_id)),
-            ("DW", Object::Integer(1000)),
-        ])));
-
-        let type0_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type0".to_vec())),
-            ("BaseFont", Object::Name(b"SimSun".to_vec())),
-            ("Encoding", Object::Name(b"UniGB-UCS2-H".to_vec())),
-            ("ToUnicode", Object::Name(b"UniGB-UCS2-H".to_vec())),
-            (
-                "DescendantFonts",
-                Object::Array(vec![Object::Reference(cid_font_id)]),
-            ),
-        ])));
-
-        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-        ])));
-
-        let content_bytes = b"BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (Pin 1 VDD 3.3V) Tj ET";
-        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
-
-        let resources = Dictionary::from_iter([(
-            "Font",
-            Object::Dictionary(Dictionary::from_iter([
-                ("F1", Object::Reference(helv_id)),
-                ("F2", Object::Reference(type0_font_id)),
-            ])),
-        )]);
-
-        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Page".to_vec())),
-            ("Parent", Object::Reference(pages_id)),
-            (
-                "MediaBox",
-                Object::Array(vec![
-                    Object::Integer(0),
-                    Object::Integer(0),
-                    Object::Integer(612),
-                    Object::Integer(792),
-                ]),
-            ),
-            ("Contents", Object::Reference(content_id)),
-            ("Resources", Object::Dictionary(resources)),
-        ])));
-
-        doc.objects.insert(
-            pages_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Pages".to_vec())),
-                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-                ("Count", Object::Integer(1)),
-            ])),
+    /// Assemble a minimal valid PDF 1.4 byte vector from raw indirect object bodies
+    /// (1-indexed; object 1 must be the `/Catalog`).
+    fn build_raw_pdf(objects: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (k, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", k + 1).as_bytes());
+        }
+        let xref = out.len();
+        let count = objects.len() + 1;
+        out.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
         );
-        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Catalog".to_vec())),
-            ("Pages", Object::Reference(pages_id)),
-        ])));
-        doc.trailer.set("Root", Object::Reference(catalog_id));
+        out
+    }
 
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes)?;
+    #[test]
+    fn type0_cjk_encoding_font_extracts_without_panic() -> Result<()> {
+        let content =
+            "BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (Pin 1 VDD 3.3V) Tj ET";
+        let pdf = build_raw_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /SimSun /Encoding /UniGB-UCS2-H /ToUnicode /UniGB-UCS2-H /DescendantFonts [7 0 R] >>".into(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SimSun /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /FontDescriptor 8 0 R /DW 1000 >>".into(),
+            "<< /Type /FontDescriptor /FontName /SimSun /Flags 4 /FontBBox [0 -141 1000 859] /ItalicAngle 0 /Ascent 859 /Descent -141 /CapHeight 683 /StemV 0 >>".into(),
+        ]);
 
-        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
         assert_eq!(pages.len(), 1);
         assert!(
             pages[0].contains("Pin 1 VDD 3.3V"),
-            "expected ASCII text extracted after Type0 font sanitization, got:\n{}",
+            "expected ASCII text extracted alongside Type0 UniGB-UCS2-H font, got:\n{}",
             pages[0]
         );
         Ok(())
     }
 
     #[test]
-    fn zapfdingbats_with_differences_encoding_sanitizes_and_extracts_text_without_panic()
-    -> Result<()> {
-        use pdf_extract::{Dictionary, Document, Object, Stream};
+    fn zapfdingbats_with_differences_encoding_extracts_without_panic() -> Result<()> {
+        let content = "BT /F2 10 Tf 72 740 Td (\\200) Tj /F3 10 Tf 90 740 Td (\\200) Tj ET BT /F1 10 Tf 72 700 Td (BAT60JFILM SOD-323) Tj ET";
+        let pdf = build_raw_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Encoding 8 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+ZapfDingbats /Encoding 8 0 R >>".into(),
+            "<< /Type /Encoding /Differences [128 /a89] >>".into(),
+        ]);
 
-        let mut doc = Document::with_version("1.4");
-        let pages_id = doc.new_object_id();
-
-        let zapf_encoding_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Encoding".to_vec())),
-            (
-                "Differences",
-                Object::Array(vec![Object::Integer(128), Object::Name(b"a89".to_vec())]),
-            ),
-        ])));
-
-        let zapf_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"ZapfDingbats".to_vec())),
-            ("Encoding", Object::Reference(zapf_encoding_id)),
-        ])));
-
-        let subset_zapf_font_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"ABCDEF+ZapfDingbats".to_vec())),
-            ("Encoding", Object::Reference(zapf_encoding_id)),
-        ])));
-
-        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-        ])));
-
-        let content_bytes = b"BT /F2 10 Tf 72 740 Td (\\200) Tj /F3 10 Tf 90 740 Td (\\200) Tj ET BT /F1 10 Tf 72 700 Td (BAT60JFILM SOD-323) Tj ET";
-        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
-
-        let resources = Dictionary::from_iter([(
-            "Font",
-            Object::Dictionary(Dictionary::from_iter([
-                ("F1", Object::Reference(helv_id)),
-                ("F2", Object::Reference(zapf_font_id)),
-                ("F3", Object::Reference(subset_zapf_font_id)),
-            ])),
-        )]);
-
-        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Page".to_vec())),
-            ("Parent", Object::Reference(pages_id)),
-            (
-                "MediaBox",
-                Object::Array(vec![
-                    Object::Integer(0),
-                    Object::Integer(0),
-                    Object::Integer(612),
-                    Object::Integer(792),
-                ]),
-            ),
-            ("Contents", Object::Reference(content_id)),
-            ("Resources", Object::Dictionary(resources)),
-        ])));
-
-        doc.objects.insert(
-            pages_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Pages".to_vec())),
-                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-                ("Count", Object::Integer(1)),
-            ])),
-        );
-        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Catalog".to_vec())),
-            ("Pages", Object::Reference(pages_id)),
-        ])));
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes)?;
-
-        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
         assert_eq!(pages.len(), 1);
         assert!(
             pages[0].contains("BAT60JFILM SOD-323"),
-            "expected ASCII text extracted after ZapfDingbats font sanitization, got:\n{}",
+            "expected ASCII text extracted alongside ZapfDingbats /Differences font, got:\n{}",
             pages[0]
         );
         Ok(())
     }
 
     #[test]
-    fn lopdf_fallback_recovers_page_text_when_pdf_extract_panics() -> Result<()> {
-        use pdf_extract::{Dictionary, Document, Object, Stream};
+    fn broken_type0_font_missing_descendants_still_extracts_valid_text() -> Result<()> {
+        let content =
+            "BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (FALLBACK TEXT 4.7uF) Tj ET";
+        let pdf = build_raw_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /BrokenCID /Encoding /Identity-H >>".into(),
+        ]);
 
-        let mut doc = Document::with_version("1.4");
-        let pages_id = doc.new_object_id();
-
-        // Type0 font intentionally missing /DescendantFonts: pdf-extract panics
-        // in PdfCIDFont::new, exercising the per-page lopdf fallback.
-        let broken_type0_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type0".to_vec())),
-            ("BaseFont", Object::Name(b"BrokenCID".to_vec())),
-            ("Encoding", Object::Name(b"Identity-H".to_vec())),
-        ])));
-
-        let helv_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-        ])));
-
-        let content_bytes = b"BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (FALLBACK TEXT 4.7uF) Tj ET";
-        let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes.to_vec()));
-
-        let resources = Dictionary::from_iter([(
-            "Font",
-            Object::Dictionary(Dictionary::from_iter([
-                ("F1", Object::Reference(helv_id)),
-                ("F2", Object::Reference(broken_type0_id)),
-            ])),
-        )]);
-
-        let page_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Page".to_vec())),
-            ("Parent", Object::Reference(pages_id)),
-            (
-                "MediaBox",
-                Object::Array(vec![
-                    Object::Integer(0),
-                    Object::Integer(0),
-                    Object::Integer(612),
-                    Object::Integer(792),
-                ]),
-            ),
-            ("Contents", Object::Reference(content_id)),
-            ("Resources", Object::Dictionary(resources)),
-        ])));
-
-        doc.objects.insert(
-            pages_id,
-            Object::Dictionary(Dictionary::from_iter([
-                ("Type", Object::Name(b"Pages".to_vec())),
-                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
-                ("Count", Object::Integer(1)),
-            ])),
-        );
-        let catalog_id = doc.add_object(Object::Dictionary(Dictionary::from_iter([
-            ("Type", Object::Name(b"Catalog".to_vec())),
-            ("Pages", Object::Reference(pages_id)),
-        ])));
-        doc.trailer.set("Root", Object::Reference(catalog_id));
-
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes)?;
-
-        let pages = extract_page_text(Arc::new(bytes)).map_err(Error::Protocol)?;
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
         assert_eq!(pages.len(), 1);
         assert!(
             pages[0].contains("FALLBACK TEXT 4.7uF"),
-            "expected lopdf fallback to recover ASCII text, got:\n{}",
+            "expected valid ASCII text extracted even with broken Type0 font, got:\n{}",
             pages[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fake_bold_overprint_dedups_while_preserving_double_l_and_zero_width_cad() {
+        let mut out = LayoutTextOutput::new();
+        let fs = 10.0;
+
+        // 1. Char-by-char overprinted fake-bold: "MMAAXX448855CPA" -> "MAX485CPA"
+        let mut x = 72.0;
+        for ch in "MAX485CPA".chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let w = 6.0;
+            out.push_glyph(s, x, 100.0, 1.0, 0.0, fs, w, true);
+            if matches!(ch, 'M' | 'A' | 'X' | '4' | '8' | '5') {
+                // Overprint shifted by 0.25 pt (< min(1.2, 1.5))
+                out.push_glyph(s, x + 0.25, 100.0, 1.0, 0.0, fs, w, true);
+            }
+            x += w;
+        }
+
+        // 2. Five-pass overprinted omega: "70mΩΩΩΩΩ" -> "70mΩ"
+        let mut x2 = 72.0;
+        for (ch, w) in [('7', 5.5), ('0', 5.5), ('m', 8.0)] {
+            let mut buf = [0u8; 4];
+            out.push_glyph(ch.encode_utf8(&mut buf), x2, 120.0, 1.0, 0.0, fs, w, true);
+            x2 += w;
+        }
+        for pass in 0..5 {
+            out.push_glyph(
+                "Ω",
+                x2 + f64::from(pass) * 0.15,
+                120.0,
+                1.0,
+                0.0,
+                fs,
+                7.2,
+                true,
+            );
+        }
+
+        // 3. Run-by-run fake-bold overprint: "MAX485" drawn twice at +0.2 pt
+        for pass in 0..2 {
+            let mut xr = 72.0 + f64::from(pass) * 0.2;
+            for ch in "MAX485".chars() {
+                let mut buf = [0u8; 4];
+                out.push_glyph(ch.encode_utf8(&mut buf), xr, 140.0, 1.0, 0.0, fs, 6.0, true);
+                xr += 6.0;
+            }
+        }
+
+        // 4. Narrow double 'l' in "allow full" MUST NOT be deduplicated!
+        //    ('l' advance width is 2.2 pt on 10 pt font: < 0.25 * fs, but > 0.25 * glyph_w)
+        let mut xl = 72.0;
+        for (ch, w) in [
+            ('a', 5.2),
+            ('l', 2.2),
+            ('l', 2.2),
+            ('o', 5.2),
+            ('w', 7.0),
+            (' ', 2.8),
+            ('f', 3.0),
+            ('u', 5.2),
+            ('l', 2.2),
+            ('l', 2.2),
+        ] {
+            let mut buf = [0u8; 4];
+            out.push_glyph(ch.encode_utf8(&mut buf), xl, 160.0, 1.0, 0.0, fs, w, true);
+            xl += w;
+        }
+
+        // 5. Zero-width CAD string "48.00" with identical x coordinates MUST keep both '0's!
+        for ch in "48.00".chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let gw = fallback_glyph_width(s) * 8.0;
+            out.push_glyph(s, 75.866, 180.0, 1.0, 0.0, 8.0, gw, false);
+        }
+
+        let text = tidy(&out.finish());
+        assert!(
+            text.lines().any(|l| l.trim() == "MAX485CPA"),
+            "char-by-char fake-bold not deduplicated:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "70mΩ"),
+            "5-pass overprinted omega not deduplicated:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "MAX485"),
+            "run-by-run fake-bold not deduplicated:\n{text}"
+        );
+        assert!(
+            text.contains("allow full"),
+            "narrow double 'l' was falsely deduplicated:\n{text}"
+        );
+        assert!(
+            text.contains("48.00"),
+            "zero-width CAD '48.00' lost repeated zero:\n{text}"
+        );
+    }
+
+    #[test]
+    fn rtl_stream_sorts_visually_without_interleaving_two_column_prose() -> Result<()> {
+        let mut out = LayoutTextOutput::new();
+        let fs = 8.0;
+
+        // 1. RTL character stream: "SRV05-4.TCT" emitted backwards from right to left.
+        let rtl: Vec<char> = "SRV05-4.TCT".chars().collect();
+        let char_w = 5.0;
+        let base_x = 100.0;
+        for (idx, ch) in rtl.into_iter().enumerate().rev() {
+            let mut buf = [0u8; 4];
+            let x = base_x + (idx as f64) * char_w;
+            out.push_glyph(ch.encode_utf8(&mut buf), x, 100.0, 1.0, 0.0, fs, char_w, true);
+        }
+
+        // 2. Two-column prose: Column 1 (y = 200, 212) followed by Column 2 (y = 200, 212).
+        //    Because each line has a different y, Column 1 and Column 2 are NOT
+        //    stream-contiguous and MUST NOT interleave!
+        let emit_line = |out: &mut LayoutTextOutput, x0: f64, y: f64, s: &str| {
+            let mut x = x0;
+            for ch in s.chars() {
+                let mut buf = [0u8; 4];
+                let w = if ch == ' ' { 2.4 } else { 4.8 };
+                out.push_glyph(ch.encode_utf8(&mut buf), x, y, 1.0, 0.0, fs, w, true);
+                x += w;
+            }
+        };
+        emit_line(&mut out, 72.0, 200.0, "Left col line one");
+        emit_line(&mut out, 72.0, 212.0, "Left col line two");
+        emit_line(&mut out, 320.0, 200.0, "Right col line one");
+        emit_line(&mut out, 320.0, 212.0, "Right col line two");
+
+        let text = tidy(&out.finish());
+        assert!(
+            text.lines().any(|l| l.trim() == "SRV05-4.TCT"),
+            "RTL stream not sorted left-to-right:\n{text}"
+        );
+        let l1 = text
+            .find("Left col line one")
+            .ok_or_else(|| Error::Protocol("left 1".into()))?;
+        let l2 = text
+            .find("Left col line two")
+            .ok_or_else(|| Error::Protocol("left 2".into()))?;
+        let r1 = text
+            .find("Right col line one")
+            .ok_or_else(|| Error::Protocol("right 1".into()))?;
+        let r2 = text
+            .find("Right col line two")
+            .ok_or_else(|| Error::Protocol("right 2".into()))?;
+        assert!(
+            l1 < l2 && l2 < r1 && r1 < r2,
+            "2-column prose interleaved:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn subscript_joining_handles_padded_base_and_smaller_subscript() {
+        let mut out = LayoutTextOutput::new();
+
+        // 1. LM324DT pattern: subscript "CC" emitted before "V    +" where spaces
+        //    overlap "CC". Must produce "VCC +" (or "VCC+"), never "VC  C  +".
+        out.push_glyph("C", 106.5, 102.5, 1.0, 0.0, 5.5, 4.0, true);
+        out.push_glyph("C", 110.5, 102.5, 1.0, 0.0, 5.5, 4.0, true);
+        out.push_glyph("V", 100.0, 100.0, 1.0, 0.0, 9.0, 6.2, true);
+        out.push_glyph(" ", 106.2, 100.0, 1.0, 0.0, 9.0, 2.5, true);
+        out.push_glyph(" ", 108.7, 100.0, 1.0, 0.0, 9.0, 2.5, true);
+        out.push_glyph(" ", 111.2, 100.0, 1.0, 0.0, 9.0, 2.5, true);
+        out.push_glyph(" ", 113.7, 100.0, 1.0, 0.0, 9.0, 2.5, true);
+        out.push_glyph("+", 116.2, 100.0, 1.0, 0.0, 9.0, 5.2, true);
+
+        // 2. ADuM1250 pattern: "SDA" + subscript "1" + next column "Data"
+        let mut x = 100.0;
+        for ch in "SDA".chars() {
+            let mut buf = [0u8; 4];
+            out.push_glyph(ch.encode_utf8(&mut buf), x, 130.0, 1.0, 0.0, 8.0, 5.2, true);
+            x += 5.2;
+        }
+        out.push_glyph("1", x + 0.2, 132.0, 1.0, 0.0, 5.5, 3.2, true);
+        out.push_glyph("D", x + 12.0, 130.0, 1.0, 0.0, 8.0, 5.6, true);
+        out.push_glyph("a", x + 17.6, 130.0, 1.0, 0.0, 8.0, 4.5, true);
+        out.push_glyph("t", x + 22.1, 130.0, 1.0, 0.0, 8.0, 2.8, true);
+        out.push_glyph("a", x + 24.9, 130.0, 1.0, 0.0, 8.0, 4.5, true);
+
+        let text = tidy(&out.finish());
+        assert!(
+            (text.contains("VCC +") || text.contains("VCC+")) && !text.contains("VC  C"),
+            "subscript VCC+ broken:\n{text}"
+        );
+        assert!(
+            text.contains("SDA1 Data"),
+            "subscript SDA1 broken:\n{text}"
+        );
+    }
+
+    #[test]
+    fn hayro_end_to_end_fillstroke_rtl_and_cropbox_rotate() -> Result<()> {
+        // Synthetic PDF exercising:
+        // - FillStroke (`2 Tr`) fake-bold: "MAX485CPA" must NOT double into "MMAAXX..."
+        // - RTL character positioning: "TCT.4-50VRS" drawn right-to-left -> "SRV05-4.TCT"
+        // - Narrow double-l word "allow" stays intact under FillStroke
+        // - /CropBox + /Rotate 90 extracts cleanly in viewer-upright coordinates
+        let stream = "\
+BT /F1 10 Tf \
+2 Tr 1 0 0 1 72 720 Tm (MAX485CPA allow) Tj \
+0 Tr \
+1 0 0 1 130 690 Tm (T) Tj \
+1 0 0 1 124 690 Tm (C) Tj \
+1 0 0 1 118 690 Tm (T) Tj \
+1 0 0 1 115 690 Tm (.) Tj \
+1 0 0 1 109 690 Tm (4) Tj \
+1 0 0 1 105 690 Tm (-) Tj \
+1 0 0 1 99 690 Tm (5) Tj \
+1 0 0 1 93 690 Tm (0) Tj \
+1 0 0 1 86 690 Tm (V) Tj \
+1 0 0 1 79 690 Tm (R) Tj \
+1 0 0 1 72 690 Tm (S) Tj \
+ET";
+        let page2_rotated = "\
+BT /F1 10 Tf \
+0 1 -1 0 100 100 Tm (Pin1) Tj \
+0 1 -1 0 100 150 Tm (GND) Tj \
+ET";
+        let pdf = build_raw_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [36 36 576 756] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [36 36 576 756] /Rotate 90 /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{page2_rotated}\nendstream",
+                page2_rotated.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ]);
+
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 2);
+        assert!(
+            pages[0].contains("MAX485CPA allow") && !pages[0].contains("MMAAXX"),
+            "FillStroke fake-bold or double-l broken:\n{}",
+            pages[0]
+        );
+        assert!(
+            pages[0].contains("SRV05-4.TCT"),
+            "RTL stream broken:\n{}",
+            pages[0]
+        );
+        assert!(
+            pages[1].contains("Pin1 GND"),
+            "Rotate 90 + CropBox broken:\n{}",
+            pages[1]
         );
         Ok(())
     }

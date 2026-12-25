@@ -1725,6 +1725,15 @@ fn build_layer(
             physical::HoleFeature::Slot { from, to, .. } => {
                 insert_constraint_segment(&mut cdt, from, to, obs_id);
             }
+            physical::HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let corners = physical::HoleFeature::rect_corners(at, size, rotation_deg);
+                insert_constraint_loop(&mut cdt, &corners, obs_id);
+                poly_obstacles.push((obs_id, corners.to_vec(), bounds));
+            }
         }
     }
 

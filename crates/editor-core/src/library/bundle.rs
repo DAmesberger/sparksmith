@@ -400,6 +400,7 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 terminals: _,
                 envelope_nm: _,
                 max_envelope_nm: _,
+                mid_mount_depth_nm: _,
                 model,
                 placement,
                 mechanical: _,

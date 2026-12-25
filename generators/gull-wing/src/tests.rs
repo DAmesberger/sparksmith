@@ -841,3 +841,160 @@ fn pin1_dot_diameter_overrides_silk_and_dimple_while_zero_matches_default()
     );
     Ok(())
 }
+
+/// G7a-1 (`jobs/0789` TI DBV SOT-23-6): exact midpoints (`body_width = 1.60`,
+/// `span = 2.80`, `lead_thickness = 0.16`, `foot_length = 0.45`) leave
+/// `0.15 mm` per side (`0.30 mm > 0.16 mm`) and succeed; the `t / 2` per-side
+/// boundary (`span - body - 2 * foot_length <= t`) is still refused.
+#[test]
+fn g7a1_ti_dbv_sot23_6_midpoints_succeed_and_tight_boundary_holds() -> Result<(), Vec<Problem>> {
+    let dbv = |foot_length: i64| {
+        vec![
+            ("sides".into(), ParamValue::Text("two".into())),
+            kv("leads", 3),
+            kv("leads_short", 0),
+            kv("pitch", 950_000),
+            kv("body_length", 2_900_000),
+            kv("body_width", 1_600_000),
+            kv("body_height", 1_100_000),
+            kv("standoff", 75_000),
+            kv("span", 2_800_000),
+            kv("lead_width", 400_000),
+            kv("lead_thickness", 160_000),
+            kv("foot_length", foot_length),
+        ]
+    };
+
+    // Exact TI DBV midpoints (foot 0.45 mm -> 0.15 mm bend room per side > 0.08 mm).
+    let g = GullWing::generate(&request(Scope::Component, &dbv(450_000)))?;
+    assert_eq!(g.footprint.pads.len(), 6);
+    assert_eq!(
+        g.package.geometry.envelope_nm,
+        [2_900_000, 2_800_000, 1_175_000]
+    );
+
+    // `derive_params` keeps the valid TI DBV span instead of snapping it outward.
+    let dbv_req = request(Scope::Component, &dbv(450_000));
+    let suggested = sparksmith_generator_sdk::derive::<GullWing>(&dbv_req.params);
+    assert_eq!(suggested.get("span"), None);
+
+    // 1 nm inside the new threshold (`2.80 - 1.60 - 2*0.519999 = 0.160002 > 0.16`) succeeds.
+    assert!(GullWing::generate(&request(Scope::Package, &dbv(519_999))).is_ok());
+
+    // At the exact threshold (`2.80 - 1.60 - 2*0.52 = 0.16 == t`) is refused on `span`.
+    let err = GullWing::generate(&request(Scope::Package, &dbv(520_000)))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter()
+            .any(|p| p.code == "param.inconsistent" && p.field.as_deref() == Some("span")),
+        "expected span refusal at t/2 boundary, got {err:?}"
+    );
+    Ok(())
+}
+
+/// G7a-2 (TI VSSOP-8 DCU: `A = 0.9 MAX`, `standoff = 0.0–0.1`, no `A2`):
+/// omitting `body_height` (`0`) when `overall_height_max > 0` derives
+/// `body_height = overall_height_max - standoff` while preserving all normal
+/// height/lead consistency checks and negative controls.
+#[test]
+fn g7a2_vssop8_dcu_derives_body_height_from_overall_height_max_when_omitted()
+-> Result<(), Vec<Problem>> {
+    let base_vssop = vec![
+        ("sides".into(), ParamValue::Text("two".into())),
+        kv("leads", 4),
+        kv("leads_short", 0),
+        kv("pitch", 500_000),
+        kv("body_length", 2_000_000),
+        kv("body_width", 2_300_000),
+        kv("body_height", 0),
+        kv("standoff", 50_000),
+        kv("overall_height_max", 900_000),
+        kv("span", 3_100_000),
+        kv("lead_width", 220_000),
+        kv("lead_thickness", 130_000),
+        kv("foot_length", 250_000),
+    ];
+
+    // Pure height-only omission: derives body_height = 0.85 mm, nominal Z = 0.90 mm.
+    let g_nom = GullWing::generate(&request(Scope::Package, &base_vssop))?;
+    assert_eq!(g_nom.package.geometry.envelope_nm[2], 900_000);
+    assert_eq!(
+        g_nom
+            .package
+            .geometry
+            .max_envelope_nm
+            .unwrap_or(g_nom.package.geometry.envelope_nm)[2],
+        900_000
+    );
+    let Some(v1::Model::PartFile { values, .. }) = &g_nom.model else {
+        return Err(vec![problem("test", "model", "missing 3D model".into())]);
+    };
+    assert_eq!(values.get("body_height"), Some(&ParamValue::Int(850_000)));
+    assert_eq!(values.get("standoff"), Some(&ParamValue::Int(50_000)));
+
+    // With lateral tolerance bounds (body_length_max 2.10 mm, span_max 3.20 mm):
+    // `max_envelope_nm` is explicitly populated with Z = 0.90 mm.
+    let mut with_maxes = base_vssop.clone();
+    with_maxes.push(kv("body_length_max", 2_100_000));
+    with_maxes.push(kv("span_max", 3_200_000));
+    let g_max = GullWing::generate(&request(Scope::Package, &with_maxes))?;
+    assert_eq!(g_max.package.geometry.envelope_nm[2], 900_000);
+    assert_eq!(
+        g_max.package.geometry.max_envelope_nm,
+        Some([2_100_000, 3_200_000, 900_000])
+    );
+
+    // Negative control 1: body_height = 0 without overall_height_max is refused.
+    let mut no_height = base_vssop.clone();
+    no_height.push(kv("overall_height_max", 0));
+    let err = GullWing::generate(&request(Scope::Package, &no_height))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter()
+            .any(|p| p.code == "param.inconsistent" && p.field.as_deref() == Some("body_height")),
+        "expected body_height refusal when both body_height and overall_height_max are 0, got {err:?}"
+    );
+
+    // Negative control 2: overall_height_max <= standoff when body_height = 0 is refused.
+    let mut too_low = base_vssop.clone();
+    too_low.push(kv("standoff", 100_000));
+    too_low.push(kv("overall_height_max", 100_000));
+    let err = GullWing::generate(&request(Scope::Package, &too_low))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|p| {
+            p.code == "param.inconsistent" && p.field.as_deref() == Some("overall_height_max")
+        }),
+        "expected overall_height_max <= standoff refusal, got {err:?}"
+    );
+
+    // Negative control 3: sub-minimum positive body_height (< 0.01 mm) is refused.
+    let mut tiny = base_vssop.clone();
+    tiny.push(kv("body_height", 5_000));
+    let err = GullWing::generate(&request(Scope::Package, &tiny))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter()
+            .any(|p| p.code == "param.out_of_range" && p.field.as_deref() == Some("body_height")),
+        "expected out_of_range refusal for 0.005 mm body_height, got {err:?}"
+    );
+
+    // Negative control 4: derived body_height still checks lead_thickness consistency.
+    let mut thick_lead = base_vssop;
+    thick_lead.push(kv("overall_height_max", 300_000));
+    thick_lead.push(kv("lead_thickness", 200_000));
+    let err = GullWing::generate(&request(Scope::Package, &thick_lead))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|p| {
+            p.code == "param.inconsistent" && p.field.as_deref() == Some("lead_thickness")
+        }),
+        "expected lead_thickness refusal on derived 0.25 mm body_height, got {err:?}"
+    );
+    Ok(())
+}

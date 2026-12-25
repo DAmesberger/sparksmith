@@ -1269,6 +1269,20 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
                     let half = (length_nm.to_mm_f64() - width) / 2.0;
                     (turned([half, 0.0], angle_mdeg.to_degrees_f64()), width)
                 }
+                HoleShape::Rect {
+                    width_nm,
+                    length_nm,
+                    angle_mdeg,
+                } => {
+                    let width = width_nm.to_mm_f64();
+                    let length = length_nm.to_mm_f64();
+                    let short = width.min(length);
+                    let long = width.max(length);
+                    let half = (long - short) / 2.0;
+                    let deg =
+                        angle_mdeg.to_degrees_f64() + if width > length { 90.0 } else { 0.0 };
+                    (turned([half, 0.0], deg), short)
+                }
             };
             out.push(DesignHole {
                 from: pad.frame.to_board(sub(offset, half)),

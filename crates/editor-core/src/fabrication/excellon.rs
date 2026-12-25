@@ -410,6 +410,24 @@ fn drill_map_mixed_panel(
                 mark(&mut w, pen, symbol, to)?;
                 w.stroke(pen, from, &[Seg::Line(to)])?;
             }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let c = HoleFeature::rect_corners(at, size, rotation_deg);
+                w.stroke(
+                    pen,
+                    c[0],
+                    &[
+                        Seg::Line(c[1]),
+                        Seg::Line(c[2]),
+                        Seg::Line(c[3]),
+                        Seg::Line(c[0]),
+                    ],
+                )?;
+                mark(&mut w, pen, symbol, at)?;
+            }
         }
     }
     w.finish()
@@ -458,6 +476,24 @@ fn drill_map_panel(
                 mark(&mut w, pen, symbol, from)?;
                 mark(&mut w, pen, symbol, to)?;
                 w.stroke(pen, from, &[Seg::Line(to)])?;
+            }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let c = HoleFeature::rect_corners(at, size, rotation_deg);
+                w.stroke(
+                    pen,
+                    c[0],
+                    &[
+                        Seg::Line(c[1]),
+                        Seg::Line(c[2]),
+                        Seg::Line(c[3]),
+                        Seg::Line(c[0]),
+                    ],
+                )?;
+                mark(&mut w, pen, symbol, at)?;
             }
         }
     }
@@ -533,6 +569,19 @@ pub fn excellon(
                     let _ = writeln!(s, "{}", xy(at)?);
                 }
                 HoleFeature::Slot { from, to, .. } => {
+                    let _ = writeln!(s, "{}G85{}", xy(from)?, xy(to)?);
+                }
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => {
+                    let (from, to, _) = HoleFeature::rect_slot_endpoints(at, size, rotation_deg);
+                    let _ = writeln!(
+                        s,
+                        "; RECT {:.3}x{:.3} rot {:.1}",
+                        size[0], size[1], rotation_deg
+                    );
                     let _ = writeln!(s, "{}G85{}", xy(from)?, xy(to)?);
                 }
             }
@@ -626,6 +675,19 @@ pub fn excellon_span(
                 HoleFeature::Slot { from, to, .. } => {
                     let _ = writeln!(s, "{}G85{}", xy(from)?, xy(to)?);
                 }
+                HoleFeature::Rect {
+                    at,
+                    size,
+                    rotation_deg,
+                } => {
+                    let (from, to, _) = HoleFeature::rect_slot_endpoints(at, size, rotation_deg);
+                    let _ = writeln!(
+                        s,
+                        "; RECT {:.3}x{:.3} rot {:.1}",
+                        size[0], size[1], rotation_deg
+                    );
+                    let _ = writeln!(s, "{}G85{}", xy(from)?, xy(to)?);
+                }
             }
             if s.len() > MAX_FILE_BYTES {
                 return Err(Error::Limit(
@@ -674,6 +736,24 @@ fn drill_map(
                 mark(&mut w, pen, symbol, from)?;
                 mark(&mut w, pen, symbol, to)?;
                 w.stroke(pen, from, &[Seg::Line(to)])?;
+            }
+            HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => {
+                let c = HoleFeature::rect_corners(at, size, rotation_deg);
+                w.stroke(
+                    pen,
+                    c[0],
+                    &[
+                        Seg::Line(c[1]),
+                        Seg::Line(c[2]),
+                        Seg::Line(c[3]),
+                        Seg::Line(c[0]),
+                    ],
+                )?;
+                mark(&mut w, pen, symbol, at)?;
             }
         }
     }

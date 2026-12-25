@@ -1518,6 +1518,7 @@ impl BoardBuilder {
             terminals: pkg_terminals,
             envelope_nm: envelope.map(nm_mm),
             max_envelope_nm: None,
+            mid_mount_depth_nm: None,
             model: PackageModel::default(),
             placement: ModelPlacement {
                 translation_nm: [Nm::ZERO, Nm::ZERO, nm_mm(0.01)],

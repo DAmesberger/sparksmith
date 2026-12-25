@@ -141,6 +141,8 @@ pub struct EvaluatedPart {
     /// dimension references to the part's faces are traced on
     /// (`crate::board::model_refs`).
     state: Arc<ModelState>,
+    /// Declared mid-mount depth below the board seating plane (`z = 0`), mm (0 when absent).
+    mid_mount_depth_mm: f64,
 }
 
 impl std::fmt::Debug for EvaluatedPart {
@@ -213,6 +215,11 @@ impl EvaluatedPart {
             .iter()
             .find(|f| f.blocking)
             .map(|f| Error::Invalid(format!("{}: {}", f.code, f.message)))
+    }
+
+    /// Declared mid-mount depth below the seating plane (`z = 0`), in mm (`0.0` when absent).
+    pub fn mid_mount_depth_mm(&self) -> f64 {
+        self.mid_mount_depth_mm
     }
 }
 
@@ -742,6 +749,36 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
             bounds_mm: bounds,
         });
     }
+    let mid_mount_depth = match length("mid_mount_depth") {
+        Some(d) => {
+            if !d.is_finite() || !(0.0..=25.0).contains(&d) {
+                findings.push(finding(
+                    "part_file.seating",
+                    true,
+                    format!(
+                        "mid_mount_depth must be finite and within 0..=25 mm (got {d:.3} mm)"
+                    ),
+                ));
+                0.0
+            } else {
+                d
+            }
+        }
+        None => {
+            if doc
+                .params
+                .iter()
+                .any(|p| !p.model && p.name == "mid_mount_depth")
+            {
+                findings.push(finding(
+                    "part_file.seating",
+                    true,
+                    "mid_mount_depth must be a length parameter in mm".into(),
+                ));
+            }
+            0.0
+        }
+    };
     let bounds_mm = union.unwrap_or_default();
     let count = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
     if bodies.is_empty() {
@@ -759,25 +796,46 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
     } else {
         let (low, offenders) = seated_bottom_with_name(&bodies)
             .unwrap_or_else(|| (bounds_mm[0][2], Vec::new()));
-        if low.abs() > SEATING_TOLERANCE_MM {
+        let expected_low = -mid_mount_depth;
+        if (low - expected_low).abs() > SEATING_TOLERANCE_MM {
             let who = if offenders.is_empty() {
                 String::new()
             } else {
                 let shown: Vec<&str> = offenders.iter().copied().take(4).collect();
                 format!(" (body: {})", shown.join(", "))
             };
-            let hint = if low < -SEATING_TOLERANCE_MM {
-                " If this is a below-board mechanical retention feature, model it as a separate body named with a retention keyword (peg, clip, boss, post, locating, snap, bushing, or stake)."
+            let hint = if mid_mount_depth == 0.0 && low < -SEATING_TOLERANCE_MM {
+                " If this is a below-board mechanical retention feature, model it as a separate body named with a retention keyword (peg, clip, boss, post, locating, snap, bushing, or stake); if this is a mid-mount connector sitting inside a board cutout, declare mid_mount_depth."
             } else {
                 ""
             };
-            findings.push(finding(
-                "part_file.seating",
-                true,
+            let message = if mid_mount_depth > 0.0 {
+                format!(
+                    "the lowest geometry{who} (a lead from the seating plane down not counted) is at z = {low:.3} mm; declared mid_mount_depth = {mid_mount_depth:.3} mm expects z = {expected_low:.3} mm (±{SEATING_TOLERANCE_MM} mm).{hint}"
+                )
+            } else {
                 format!(
                     "the lowest geometry{who} (a lead from the seating plane down not counted) is at z = {low:.3} mm; the seating plane is z = 0 (±{SEATING_TOLERANCE_MM} mm).{hint}"
-                ),
-            ));
+                )
+            };
+            findings.push(finding("part_file.seating", true, message));
+        } else if mid_mount_depth > SEATING_TOLERANCE_MM {
+            let extends_above = bounds_mm[1][2] > SEATING_TOLERANCE_MM;
+            let has_seating_termination = bodies.iter().any(|b| {
+                role_of(b.material) == BodyRole::Termination
+                    && b.bounds_mm[0][2] <= SEATING_TOLERANCE_MM
+                    && b.bounds_mm[1][2] >= -SEATING_TOLERANCE_MM
+            });
+            if !extends_above && !has_seating_termination {
+                findings.push(finding(
+                    "part_file.seating",
+                    true,
+                    format!(
+                        "part declares mid_mount_depth = {mid_mount_depth:.3} mm, but its highest geometry is at z = {:.3} mm with no termination at z = 0; a mid-mount part must extend above the seating plane z = 0 or have terminations at z = 0",
+                        bounds_mm[1][2]
+                    ),
+                ));
+            }
         }
         let [lo, hi] = bounds_mm;
         if !(lo[0] <= 0.0 && hi[0] >= 0.0 && lo[1] <= 0.0 && hi[1] >= 0.0) {
@@ -950,6 +1008,7 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
         evaluate_ms,
         source: doc,
         state,
+        mid_mount_depth_mm: mid_mount_depth,
     })
 }
 

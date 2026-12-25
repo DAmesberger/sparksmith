@@ -356,6 +356,18 @@ fn description_with(presets: Vec<Preset>) -> Description {
         ..Param::BLANK
     }
     .advanced();
+    let mut body_height = length(
+        "body_height",
+        "Body thickness (excluding standoff)",
+        0,
+        1_450_000,
+        "body",
+    )
+    .advanced();
+    body_height.help = Some(
+        "Moulded body thickness excluding standoff (JEDEC dimension A2); 0 derives body_height = overall_height_max − standoff when overall_height_max is given."
+            .into(),
+    );
     let mut params = vec![
         land::mask_expansion_param(include!("../../standalone-mask-expansion-nm.json")),
         sides,
@@ -383,14 +395,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         body_width_max,
         body_height_max,
         overall_height_max,
-        length(
-            "body_height",
-            "Body thickness (excluding standoff)",
-            MIN_LENGTH_NM,
-            1_450_000,
-            "body",
-        )
-        .advanced(),
+        body_height,
         length("standoff", "Standoff", 0, 175_000, "body").advanced(),
         length(
             "span",
@@ -473,7 +478,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             &["leads", "leads_short", "pitch", "lead_width"],
         ),
         rule(
-            "Foot length ≤ (span − body) / 2, and more than a lead thickness of room to bend",
+            "Foot length ≤ (span − body) / 2, and more than half a lead thickness of room to bend",
             &["foot_length", "span", "span_x", "lead_thickness"],
         ),
         rule(
@@ -689,7 +694,7 @@ impl Dims {
 
 fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
     let one = |p: Problem| vec![p];
-    let d = Dims {
+    let mut d = Dims {
         four: args.text("sides").map_err(one)? == "four",
         n: args.int("leads").map_err(one)?,
         m: args.int("leads_short").map_err(one)?,
@@ -728,6 +733,51 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
             .map_err(one)?,
     };
     let mut problems = Vec::new();
+    if d.body_height == 0 {
+        if d.overall_height_max == 0 {
+            problems.push(problem(
+                "param.inconsistent",
+                "body_height",
+                "Body thickness must be at least 0.01 mm unless overall_height_max is given."
+                    .into(),
+            ));
+        } else if d.overall_height_max <= d.standoff {
+            problems.push(problem(
+                "param.inconsistent",
+                "overall_height_max",
+                format!(
+                    "Maximum overall seated height {} mm must exceed standoff {} mm when body_height is omitted (0).",
+                    mm(d.overall_height_max),
+                    mm(d.standoff)
+                ),
+            ));
+        } else {
+            let derived = d.overall_height_max - d.standoff;
+            if derived < MIN_LENGTH_NM {
+                problems.push(problem(
+                    "param.inconsistent",
+                    "overall_height_max",
+                    format!(
+                        "Maximum overall seated height {} mm minus standoff {} mm leaves body thickness {} mm (< 0.01 mm).",
+                        mm(d.overall_height_max),
+                        mm(d.standoff),
+                        mm(derived)
+                    ),
+                ));
+            } else {
+                d.body_height = derived;
+            }
+        }
+    } else if d.body_height < MIN_LENGTH_NM {
+        problems.push(problem(
+            "param.out_of_range",
+            "body_height",
+            format!(
+                "Body thickness {} mm must be at least 0.01 mm (or 0 to derive from overall_height_max).",
+                mm(d.body_height)
+            ),
+        ));
+    }
     let mut rule = |ok: bool, field: &str, message: String| {
         if !ok {
             problems.push(problem("param.inconsistent", field, message));
@@ -757,18 +807,21 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
     );
     // Leads leave the body at mid-height, more than a thickness above the
     // seating plane: standoff + height / 2 − t / 2 > t.
-    rule(
-        t < d.body_height && 2 * d.standoff + d.body_height > 3 * t,
-        "lead_thickness",
-        format!(
-            "Leads {} mm thick do not fit a body {} mm high on a {} mm standoff.",
-            mm(t),
-            mm(d.body_height),
-            mm(d.standoff)
-        ),
-    );
+    if d.body_height >= MIN_LENGTH_NM {
+        rule(
+            t < d.body_height && 2 * d.standoff + d.body_height > 3 * t,
+            "lead_thickness",
+            format!(
+                "Leads {} mm thick do not fit a body {} mm high on a {} mm standoff.",
+                mm(t),
+                mm(d.body_height),
+                mm(d.standoff)
+            ),
+        );
+    }
     // Across each pair of rows: the span reaches past the body, the foot
-    // lies outside it and the lead has more than a thickness to bend.
+    // lies outside it and the lead has more than half a thickness per side to
+    // bend (keeping the foot's inner miter clear of the body wall).
     let mut across = vec![("span", d.span, d.body_width, "width")];
     if d.four {
         across.push(("span_x", d.span_x, d.body_length, "length"));
@@ -777,7 +830,7 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         rule(
             span > body
                 && 2 * d.foot_length <= span - body
-                && span - body - 2 * d.foot_length > 2 * t,
+                && span - body - 2 * d.foot_length > t,
             field,
             format!(
                 "A span of {} mm leaves no room outside the body {what} of {} mm for {} mm feet and the bend of {} mm leads.",
@@ -1529,18 +1582,21 @@ fn body_for(four: bool, k: i64, pitch: i64, lead_width: i64, current: Option<i64
 
 /// The lead span across a body edge `body`: the body plus 2 × the reach,
 /// 1.0 mm or the foot + a lead thickness + 0.05 mm if more. The current
-/// span stays while its reach leaves the lead more than a thickness to bend
-/// beyond its foot (the module's rule) and is at most 1.5 mm.
+/// span stays while its reach leaves the lead more than half a thickness to
+/// bend beyond its foot (the module's rule) and is at most 1.5 mm.
 fn span_for(body: i64, foot: i64, thickness: i64, current: Option<i64>) -> i64 {
     let least = foot.saturating_add(thickness);
     let reach = LEAD_REACH_NM.max(least.saturating_add(BEND_MARGIN_NM));
     let nominal = body
         .saturating_add(reach.saturating_mul(2))
         .clamp(MIN_LENGTH_NM, MAX_LENGTH_NM);
+    let min_span = body
+        .saturating_add(foot.saturating_mul(2))
+        .saturating_add(thickness)
+        .saturating_add(1);
     keep_or(
         current,
-        body.saturating_add(least.saturating_mul(2))
-            .saturating_add(1),
+        min_span,
         body.saturating_add(LEAD_REACH_MAX_NM.saturating_mul(2)),
         nominal,
     )

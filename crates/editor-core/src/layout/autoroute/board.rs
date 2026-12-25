@@ -5695,6 +5695,7 @@ mod tests {
                         crate::units::Nm::from_mm_f64_rounded(1.0)?,
                     ],
                     max_envelope_nm: None,
+                    mid_mount_depth_nm: None,
                     model: PackageModel::NoBody,
                     placement: Default::default(),
                     mechanical: None,

@@ -598,6 +598,16 @@ fn hole_label(hole: &crate::library::Hole) -> String {
             length_nm.to_mm_f64(),
             angle_mdeg.to_degrees_f64()
         ),
+        crate::library::HoleShape::Rect {
+            width_nm,
+            length_nm,
+            angle_mdeg,
+        } => format!(
+            "rect opening {} × {} mm at {}°",
+            width_nm.to_mm_f64(),
+            length_nm.to_mm_f64(),
+            angle_mdeg.to_degrees_f64()
+        ),
     };
     if hole.offset == crate::units::PointNm::ORIGIN {
         shape

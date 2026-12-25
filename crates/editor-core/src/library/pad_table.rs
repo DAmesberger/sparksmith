@@ -43,48 +43,89 @@ pub struct PasteWindowSpec {
     pub size: [f64; 2],
 }
 
-/// Validate and resolve optional explicit rectangular solder-paste aperture
-/// windows into a [`PasteRule`].
+/// Per-pad solder-paste mode or structured reduction rule.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PadPasteSpec {
+    /// Inherit footprint/board default paste reduction.
+    Inherit,
+    /// No solder paste aperture on this pad.
+    None,
+    /// Direct reduction in nanometres (matching `PasteRule::Reduction`).
+    ReductionNm(Nm),
+    /// Direct reduction in millimetres.
+    ReductionMm(f64),
+}
+
+/// Validate and resolve per-pad solder-paste fields into a [`PasteRule`].
 pub fn resolve_pad_paste(
     pad_label: &str,
+    paste: Option<&PadPasteSpec>,
     paste_windows: Option<&[PasteWindowSpec]>,
 ) -> Result<PasteRule> {
-    let Some(windows) = paste_windows else {
-        return Ok(PasteRule::Inherit);
-    };
-    if windows.is_empty() {
-        return Err(invalid(format!(
-            "pad {pad_label} paste_windows must not be empty; omit paste_windows to inherit default paste"
-        )));
-    }
-    if windows.len() > MAX_PASTE_WINDOWS {
-        return Err(invalid(format!(
-            "pad {pad_label} has {} paste_windows (at most {MAX_PASTE_WINDOWS} allowed)",
-            windows.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(windows.len());
-    for (idx, w) in windows.iter().enumerate() {
-        if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
+    let build_windows = |windows: &[PasteWindowSpec]| -> Result<PasteRule> {
+        if windows.is_empty() {
             return Err(invalid(format!(
-                "pad {pad_label} paste window {} needs finite centre and positive finite size",
-                idx + 1
+                "pad {pad_label} paste_windows must not be empty; use paste: \"none\" for no paste or omit paste_windows to inherit default paste"
             )));
         }
-        let half_x = w.size[0] / 2.0;
-        let half_y = w.size[1] / 2.0;
-        let shape = ShapeNm::from_mm_rounded(&Shape::rect(
-            [w.at[0] - half_x, w.at[1] - half_y],
-            [w.at[0] + half_x, w.at[1] + half_y],
-        ))?;
-        let ap_id =
-            u32::try_from(idx + 1).map_err(|_| invalid("paste window index overflow".into()))?;
-        out.push(PasteWindow {
-            id: ApertureId(ap_id),
-            shape,
-        });
+        if windows.len() > MAX_PASTE_WINDOWS {
+            return Err(invalid(format!(
+                "pad {pad_label} has {} paste_windows (at most {MAX_PASTE_WINDOWS} allowed)",
+                windows.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(windows.len());
+        for (idx, w) in windows.iter().enumerate() {
+            if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
+                return Err(invalid(format!(
+                    "pad {pad_label} paste window {} needs finite centre and positive finite size",
+                    idx + 1
+                )));
+            }
+            let half_x = w.size[0] / 2.0;
+            let half_y = w.size[1] / 2.0;
+            let shape = ShapeNm::from_mm_rounded(&Shape::rect(
+                [w.at[0] - half_x, w.at[1] - half_y],
+                [w.at[0] + half_x, w.at[1] + half_y],
+            ))?;
+            let ap_id = u32::try_from(idx + 1)
+                .map_err(|_| invalid("paste window index overflow".into()))?;
+            out.push(PasteWindow {
+                id: ApertureId(ap_id),
+                shape,
+            });
+        }
+        Ok(PasteRule::Windows(out))
+    };
+    let build_reduction = |by_mm: f64| -> Result<PasteRule> {
+        if !by_mm.is_finite() {
+            return Err(invalid(format!(
+                "pad {pad_label} paste reduction must be finite"
+            )));
+        }
+        Ok(PasteRule::Reduction(Nm::from_mm_f64_rounded(by_mm)?))
+    };
+
+    match (paste, paste_windows) {
+        (None, None) => Ok(PasteRule::Inherit),
+        (None, Some(w)) => build_windows(w),
+        (Some(PadPasteSpec::Inherit), None) => Ok(PasteRule::Inherit),
+        (Some(PadPasteSpec::Inherit), Some(_)) => Err(invalid(format!(
+            "pad {pad_label} paste 'inherit' conflicts with paste_windows"
+        ))),
+        (Some(PadPasteSpec::None), None) => Ok(PasteRule::None),
+        (Some(PadPasteSpec::None), Some(_)) => Err(invalid(format!(
+            "pad {pad_label} paste 'none' conflicts with paste_windows"
+        ))),
+        (Some(PadPasteSpec::ReductionNm(by_nm)), None) => build_reduction(by_nm.to_mm_f64()),
+        (Some(PadPasteSpec::ReductionMm(mm)), None) => build_reduction(*mm),
+        (Some(PadPasteSpec::ReductionNm(_) | PadPasteSpec::ReductionMm(_)), Some(_)) => {
+            Err(invalid(format!(
+                "pad {pad_label} structured paste reduction conflicts with paste_windows"
+            )))
+        }
     }
-    Ok(PasteRule::Windows(out))
 }
 
 /// Per-pad solder-mask mode or structured expansion rule.
@@ -280,12 +321,26 @@ pub struct PadRow {
     /// Optional explicit rectangular solder-mask aperture windows in pad-local mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_windows: Option<Vec<MaskWindowSpec>>,
+    /// Optional per-pad solder-paste mode (`inherit`, `none`, or structured reduction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<PadPasteSpec>,
     /// Optional explicit rectangular solder-paste stencil apertures in pad-local mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_windows: Option<Vec<PasteWindowSpec>>,
 }
 
-/// One slot of the table: an oblong land around a milled slot.
+/// Shape of a milled slot/opening in a pad table row.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotShape {
+    /// Rounded-end stadium slot (default).
+    #[default]
+    Oblong,
+    /// Rectangular milled opening (with rectangular copper land when plated).
+    Rect,
+}
+
+/// One slot of the table: an oblong or rectangular land around a milled opening.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SlotRow {
@@ -293,15 +348,18 @@ pub struct SlotRow {
     #[serde(with = "units::point_mm")]
     #[schemars(with = "units::PointMm")]
     pub at: PointNm,
-    /// The finished slot `[along x, along y]`; its round ends are on the
-    /// long axis.
+    /// The finished opening `[along x, along y]`; for `oblong`, its round ends
+    /// are on the long axis.
     #[serde(with = "units::point_mm")]
     #[schemars(with = "units::PointMm")]
     pub slot: PointNm,
-    /// Oblong copper `[along x, along y]`. Required when plated; an unplated
+    /// Copper land `[along x, along y]`. Required when plated; an unplated
     /// slot has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land: Option<units::PointMm>,
+    /// Opening shape (`oblong` rounded-end slot by default, or `rect` rectangular opening).
+    #[serde(default)]
+    pub shape: SlotShape,
     #[serde(default = "plated")]
     pub plated: bool,
     /// Plated mechanical retention slot (e.g. an unnamed shell stake) that
@@ -463,7 +521,7 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         row.mask_expansion_mm,
         row.mask_windows.as_deref(),
     )?;
-    let paste = resolve_pad_paste(&row.number, row.paste_windows.as_deref())?;
+    let paste = resolve_pad_paste(&row.number, row.paste.as_ref(), row.paste_windows.as_deref())?;
     let mut pad = Pad {
         id,
         kind,
@@ -483,19 +541,30 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
     Ok(pad)
 }
 
-/// A slot's hole: its round ends on the long axis.
-fn slot_hole(slot: PointNm, plated: bool) -> Hole {
+/// A slot's hole: oblong (round ends on the long axis) or rectangular.
+fn slot_hole(slot: PointNm, plated: bool, shape: SlotShape) -> Hole {
     let PointNm { x_nm: x, y_nm: y } = slot;
-    Hole {
-        shape: HoleShape::Slot {
-            width_nm: x.min(y),
-            length_nm: x.max(y),
-            angle_mdeg: if y > x {
-                Angle::normalized(90_000)
-            } else {
-                Angle::ZERO
-            },
+    let width_nm = x.min(y);
+    let length_nm = x.max(y);
+    let angle_mdeg = if y > x {
+        Angle::normalized(90_000)
+    } else {
+        Angle::ZERO
+    };
+    let hole_shape = match shape {
+        SlotShape::Oblong => HoleShape::Slot {
+            width_nm,
+            length_nm,
+            angle_mdeg,
         },
+        SlotShape::Rect => HoleShape::Rect {
+            width_nm,
+            length_nm,
+            angle_mdeg,
+        },
+    };
+    Hole {
+        shape: hole_shape,
         plated,
         offset: PointNm::ORIGIN,
     }
@@ -537,6 +606,10 @@ fn slot_pad(id: PadId, row: &SlotRow, package: &PackageDefinition) -> Result<Pad
             row.number
         )));
     }
+    let pad_shape = match row.shape {
+        SlotShape::Oblong => PadShape::Oblong { size: land },
+        SlotShape::Rect => PadShape::Rect { size: land },
+    };
     Ok(Pad {
         id,
         kind,
@@ -545,8 +618,8 @@ fn slot_pad(id: PadId, row: &SlotRow, package: &PackageDefinition) -> Result<Pad
         position: row.at,
         rotation_mdeg: Angle::ZERO,
         side: PadSide::Top,
-        shape: PadShape::Oblong { size: land },
-        hole: Some(slot_hole(row.slot, row.plated)),
+        shape: pad_shape,
+        hole: Some(slot_hole(row.slot, row.plated, row.shape)),
         mask: MaskRule::Inherit,
         paste: PasteRule::Inherit,
         fiducial_role: None,
@@ -752,6 +825,7 @@ mod tests {
             mask: None,
             mask_expansion_mm: None,
             mask_windows: None,
+            paste: None,
             paste_windows: None,
         }
     }
@@ -863,6 +937,7 @@ mod tests {
             at: pt(at),
             slot: pt([0.6, 1.6]),
             land: Some(units::PointMm(pt([1.2, 2.2]))),
+            shape: SlotShape::Oblong,
             plated: true,
             mechanical: true,
             terminal: None,
@@ -913,6 +988,7 @@ mod tests {
             at: pt([-4.32, -1.5]),
             slot: pt([0.6, 1.6]),
             land: Some(units::PointMm(pt([1.2, 2.2]))),
+            shape: SlotShape::Oblong,
             plated: true,
             mechanical: true,
             terminal: Some("1".into()),
@@ -925,6 +1001,7 @@ mod tests {
             at: pt([-4.32, -1.5]),
             slot: pt([0.6, 1.6]),
             land: None,
+            shape: SlotShape::Oblong,
             plated: false,
             mechanical: true,
             terminal: None,
@@ -937,6 +1014,135 @@ mod tests {
         bad_drilled.drill = Some(nm(1.0));
         bad_drilled.mechanical = true;
         assert!(row_pad(PadId(1), &bad_drilled, &pkg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn g1b_pad_paste_spec_none_inherit_reduction_and_conflict_checks() -> Result<()> {
+        // Explicit paste: "none" produces PasteRule::None.
+        assert_eq!(
+            resolve_pad_paste("1", Some(&PadPasteSpec::None), None)?,
+            PasteRule::None
+        );
+        // Omitting both gives PasteRule::Inherit.
+        assert_eq!(resolve_pad_paste("1", None, None)?, PasteRule::Inherit);
+        assert_eq!(
+            resolve_pad_paste("1", Some(&PadPasteSpec::Inherit), None)?,
+            PasteRule::Inherit
+        );
+        // ReductionMm / ReductionNm resolve cleanly.
+        assert_eq!(
+            resolve_pad_paste("1", Some(&PadPasteSpec::ReductionMm(0.05)), None)?,
+            PasteRule::Reduction(nm(0.05))
+        );
+        assert_eq!(
+            resolve_pad_paste("1", Some(&PadPasteSpec::ReductionNm(nm(0.02))), None)?,
+            PasteRule::Reduction(nm(0.02))
+        );
+        // Non-finite reduction refused.
+        assert!(resolve_pad_paste("1", Some(&PadPasteSpec::ReductionMm(f64::NAN)), None).is_err());
+        // Empty paste_windows refused with guidance to use paste: "none".
+        let err = resolve_pad_paste("1", None, Some(&[]));
+        assert!(
+            err.as_ref().is_err_and(|e| e.to_string().contains("paste: \"none\"")),
+            "expected empty paste_windows refusal with paste: \"none\" guidance, got {err:?}"
+        );
+        // Conflicts between paste and paste_windows refused.
+        let win = [PasteWindowSpec {
+            at: [0.0, 0.0],
+            size: [0.4, 0.4],
+        }];
+        assert!(resolve_pad_paste("1", Some(&PadPasteSpec::None), Some(&win)).is_err());
+        assert!(resolve_pad_paste("1", Some(&PadPasteSpec::Inherit), Some(&win)).is_err());
+        assert!(
+            resolve_pad_paste("1", Some(&PadPasteSpec::ReductionMm(0.05)), Some(&win)).is_err()
+        );
+
+        // End-to-end build with paste: "none" on PadRow.
+        let pkg = package_with(&["1", "2"]);
+        let mut p1 = base_pad("1", [-1.0, 0.0], [0.5, 0.8], Some("1"));
+        p1.paste = Some(PadPasteSpec::None);
+        let p2 = base_pad("2", [1.0, 0.0], [0.5, 0.8], Some("2"));
+        let built = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![p1, p2],
+                slots: vec![],
+                holes: vec![],
+                assign_by_number: false,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        )?;
+        assert_eq!(built.footprint.pads[0].paste, PasteRule::None);
+        assert_eq!(built.footprint.pads[1].paste, PasteRule::Inherit);
+        Ok(())
+    }
+
+    #[test]
+    fn g6a_pec11r_rectangular_plated_opening_uses_rect_hole_and_rect_land() -> Result<()> {
+        let pkg = package_with(&["A", "C", "B"]);
+        // Bourns PEC11R style 1.8 x 2.6 mm rectangular plated mounting opening with 2.4 x 3.2 mm rect land.
+        let rect_stake = SlotRow {
+            number: "MP1".into(),
+            at: pt([-5.6, 0.0]),
+            slot: pt([1.8, 2.6]),
+            land: Some(units::PointMm(pt([2.4, 3.2]))),
+            shape: SlotShape::Rect,
+            plated: true,
+            mechanical: true,
+            terminal: None,
+        };
+        let built = build(
+            &FootprintDefinition::default(),
+            &pkg,
+            &FootprintFromPads {
+                draft: DefinitionId(1),
+                pads: vec![
+                    base_pad("A", [-2.5, -7.0], [1.6, 1.6], Some("A")),
+                    base_pad("C", [0.0, -7.0], [1.6, 1.6], Some("C")),
+                    base_pad("B", [2.5, -7.0], [1.6, 1.6], Some("B")),
+                ],
+                slots: vec![rect_stake],
+                holes: vec![],
+                assign_by_number: false,
+                replace: true,
+            },
+            DefinitionId(1),
+            &ProjectRules::default(),
+        )?;
+        let mp = &built.footprint.pads[3];
+        assert_eq!(mp.kind, PadKind::Mechanical);
+        assert!(matches!(mp.shape, PadShape::Rect { size } if size == pt([2.4, 3.2])));
+        assert!(matches!(
+            mp.hole,
+            Some(Hole {
+                shape: HoleShape::Rect {
+                    width_nm,
+                    length_nm,
+                    angle_mdeg,
+                },
+                plated: true,
+                ..
+            }) if width_nm == nm(1.8)
+                && length_nm == nm(2.6)
+                && angle_mdeg == Angle::normalized(90_000)
+        ));
+        // Annular ring around all 4 corners of the 1.8 x 2.6 mm rect opening in a 2.4 x 3.2 mm rect land is 0.30 mm.
+        let pad_shape = mp.shape.outline(CHECK_CHORD_MM);
+        let hole_shape = mp
+            .hole
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected rect hole".into()))?
+            .shape();
+        let ring = crate::layout::annular_ring(&pad_shape, &hole_shape);
+        assert!(
+            (ring - 0.30).abs() < 1e-4,
+            "expected 0.30 mm annular ring at rect corners, got {ring}"
+        );
         Ok(())
     }
 }

@@ -782,6 +782,7 @@ fn package(
         // Model revision of this project by the caller.
         envelope_nm: [nm(length)?, nm(width)?, nm(height)?],
         max_envelope_nm,
+        mid_mount_depth_nm: None,
         model,
         placement: ModelPlacement {
             translation_nm: [Nm::ZERO, Nm::ZERO, nm(geometry.seating_nm)?],
@@ -1134,6 +1135,18 @@ fn hole(hole: &v1::Hole) -> Result<Hole> {
         v1::HoleShape::Slot { size, rot_mdeg } => {
             let along_y = size[1] > size[0];
             HoleShape::Slot {
+                width_nm: nm(size[0].min(size[1]))?,
+                length_nm: nm(size[0].max(size[1]))?,
+                angle_mdeg: match rot_mdeg {
+                    Some(turn) => Angle::normalized(*turn),
+                    None if along_y => Angle::normalized(90_000),
+                    None => Angle::ZERO,
+                },
+            }
+        }
+        v1::HoleShape::Rect { size, rot_mdeg } => {
+            let along_y = size[1] > size[0];
+            HoleShape::Rect {
                 width_nm: nm(size[0].min(size[1]))?,
                 length_nm: nm(size[0].max(size[1]))?,
                 angle_mdeg: match rot_mdeg {

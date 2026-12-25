@@ -1898,6 +1898,7 @@ fn build_multi_pin_definitions(
         terminals: pkg_terminals,
         envelope_nm: body_mm.map(nm),
         max_envelope_nm: None,
+        mid_mount_depth_nm: None,
         model: PackageModel::default(),
         placement: ModelPlacement {
             translation_nm: [Nm::ZERO; 3],

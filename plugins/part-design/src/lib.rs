@@ -791,6 +791,10 @@ pub struct State {
     /// True once the `pins` model step was answered with `pin_images` in context.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pin_page_image_read: bool,
+    /// True after `pages/revise` explicitly escalated the current pin chunk to
+    /// `page_image` visual reading (post-exhaustion escape hatch).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_page_image_forced: bool,
     /// True if any chunk of the pin table was accepted via `page_image`, so
     /// `pins/table` remains explicitly `unverified` even across multi-chunk runs.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -3303,6 +3307,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_images: Vec::new(),
                 pin_image_pages: Vec::new(),
                 pin_page_image_read: false,
+                pin_page_image_forced: false,
                 any_pin_page_image: false,
                 page_revise_invalid: 0,
                 early_ordering_invalid: 0,
@@ -3905,7 +3910,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Page::default(),
                     };
-                    pins::erratum_cite_replied(&mut state, &page.text, refusal.as_ref())
+                    pins::erratum_cite_replied(&mut state, &page.text, refusal.as_ref(), false)
+                }
+                ("pin-erratum-image-cite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let page: Page = match refusal {
+                        None => crate::decoded(&view, "the engine's reply")?,
+                        Some(_) => Page::default(),
+                    };
+                    pins::erratum_cite_replied(&mut state, &page.text, refusal.as_ref(), true)
                 }
                 ("pin-ep-cite", refusal) => {
                     #[derive(Default, Deserialize)]
@@ -4157,6 +4175,18 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     _ => None,
                                 })
                                 .collect();
+                            for (k, g) in &given.params {
+                                if let lengths::Given::Extent { inner, outer } = g
+                                    && state.lengths.iter().any(|l| l == k)
+                                    && let (Some(inner_nm), Some(outer_nm)) =
+                                        (lengths::length_nm(inner), lengths::length_nm(outer))
+                                {
+                                    state.drawn_bounds.insert(
+                                        k.clone(),
+                                        [inner_nm.min(outer_nm), inner_nm.max(outer_nm)],
+                                    );
+                                }
+                            }
                             match values::apply_module_keepout(
                                 &state.generator,
                                 &mut params,
@@ -4287,27 +4317,29 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         );
                         return Ok((state, requests));
                     }
-                    // No preset: hold each length read off the drawing to the
-                    // drawing's page, and turn a printed land pattern into the
-                    // family's own land parameters (otherwise the generator's
-                    // estimate).
+                    // Hold each length read off the drawing to its cited page
+                    // (for both preset and family runs), and on the family path
+                    // turn a printed land pattern into the family's own land
+                    // parameters (otherwise the generator's estimate).
                     state.drawn_check.clear();
                     let numbers = match refusal {
                         None => stated_numbers(&view)?,
                         Some(_) => BTreeMap::new(),
                     };
-                    if state.family.is_some() {
-                        for (k, v) in &state.read_params {
-                            if !state.lengths.iter().any(|l| l == k) {
-                                continue;
-                            }
-                            if let Some(&[lo, hi]) = state.drawn_bounds.get(k) {
-                                state.drawn_check.push((k.clone(), lo));
-                                state.drawn_check.push((k.clone(), hi));
-                            } else if let lengths::Param::Whole(nm) = v {
-                                state.drawn_check.push((k.clone(), *nm));
-                            }
+                    for (k, v) in &state.read_params {
+                        if !state.lengths.iter().any(|l| l == k)
+                            || drawn_page(&state.pages, k) == 0
+                        {
+                            continue;
                         }
+                        if let Some(&[lo, hi]) = state.drawn_bounds.get(k) {
+                            state.drawn_check.push((k.clone(), lo));
+                            state.drawn_check.push((k.clone(), hi));
+                        } else if let lengths::Param::Whole(nm) = v {
+                            state.drawn_check.push((k.clone(), *nm));
+                        }
+                    }
+                    if state.family.is_some() {
                         from_land_pattern(&mut state, &numbers);
                     }
                     if forms::apply_gull_wing_exposed_pad(
@@ -5944,6 +5976,47 @@ fn handle_pages_revise(
     if action == "give_up" || parsed.value.trim().eq_ignore_ascii_case("give_up") {
         return pins::give_up_after_revise(state);
     }
+    if (action == "page_image" || parsed.value.trim().eq_ignore_ascii_case("page_image"))
+        && state.host_vision
+    {
+        state.page_revise_invalid = 0;
+        state.page_revisions = state.page_revisions.saturating_add(1);
+        state.pin_page_image_forced = true;
+        state.pin_image_pages = pins::pages_to_render_for_chunk(state);
+        state.pin_images.clear();
+        state.pin_page_image_read = false;
+        state.note = format!(
+            "Read every pin number, name, and type directly from the rendered page image(s) of {}; rows not confirmed verbatim in extracted text will be stored as unverified (page_image).",
+            state.pages.pin_pages_words()
+        );
+        let by = respondent(actor);
+        let settled = decision(
+            "pages/revise",
+            KIND_PAGES,
+            format!(
+                "Which pages of {} hold the pin table of {}?",
+                state.pages.document, state.part
+            ),
+            answer(
+                "page_image",
+                by,
+                format!(
+                    "Escalated by {} to rendered page image reading for {} of {} (stored as unverified; requires visual confirmation).",
+                    actor_phrase(by),
+                    state.pages.pin_pages_words(),
+                    state.pages.document
+                ),
+                vec![verified("page-in-document", true, "")],
+                Confidence::Medium,
+            ),
+            Status::Settled,
+        );
+        let mut requests = vec![Request::Record {
+            decisions: vec![settled],
+        }];
+        requests.extend(ask(state, "pin-page-image", Phase::PinText));
+        return requests;
+    }
     let range = if !parsed.fields.pin_table.trim().is_empty() {
         let first = parsed.fields.pin_table.trim().parse::<u32>().ok();
         let last = if parsed.fields.pin_table_last.trim().is_empty() {
@@ -6005,6 +6078,7 @@ fn handle_pages_revise(
     state.pin_images.clear();
     state.pin_image_pages.clear();
     state.pin_page_image_read = false;
+    state.pin_page_image_forced = false;
     state.any_pin_page_image = false;
     state.pin_polarity_evidence.clear();
     state.committed_pins.clear();
@@ -6110,19 +6184,32 @@ fn make_call(state: &State, id: u32, dry_run: bool) -> Request {
         replaces: Option<Made<'a>>,
         scope: &'a str,
     }
+    let read_with_derived;
+    let params = if !state.person_params.is_empty() {
+        Params::Person(&state.person_params)
+    } else if state.preset_only {
+        Params::Preset {}
+    } else if state.generator == "gull-wing"
+        && matches!(
+            state.read_params.get("overall_height_max"),
+            Some(lengths::Param::Whole(h)) if *h > 0
+        )
+        && !state.read_params.contains_key("body_height")
+    {
+        let mut derived = state.read_params.clone();
+        derived.insert("body_height".into(), lengths::Param::Whole(0));
+        read_with_derived = derived;
+        Params::Read(lengths::Bare(&read_with_derived))
+    } else {
+        Params::Read(lengths::Bare(&state.read_params))
+    };
     Request::Call {
         id,
         entry: "library.generate_part".into(),
         params: json(&Make {
             generator: &state.generator,
             name: part_number(&state.part),
-            params: if !state.person_params.is_empty() {
-                Params::Person(&state.person_params)
-            } else if state.preset_only {
-                Params::Preset {}
-            } else {
-                Params::Read(lengths::Bare(&state.read_params))
-            },
+            params,
             preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
             replaces: (state.root_id > 0).then_some(Made {
                 id: state.root_id,
@@ -8468,6 +8555,454 @@ mod tests {
         let decoded_back: State = codec::read(encoded.as_bytes(), limits::STATE_BYTES)
             .map_err(|e| format!("state round-trip failed: {e}"))?;
         assert_eq!(decoded_back.part, pr.part);
+        Ok(())
+    }
+
+    #[test]
+    fn g5b_pages_revise_offers_page_image_and_escalates_post_exhaustion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let real_table = "=== page 4 ===\nPin  Name   Type  Description\n1    VCC    P     Supply\n2    GND    P     Ground\n3    OUT    O     Output\n4    IN     I     Input\n";
+
+        let make_state = |vision: bool| -> Result<State, String> {
+            let mut st = started("TI SN74HCT574DWR")?;
+            st.host_vision = vision;
+            st.code = "SOIC-20".into();
+            st.terminals = 4;
+            st.attempts_pins = 2;
+            st.chunk_attempt = 1;
+            st.table_asks = 1;
+            st.pages.document = "sn74hct574.pdf".into();
+            st.pages.pin_table = 4;
+            st.pin_text = "blob:p4".into();
+            st.sheets = vec![Sheet {
+                title: "sn74hct574.pdf".into(),
+                pages: 24,
+            }];
+            let make_seen = |number: &str, name: &str, code: &str, dir: &str| {
+                let mut s = pins::Seen::default();
+                s.number = number.into();
+                s.name = name.into();
+                s.code = code.into();
+                s.labels = vec![name.into()];
+                s.directions = vec![dir.into()];
+                s.page = Some(4);
+                s
+            };
+            st.chunk_rows = vec![
+                make_seen("1", "VCC", "P", "power_input"),
+                make_seen("2", "GND", "P", "power_input"),
+                make_seen("3", "VOUT", "O", "output"),
+                make_seen("4", "IN", "I", "input"),
+            ];
+            st.open.clear();
+            Ok(st)
+        };
+
+        // 1. Attempts 1..=attempts_pins stay strictly text-verified (NEVER call assist.document_page!).
+        let mut st = make_state(true)?;
+        let reqs_a1 = pins::handle_cite(&mut st, real_table, true);
+        assert!(
+            !reqs_a1.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            "attempt 1 mismatch must NEVER fall back to assist.document_page: {reqs_a1:?}"
+        );
+        assert!(reqs_a1.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")));
+        assert_eq!(st.chunk_attempt, 2);
+
+        // 2. On exhaustion (attempt 2 == attempts_pins), `pages/revise` offers 3rd candidate `"page_image"`
+        //    when `host_vision == true`, and omits it when `host_vision == false`.
+        let reqs_rev = pins::handle_cite(&mut st, real_table, true);
+        let (rev_id, rev_dec) = reqs_rev
+            .iter()
+            .find_map(|r| match r {
+                Request::Decide { id, decision, .. } if decision.id == "pages/revise" => {
+                    Some((*id, decision.clone()))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected pages/revise on attempt exhaustion: {reqs_rev:?}"))?;
+        assert!(
+            rev_dec.candidates.iter().any(|c| c.value == "page_image"
+                && c.title == "Read pin names from rendered page image (stored as unverified; requires visual confirmation)"),
+            "vision host pages/revise must offer page_image candidate: {:?}",
+            rev_dec.candidates
+        );
+
+        let mut st_nv = make_state(false)?;
+        st_nv.chunk_attempt = 2;
+        let reqs_nv = pins::handle_cite(&mut st_nv, real_table, true);
+        let nv_dec = reqs_nv
+            .iter()
+            .find_map(|r| match r {
+                Request::Decide { decision, .. } if decision.id == "pages/revise" => Some(decision),
+                _ => None,
+            })
+            .ok_or("expected pages/revise on non-vision host")?;
+        assert!(
+            !nv_dec.candidates.iter().any(|c| c.value == "page_image"),
+            "non-vision host must NOT offer page_image candidate"
+        );
+
+        // 3. Answering `"page_image"` records `pages/revise` with respondent(actor), sets
+        //    `pin_page_image_forced = true`, and requests `assist.document_page` for page 4.
+        let (st_esc, reqs_esc) = step(
+            Some(st),
+            Event::Answer {
+                id: rev_id,
+                action: "choose".into(),
+                values: r#"{"value":"page_image"}"#.into(),
+                actor: "person".into(),
+            },
+        )?;
+        assert!(st_esc.pin_page_image_forced);
+        assert_eq!(st_esc.pin_image_pages, vec![4]);
+        assert!(st_esc.pin_images.is_empty());
+        assert!(!st_esc.pin_page_image_read);
+        let recorded_rev = reqs_esc
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .find(|d| d.id == "pages/revise")
+            .ok_or("missing recorded pages/revise decision")?;
+        assert_eq!(recorded_rev.answer.as_ref().map(|a| a.by.as_str()), Some("person"));
+        assert_eq!(recorded_rev.answer.as_ref().map(|a| a.value.as_str()), Some("page_image"));
+        let img_id = reqs_esc
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { id, entry, params, .. }
+                    if entry == "assist.document_page" && params.contains("\"page\":4") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected assist.document_page after page_image answer: {reqs_esc:?}"))?;
+
+        let (mut st_img, reqs_img) = step(
+            Some(st_esc),
+            Event::Reply {
+                id: img_id,
+                handle: "blob:p4_img".into(),
+                view: "{}".into(),
+                cut: false,
+                refusal: None,
+                revision: None,
+            },
+        )?;
+        assert!(
+            reqs_img.iter().any(|r| matches!(r, Request::Model { prompt, context, .. } if prompt == "pin-table" && context.iter().any(|c| c == "blob:p4_img"))),
+            "expected pin-table model step with rendered page 4 image: {reqs_img:?}"
+        );
+
+        // 4. After image read, `handle_cite` keeps text-matching rows Settled while marking
+        //    the unmatched diagram/erratum row `Unverified` / `page_image` (`ok: false`).
+        st_img.pin_page_image_read = true;
+        let reqs_done = pins::handle_cite(&mut st_img, real_table, true);
+        assert!(st_img.any_pin_page_image);
+        assert!(st_img.review_notes.iter().any(|n| n.code == "pin.page_image"));
+        let decs: Vec<_> = reqs_done
+            .iter()
+            .flat_map(|r| match r {
+                Request::Record { decisions } => decisions.iter(),
+                _ => [].iter(),
+            })
+            .collect();
+        let d_vcc = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
+        let d_vout = decs.iter().find(|d| d.id == "pin/3").ok_or("missing pin/3")?;
+        assert_eq!(d_vcc.status, Status::Settled);
+        assert_eq!(d_vcc.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
+        assert_eq!(d_vout.status, Status::Unverified);
+        assert!(d_vout.answer.as_ref().is_some_and(|a| {
+            a.by == "page_image"
+                && a.confidence == Confidence::Low
+                && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
+        }));
+
+        // 5. `pins::start` and revising to a new page range both clear `pin_page_image_forced`.
+        st_img.package_id = 1;
+        let _ = pins::start(&mut st_img);
+        assert!(!st_img.pin_page_image_forced);
+
+        let mut st_clear = make_state(true)?;
+        st_clear.pin_page_image_forced = true;
+        let rev_entry = open(&mut st_clear, "pages-revise", 0);
+        let (st_revised, _) = step(
+            Some(st_clear),
+            Event::Answer {
+                id: rev_entry.id,
+                action: "choose".into(),
+                values: r#"{"value":"5-6"}"#.into(),
+                actor: "agent".into(),
+            },
+        )?;
+        assert!(!st_revised.pin_page_image_forced);
+        assert_eq!(st_revised.pages.pin_table, 5);
+        assert_eq!(st_revised.pages.pin_table_last, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn g7b_preset_drawn_check_verifies_printed_bounds_and_extents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.to_string(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. Preset run (`family: None`, `preset: "gull-wing-soic-16-3.9"`) MUST populate
+        //    `drawn_check` with printed min/max (`3.8` and `4.07`, NOT midpoint `3.935`) and
+        //    printed inner/outer extents (`4.00` and `6.20`, NOT midpoint `5.10`), and refuse
+        //    when `4.07` is not printed on the drawing page!
+        let mut st = started("SOIC16Preset")?;
+        st.pages = Pages {
+            document: "soic16.pdf".into(),
+            drawing: 7,
+            land_pattern: 8,
+            ..Pages::default()
+        };
+        st.generator = "gull-wing".into();
+        st.preset = "gull-wing-soic-16-3.9".into();
+        st.family = None;
+        st.values = "blob:vals".into();
+        st.lengths = vec!["body_width".into(), "land_row_span".into()];
+        st.attempts_values = 3;
+        st.attempt = 1;
+        st.open.clear();
+        let params_entry = open(&mut st, "params", 0);
+        let params_view = r#"{"/params":{
+            "body_width": {"min": "3.8 mm", "max": "4.07 mm"},
+            "land_row_span": {"inner": "4.00 mm", "outer": "6.20 mm"}
+        }}"#;
+        let (st, reqs) = step(Some(st), reply_ok(params_entry.id, params_view))?;
+        assert_eq!(st.drawn_bounds.get("body_width"), Some(&[3_800_000, 4_070_000]));
+        assert_eq!(st.drawn_bounds.get("land_row_span"), Some(&[4_000_000, 6_200_000]));
+
+        let stated_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected stated Data request: {reqs:?}"))?;
+        let (st, reqs) = step(Some(st), reply_ok(stated_id, r#"{"/stated":{}}"#))?;
+        assert!(
+            st.drawn_check.contains(&("body_width".into(), 3_800_000))
+                && st.drawn_check.contains(&("body_width".into(), 4_070_000)),
+            "preset drawn_check must check printed 3.8 and 4.07 mm endpoints: {:?}",
+            st.drawn_check
+        );
+        assert!(
+            !st.drawn_check.contains(&("body_width".into(), 3_935_000)),
+            "preset drawn_check must NOT check unprinted midpoint 3.935 mm: {:?}",
+            st.drawn_check
+        );
+        assert!(
+            st.drawn_check.contains(&("land_row_span".into(), 4_000_000))
+                && st.drawn_check.contains(&("land_row_span".into(), 6_200_000)),
+            "preset drawn_check must check printed inner/outer extents: {:?}",
+            st.drawn_check
+        );
+        assert!(
+            !st.drawn_check.contains(&("land_row_span".into(), 5_100_000)),
+            "preset drawn_check must NOT check derived midpoint 5.10 mm: {:?}",
+            st.drawn_check
+        );
+
+        let drawn_ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn_ids.len(), 4, "expected 4 drawn value_on_page calls");
+
+        let mut cur = st;
+        let mut last_reqs = Vec::new();
+        for call_id in drawn_ids {
+            let is_407 = cur
+                .open
+                .iter()
+                .find(|o| o.id == call_id)
+                .and_then(|o| cur.drawn_check.get(o.sheet as usize))
+                .is_some_and(|(k, nm)| k == "body_width" && *nm == 4_070_000);
+            let reply = if is_407 {
+                r#"{"/found":false,"/page_text":"text","/words":"not on page 7"}"#
+            } else {
+                r#"{"/found":true,"/page_text":"text","/matches/*/words":["3.8"]}"#
+            };
+            let (next_st, reqs) = step(Some(cur), reply_ok(call_id, reply))?;
+            cur = next_st;
+            last_reqs = reqs;
+        }
+        assert!(
+            last_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            "unprinted 4.07 mm on preset run must refuse back to package-values: {last_reqs:?}"
+        );
+        assert!(
+            cur.not_printed.iter().any(|m| m.contains("4.07 mm")),
+            "refusal must name missing 4.07 mm endpoint: {:?}",
+            cur.not_printed
+        );
+
+        // 2. Preset run with no drawing page (`drawing == 0`) must NOT emit page 0 lookups.
+        let mut st_nodraw = started("NoDrawPreset")?;
+        st_nodraw.pages = Pages {
+            document: "nodraw.pdf".into(),
+            drawing: 0,
+            ..Pages::default()
+        };
+        st_nodraw.generator = "gull-wing".into();
+        st_nodraw.preset = "gull-wing-soic-16-3.9".into();
+        st_nodraw.family = None;
+        st_nodraw.values = "blob:vals".into();
+        st_nodraw.lengths = vec!["body_width".into()];
+        st_nodraw.open.clear();
+        let p_entry = open(&mut st_nodraw, "params", 0);
+        let (st_nodraw, reqs) = step(
+            Some(st_nodraw),
+            reply_ok(p_entry.id, r#"{"/params":{"body_width":"3.9 mm"}}"#),
+        )?;
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request")?;
+        let (st_nodraw, reqs) = step(Some(st_nodraw), reply_ok(s_id, r#"{"/stated":{}}"#))?;
+        assert!(
+            st_nodraw.drawn_check.is_empty(),
+            "drawing == 0 must not populate drawn_check: {:?}",
+            st_nodraw.drawn_check
+        );
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.value_on_page")),
+            "drawing == 0 must not emit value_on_page calls: {reqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g7a2_gull_wing_overall_height_max_without_body_height_passes_zero_to_generator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.to_string(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. VSSOP with `overall_height_max: "0.9 mm"` and omitted `body_height`:
+        //    passes `"body_height":0` to generator WITHOUT adding `body_height` to
+        //    `state.read_params` or `state.drawn_check`!
+        let mut st = started("TI VSSOP8")?;
+        st.pages = Pages {
+            document: "vssop8.pdf".into(),
+            drawing: 4,
+            ..Pages::default()
+        };
+        st.generator = "gull-wing".into();
+        st.preset = "gull-wing-vssop-8-3.0".into();
+        st.family = None;
+        st.values = "blob:vssop".into();
+        st.lengths = vec![
+            "overall_height_max".into(),
+            "body_height".into(),
+            "body_width".into(),
+        ];
+        st.attempts_values = 3;
+        st.attempt = 1;
+        st.open.clear();
+
+        let p_entry = open(&mut st, "params", 0);
+        let (st, reqs) = step(
+            Some(st),
+            reply_ok(
+                p_entry.id,
+                r#"{"/params":{"overall_height_max":"0.9 mm","body_width":"3.0 mm"}}"#,
+            ),
+        )?;
+        assert!(
+            !st.read_params.contains_key("body_height"),
+            "body_height must NOT be added to state.read_params: {:?}",
+            st.read_params
+        );
+        let s_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Data { id, .. } => Some(*id),
+                _ => None,
+            })
+            .ok_or("expected stated request")?;
+        let (mut st, reqs) = step(Some(st), reply_ok(s_id, r#"{"/stated":{}}"#))?;
+        assert!(
+            !st.drawn_check.iter().any(|(k, _)| k == "body_height"),
+            "body_height: 0 must NOT be added to state.drawn_check: {:?}",
+            st.drawn_check
+        );
+        assert!(st.drawn_check.contains(&("overall_height_max".into(), 900_000)));
+        assert!(st.drawn_check.contains(&("body_width".into(), 3_000_000)));
+
+        let check_ids: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Call { id, entry, .. } if entry == "library.value_on_page" => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(check_ids.len(), 2);
+        let mut last_reqs = Vec::new();
+        for cid in check_ids {
+            let (next_st, next_reqs) = step(
+                Some(st),
+                reply_ok(cid, r#"{"/found":true,"/page_text":"text","/matches/*/words":["0.9"]}"#),
+            )?;
+            st = next_st;
+            last_reqs = next_reqs;
+        }
+        let make_params = last_reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::Call { entry, params, .. } if entry == "library.generate_part" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("expected library.generate_part call: {last_reqs:?}"))?;
+        assert!(
+            make_params.contains("\"overall_height_max\":900000"),
+            "must pass overall_height_max: {make_params}"
+        );
+        assert!(
+            make_params.contains("\"body_height\":0"),
+            "must pass body_height: 0 so gull-wing derives body_height: {make_params}"
+        );
+
+        // 2. When `body_height` IS explicitly supplied, keep the supplied value.
+        let mut st_explicit = started("TI VSSOP8 Explicit")?;
+        st_explicit.generator = "gull-wing".into();
+        st_explicit.preset = "gull-wing-vssop-8-3.0".into();
+        st_explicit
+            .read_params
+            .insert("overall_height_max".into(), lengths::Param::Whole(900_000));
+        st_explicit
+            .read_params
+            .insert("body_height".into(), lengths::Param::Whole(750_000));
+        let Request::Call { params: explicit_params, .. } = make_call(&st_explicit, 1, false) else {
+            return Err("expected Call from make_call".into());
+        };
+        assert!(
+            explicit_params.contains("\"body_height\":750000"),
+            "explicit body_height must not be overwritten: {explicit_params}"
+        );
         Ok(())
     }
 }

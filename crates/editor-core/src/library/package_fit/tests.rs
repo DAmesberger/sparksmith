@@ -615,3 +615,49 @@ fn across_is_across_the_lead_even_on_a_land_wider_than_long() -> Result<()> {
     assert!(land_miss(&pad, [0.225, 0.0], [0.0, 0.0]) > 0.0);
     Ok(())
 }
+
+#[test]
+fn g6b_mid_mount_depth_silences_expected_body_below_board_finding() -> Result<()> {
+    use crate::tests::support::{nm, nm3};
+
+    let fp = soic_footprint(false);
+    let mut pkg = PackageDefinition {
+        envelope_nm: [nm(9.0), nm(7.5), nm(3.2)],
+        placement: ModelPlacement {
+            translation_nm: nm3([0.0, 0.0, -0.8]),
+            rotation_mdeg: [crate::units::Angle::ZERO; 3],
+        },
+        ..PackageDefinition::default()
+    };
+
+    // Without mid_mount_depth_nm, z = -0.800 mm triggers PackageBodyBelowBoard.
+    let without = placement_findings(&pkg, &fp, DefinitionId(2));
+    assert!(
+        without
+            .iter()
+            .any(|f| f.code == FindingCode::PackageBodyBelowBoard),
+        "expected PackageBodyBelowBoard without mid_mount_depth_nm: {without:?}"
+    );
+
+    // With mid_mount_depth_nm = 0.8 mm, z = -0.800 mm does NOT trigger PackageBodyBelowBoard.
+    pkg.mid_mount_depth_nm = Some(nm(0.8));
+    let with_depth = placement_findings(&pkg, &fp, DefinitionId(2));
+    assert!(
+        !with_depth
+            .iter()
+            .any(|f| f.code == FindingCode::PackageBodyBelowBoard),
+        "declared mid_mount_depth_nm = 0.8 mm must silence PackageBodyBelowBoard: {with_depth:?}"
+    );
+
+    // If body extends past declared mid_mount_depth_nm (e.g. z = -1.2 mm vs depth 0.8 mm),
+    // PackageBodyBelowBoard still fires!
+    pkg.placement.translation_nm = nm3([0.0, 0.0, -1.2]);
+    let too_deep = placement_findings(&pkg, &fp, DefinitionId(2));
+    assert!(
+        too_deep
+            .iter()
+            .any(|f| f.code == FindingCode::PackageBodyBelowBoard),
+        "body deeper than mid_mount_depth_nm must still emit PackageBodyBelowBoard: {too_deep:?}"
+    );
+    Ok(())
+}

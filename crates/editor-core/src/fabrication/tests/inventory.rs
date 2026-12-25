@@ -130,6 +130,19 @@ fn drills_match(project: &Project, set: &FabricationSet) -> Fallible<()> {
                             crate::geometry::distance(from, *a) <= DRILL_MM
                                 && crate::geometry::distance(to, *b) <= DRILL_MM
                         }
+                        (
+                            HoleFeature::Rect {
+                                at,
+                                size,
+                                rotation_deg,
+                            },
+                            Hit::Slot { from: a, to: b, .. },
+                        ) => {
+                            let (from, to, _) =
+                                HoleFeature::rect_slot_endpoints(at, size, rotation_deg);
+                            crate::geometry::distance(from, *a) <= DRILL_MM
+                                && crate::geometry::distance(to, *b) <= DRILL_MM
+                        }
                         _ => false,
                     }
             });

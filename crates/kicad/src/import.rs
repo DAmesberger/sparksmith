@@ -2314,6 +2314,7 @@ fn drafts(
                     .collect(),
                 envelope_nm: envelope,
                 max_envelope_nm: None,
+                mid_mount_depth_nm: None,
                 // No body of its own yet: the package's default, as for any
                 // part authored without a model, until a generator's body
                 // or a recreation from its datasheet replaces it.

@@ -625,6 +625,11 @@ fn check_panel_drills(
         let (from, to, width) = match h.feature {
             crate::fabrication::HoleFeature::Round { at, diameter } => (at, at, diameter),
             crate::fabrication::HoleFeature::Slot { from, to, width } => (from, to, width),
+            crate::fabrication::HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => crate::fabrication::HoleFeature::rect_slot_endpoints(at, size, rotation_deg),
         };
         panel_holes.push(DesignHole {
             from,
@@ -688,6 +693,11 @@ pub(super) fn check_mixed_panel_drills(
         let (from, to, width) = match h.feature {
             crate::fabrication::HoleFeature::Round { at, diameter } => (at, at, diameter),
             crate::fabrication::HoleFeature::Slot { from, to, width } => (from, to, width),
+            crate::fabrication::HoleFeature::Rect {
+                at,
+                size,
+                rotation_deg,
+            } => crate::fabrication::HoleFeature::rect_slot_endpoints(at, size, rotation_deg),
         };
         panel_holes.push(DesignHole {
             from,

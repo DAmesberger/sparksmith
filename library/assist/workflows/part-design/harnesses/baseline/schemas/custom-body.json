@@ -2,7 +2,7 @@
   "help": "Native parametric SolidCraft 3D body specification for a custom package.",
   "fields": {
     "name": {"type": "text", "help": "Model display name (defaults to the part name)", "optional": true},
-    "spec": {"type": "object", "help": "SolidCraft PartFileSpec: {\"title\": string, optional \"parameters\": [{\"name\", \"value_mm\"|\"value_deg\"|\"value_number\"|\"value_count\", \"comment\"?}], \"operations\": [SolidOp, ...]}", "optional": true},
+    "spec": {"type": "object", "help": "SolidCraft PartFileSpec: {\"title\": string, optional \"mid_mount_depth_mm\": number (0..=25 mm below z = 0 for mid-mount connectors matching the package), optional \"parameters\": [{\"name\", \"value_mm\"|\"value_deg\"|\"value_number\"|\"value_count\", \"comment\"?}], \"operations\": [SolidOp, ...]}", "optional": true},
     "skip": {"type": "boolean", "help": "Set true only if the datasheet provides no 3D body geometry; the package keeps its envelope fallback with a review warning", "optional": true},
     "reason": {"type": "text", "help": "Required when skip is true: why no 3D body could be authored", "optional": true}
   },
