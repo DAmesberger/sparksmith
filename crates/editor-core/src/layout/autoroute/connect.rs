@@ -3837,76 +3837,77 @@ pub(crate) fn route_pair_connect_with_context(
 
     let pair_edges = open_pair_instance_edges(&work, &pair);
     let edge_total = pair_edges.len();
-    let route_edges =
-        |trial: &mut Project, edges: &[([WorldPad; 2], [WorldPad; 2])]| -> Result<PairEdgesSummary> {
-            let mut summary = PairEdgesSummary {
-                routed_count: 0,
-                total_len: 0.0,
-                total_straight: 0.0,
-                shoved_total: 0,
-                layers_used: BTreeSet::new(),
-                last_blocked: None,
-                last_blocker: None,
-                last_cuts: Vec::new(),
-            };
-            for (edge_idx, (start_pads, end_pads)) in edges.iter().enumerate() {
-                let (_, via_budget) = net_constraints(trial, pair.positive, request.max_vias)?;
-                let sc = midpoint(start_pads[0].position, start_pads[1].position);
-                let ec = midpoint(end_pads[0].position, end_pads[1].position);
-                // Match multi-hop precomputed global paths (`J1 -> D1 -> U1`) by
-                // endpoint proximity (falling back to index order when unambiguous).
-                let edge_pre_path = precomputed_paths
-                    .iter()
-                    .find(|tp| {
-                        let (Some(first), Some(last)) = (tp.legs.first(), tp.legs.last()) else {
-                            return false;
-                        };
-                        (euclid(first.start, sc) <= 0.5 && euclid(last.end, ec) <= 0.5)
-                            || (euclid(first.start, ec) <= 0.5 && euclid(last.end, sc) <= 0.5)
-                    })
-                    .or_else(|| precomputed_paths.get(edge_idx));
-                match connect_pair_endpoints_with_profile(
-                    trial,
-                    &pair,
-                    start_pads,
-                    end_pads,
-                    &allowed_layers,
-                    &request.prefer_layers,
-                    &request.corridor,
-                    request.width,
-                    via_budget,
-                    request.mode,
-                    pricing,
-                    edge_pre_path,
-                    profile,
-                    prefer_floorplan,
-                ) {
-                    SingleOutcome::Routed {
-                        length_mm,
-                        straight_mm,
-                        shoved,
-                        layers,
-                    } => {
-                        summary.routed_count += 1;
-                        summary.total_len += length_mm;
-                        summary.total_straight += straight_mm;
-                        summary.shoved_total += shoved;
-                        summary.layers_used.extend(layers);
-                    }
-                    SingleOutcome::Blocked {
-                        reason,
-                        blocker,
-                        cuts,
-                        ..
-                    } => {
-                        summary.last_blocked = Some(reason);
-                        summary.last_blocker = blocker;
-                        summary.last_cuts = cuts;
-                    }
+    let route_edges = |trial: &mut Project,
+                       edges: &[([WorldPad; 2], [WorldPad; 2])]|
+     -> Result<PairEdgesSummary> {
+        let mut summary = PairEdgesSummary {
+            routed_count: 0,
+            total_len: 0.0,
+            total_straight: 0.0,
+            shoved_total: 0,
+            layers_used: BTreeSet::new(),
+            last_blocked: None,
+            last_blocker: None,
+            last_cuts: Vec::new(),
+        };
+        for (edge_idx, (start_pads, end_pads)) in edges.iter().enumerate() {
+            let (_, via_budget) = net_constraints(trial, pair.positive, request.max_vias)?;
+            let sc = midpoint(start_pads[0].position, start_pads[1].position);
+            let ec = midpoint(end_pads[0].position, end_pads[1].position);
+            // Match multi-hop precomputed global paths (`J1 -> D1 -> U1`) by
+            // endpoint proximity (falling back to index order when unambiguous).
+            let edge_pre_path = precomputed_paths
+                .iter()
+                .find(|tp| {
+                    let (Some(first), Some(last)) = (tp.legs.first(), tp.legs.last()) else {
+                        return false;
+                    };
+                    (euclid(first.start, sc) <= 0.5 && euclid(last.end, ec) <= 0.5)
+                        || (euclid(first.start, ec) <= 0.5 && euclid(last.end, sc) <= 0.5)
+                })
+                .or_else(|| precomputed_paths.get(edge_idx));
+            match connect_pair_endpoints_with_profile(
+                trial,
+                &pair,
+                start_pads,
+                end_pads,
+                &allowed_layers,
+                &request.prefer_layers,
+                &request.corridor,
+                request.width,
+                via_budget,
+                request.mode,
+                pricing,
+                edge_pre_path,
+                profile,
+                prefer_floorplan,
+            ) {
+                SingleOutcome::Routed {
+                    length_mm,
+                    straight_mm,
+                    shoved,
+                    layers,
+                } => {
+                    summary.routed_count += 1;
+                    summary.total_len += length_mm;
+                    summary.total_straight += straight_mm;
+                    summary.shoved_total += shoved;
+                    summary.layers_used.extend(layers);
+                }
+                SingleOutcome::Blocked {
+                    reason,
+                    blocker,
+                    cuts,
+                    ..
+                } => {
+                    summary.last_blocked = Some(reason);
+                    summary.last_blocker = blocker;
+                    summary.last_cuts = cuts;
                 }
             }
-            Ok(summary)
-        };
+        }
+        Ok(summary)
+    };
 
     let mut edge_summary = route_edges(&mut work, &pair_edges)?;
 
@@ -4401,10 +4402,7 @@ fn try_direct_passthrough_pair_bridge(
 ) -> Option<Project> {
     let before_gap_imp = pair_gap_and_impedance_defects(work, pair);
     let mut fallback: Option<Project> = None;
-    let legs = [
-        (pair.positive, pa_p, pb_p),
-        (pair.negative, pa_n, pb_n),
-    ];
+    let legs = [(pair.positive, pa_p, pb_p), (pair.negative, pa_n, pb_n)];
     for order in [[0usize, 1], [1, 0]] {
         let mut trial = work.clone();
         let mut ok = true;
@@ -5102,7 +5100,15 @@ fn same_instance_pair_ports(
             let layer_tier = u8::from(!share_copper_layer(pp, np));
             let d = euclid(pp.position, np.position);
             let d_nm = (d * 1_000_000.0).round() as i64;
-            candidates.push((layer_tier, d_nm, pp.pad.0, np.pad.0, pp.clone(), np.clone(), d));
+            candidates.push((
+                layer_tier,
+                d_nm,
+                pp.pad.0,
+                np.pad.0,
+                pp.clone(),
+                np.clone(),
+                d,
+            ));
         }
     }
     candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
@@ -5458,7 +5464,8 @@ fn order_differential_chain(nodes: &[DifferentialNode]) -> Vec<usize> {
                 if visited[j] {
                     continue;
                 }
-                let d_nm = (euclid(nodes[cur].center, nodes[j].center) * 1_000_000.0).round() as i64;
+                let d_nm =
+                    (euclid(nodes[cur].center, nodes[j].center) * 1_000_000.0).round() as i64;
                 if next_best.is_none_or(|(bd, bj)| d_nm < bd || (d_nm == bd && j < bj)) {
                     next_best = Some((d_nm, j));
                 }
@@ -6377,11 +6384,7 @@ fn symmetric_wide_pad_fan_signed(
 /// between `pads[0]` and `pads[1]`. In that geometry, converging a wide
 /// differential-pair fan immediately (`stub_mm == 0`) traps the middle pad
 /// inside a copper triangle too tight for a breakout via.
-fn has_intervening_foreign_pad(
-    all_pads: &[WorldPad],
-    pads: &[WorldPad; 2],
-    nets: [Id; 2],
-) -> bool {
+fn has_intervening_foreign_pad(all_pads: &[WorldPad], pads: &[WorldPad; 2], nets: [Id; 2]) -> bool {
     if pads[0].instance != pads[1].instance {
         return false;
     }
@@ -6610,7 +6613,12 @@ fn try_pair_symmetric_wide_pad_route(
                     };
                     let e_fan = if end_wide {
                         match symmetric_wide_pad_fan_signed(
-                            end_pts, start_center, e_sign, half_pitch, e_stub, launch,
+                            end_pts,
+                            start_center,
+                            e_sign,
+                            half_pitch,
+                            e_stub,
+                            launch,
                         ) {
                             Some(f) => Some(f),
                             None => continue,
@@ -6619,132 +6627,134 @@ fn try_pair_symmetric_wide_pad_route(
                         None
                     };
 
-                let trunk_start = s_fan.as_ref().map_or(start_pts, |f| f.1);
-                let trunk_end = e_fan.as_ref().map_or(end_pts, |f| f.1);
-                let fan_len =
-                    s_fan.as_ref().map_or(0.0, |f| f.2) + e_fan.as_ref().map_or(0.0, |f| f.2);
+                    let trunk_start = s_fan.as_ref().map_or(start_pts, |f| f.1);
+                    let trunk_end = e_fan.as_ref().map_or(end_pts, |f| f.1);
+                    let fan_len =
+                        s_fan.as_ref().map_or(0.0, |f| f.2) + e_fan.as_ref().map_or(0.0, |f| f.2);
 
-                // Commit the symmetric fan(s) on a trial board, choosing the
-                // widest legal width (`style.width`, then `style.fan_width`).
-                let mut seeded_trial: Option<Project> = None;
-                for &fw in &width_tries {
-                    let mut edits = layout::RouteEditSet::default();
-                    for fan in [s_fan.as_ref(), e_fan.as_ref()].into_iter().flatten() {
-                        for (net_id, poly) in nets.iter().zip(&fan.0) {
-                            for w in poly.windows(2) {
-                                if euclid(w[0], w[1]) >= 0.01 {
-                                    edits.add.push(layout::RouteRequest {
-                                        net: *net_id,
-                                        start: w[0],
-                                        end: w[1],
-                                        width: fw,
-                                        layer,
-                                    });
+                    // Commit the symmetric fan(s) on a trial board, choosing the
+                    // widest legal width (`style.width`, then `style.fan_width`).
+                    let mut seeded_trial: Option<Project> = None;
+                    for &fw in &width_tries {
+                        let mut edits = layout::RouteEditSet::default();
+                        for fan in [s_fan.as_ref(), e_fan.as_ref()].into_iter().flatten() {
+                            for (net_id, poly) in nets.iter().zip(&fan.0) {
+                                for w in poly.windows(2) {
+                                    if euclid(w[0], w[1]) >= 0.01 {
+                                        edits.add.push(layout::RouteRequest {
+                                            net: *net_id,
+                                            start: w[0],
+                                            end: w[1],
+                                            width: fw,
+                                            layer,
+                                        });
+                                    }
                                 }
                             }
                         }
+                        let mut trial = work.clone();
+                        if apply_routes(&mut trial, edits).is_ok()
+                            && !adds_drc_defect(before_drc, &trial)
+                        {
+                            seeded_trial = Some(trial);
+                            break;
+                        }
                     }
-                    let mut trial = work.clone();
-                    if apply_routes(&mut trial, edits).is_ok()
-                        && !adds_drc_defect(before_drc, &trial)
-                    {
-                        seeded_trial = Some(trial);
-                        break;
-                    }
-                }
-                let Some(seeded) = seeded_trial else {
-                    continue;
-                };
+                    let Some(seeded) = seeded_trial else {
+                        continue;
+                    };
 
-                let modes: &[RouteMode] = if mode == RouteMode::Shove {
-                    &[RouteMode::Shove, RouteMode::Walkaround]
-                } else {
-                    &[mode]
-                };
-                let trunk_end_center = midpoint(trunk_end[0], trunk_end[1]);
-                let trunk_start_center = midpoint(trunk_start[0], trunk_start[1]);
-                let head_fwd = PairHead::at(trunk_start[0], trunk_start[1]);
-                let last_fwd = find_last_pair_tracks(&seeded, nets, head_fwd);
-                let head_rev = PairHead::at(trunk_end[0], trunk_end[1]);
-                let last_rev = find_last_pair_tracks(&seeded, nets, head_rev);
+                    let modes: &[RouteMode] = if mode == RouteMode::Shove {
+                        &[RouteMode::Shove, RouteMode::Walkaround]
+                    } else {
+                        &[mode]
+                    };
+                    let trunk_end_center = midpoint(trunk_end[0], trunk_end[1]);
+                    let trunk_start_center = midpoint(trunk_start[0], trunk_start[1]);
+                    let head_fwd = PairHead::at(trunk_start[0], trunk_start[1]);
+                    let last_fwd = find_last_pair_tracks(&seeded, nets, head_fwd);
+                    let head_rev = PairHead::at(trunk_end[0], trunk_end[1]);
+                    let last_rev = find_last_pair_tracks(&seeded, nets, head_rev);
 
-                // Try forward (`trunk_start -> trunk_end`) first; on short tap
-                // hops (`<= 12 mm`, e.g. connector -> ESD/series-R), also try
-                // reverse (`trunk_end -> trunk_start`) when a duplicate-pin
-                // endpoint lacked a clear straight departure (`!dup_clear`) or
-                // forward could not reach.
-                for (dir_idx, (head_try, last_try, to_try, fin_try)) in [
-                    (head_fwd, last_fwd.clone(), trunk_end_center, trunk_end),
-                    (head_rev, last_rev.clone(), trunk_start_center, trunk_start),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if dir_idx == 1
-                        && (straight_mm > 12.0
-                            || best
-                                .as_ref()
-                                .is_some_and(|b| b.out_delta <= 1e-6 && b.dup_clear))
+                    // Try forward (`trunk_start -> trunk_end`) first; on short tap
+                    // hops (`<= 12 mm`, e.g. connector -> ESD/series-R), also try
+                    // reverse (`trunk_end -> trunk_start`) when a duplicate-pin
+                    // endpoint lacked a clear straight departure (`!dup_clear`) or
+                    // forward could not reach.
+                    for (dir_idx, (head_try, last_try, to_try, fin_try)) in [
+                        (head_fwd, last_fwd.clone(), trunk_end_center, trunk_end),
+                        (head_rev, last_rev.clone(), trunk_start_center, trunk_start),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
-                        break;
-                    }
-                    for &try_mode in modes {
-                        for &flipped in &[false, true] {
-                            let mut cand = seeded.clone();
-                            let index = RouteIndex::of(&cand);
-                            let req = PairStepRequest {
-                                nets,
-                                layer,
-                                style: style_on(&cand, layer),
-                                posture: Posture::Diagonal,
-                                flipped,
-                                head: head_try,
-                                last: last_try.clone(),
-                                via: None,
-                                to: to_try,
-                                finish: Some(fin_try),
-                            };
-                            let plan = router::pair_plan(&cand, &index, &req, try_mode, true);
-                            if !plan.reached {
-                                continue;
-                            }
-                            let lp = edits_length(&plan.step.edits, nets[0]);
-                            let ln = edits_length(&plan.step.edits, nets[1]);
-                            let shoved = plan.shoved.len();
-                            if apply_routes(&mut cand, plan.step.edits).is_err()
-                                || adds_drc_defect(before_drc, &cand)
-                                || pair_impedance_defects(&cand, pair) > before_pair_imp
-                            {
-                                continue;
-                            }
-                            if !pads_connected_in_graph(
-                                &cand,
-                                nets[0],
-                                &start_pads[0],
-                                &end_pads[0],
-                            ) || !pads_connected_in_graph(
-                                &cand,
-                                nets[1],
-                                &start_pads[1],
-                                &end_pads[1],
-                            ) {
-                                continue;
-                            }
-                            let out_delta =
-                                (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
-                                    - before_outside)
-                                    .max(0.0);
-                            let dup_clear = (!start_has_dup
-                                || duplicate_pair_exit_is_clear(&cand, start_pads))
-                                && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
-                            let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
-                                && (!end_has_mid_pad || e_stub >= 1.2);
-                            let c = layout::length::coupling(&cand, pair);
-                            let uncoupled = c.uncoupled[0] + c.uncoupled[1];
-                            let edge_skew = (lp - ln).abs();
-                            let tot_len = fan_len + 0.5 * (lp + ln);
-                            let better = best.as_ref().is_none_or(|b| {
-                                out_delta + 1e-6 < b.out_delta
+                        if dir_idx == 1
+                            && (straight_mm > 12.0
+                                || best
+                                    .as_ref()
+                                    .is_some_and(|b| b.out_delta <= 1e-6 && b.dup_clear))
+                        {
+                            break;
+                        }
+                        for &try_mode in modes {
+                            for &flipped in &[false, true] {
+                                let mut cand = seeded.clone();
+                                let index = RouteIndex::of(&cand);
+                                let req = PairStepRequest {
+                                    nets,
+                                    layer,
+                                    style: style_on(&cand, layer),
+                                    posture: Posture::Diagonal,
+                                    flipped,
+                                    head: head_try,
+                                    last: last_try.clone(),
+                                    via: None,
+                                    to: to_try,
+                                    finish: Some(fin_try),
+                                };
+                                let plan = router::pair_plan(&cand, &index, &req, try_mode, true);
+                                if !plan.reached {
+                                    continue;
+                                }
+                                let lp = edits_length(&plan.step.edits, nets[0]);
+                                let ln = edits_length(&plan.step.edits, nets[1]);
+                                let shoved = plan.shoved.len();
+                                if apply_routes(&mut cand, plan.step.edits).is_err()
+                                    || adds_drc_defect(before_drc, &cand)
+                                    || pair_impedance_defects(&cand, pair) > before_pair_imp
+                                {
+                                    continue;
+                                }
+                                if !pads_connected_in_graph(
+                                    &cand,
+                                    nets[0],
+                                    &start_pads[0],
+                                    &end_pads[0],
+                                ) || !pads_connected_in_graph(
+                                    &cand,
+                                    nets[1],
+                                    &start_pads[1],
+                                    &end_pads[1],
+                                ) {
+                                    continue;
+                                }
+                                let out_delta =
+                                    (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
+                                        - before_outside)
+                                        .max(0.0);
+                                let dup_clear = (!start_has_dup
+                                    || duplicate_pair_exit_is_clear(&cand, start_pads))
+                                    && (!end_has_dup
+                                        || duplicate_pair_exit_is_clear(&cand, end_pads));
+                                let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
+                                    && (!end_has_mid_pad || e_stub >= 1.2);
+                                let c = layout::length::coupling(&cand, pair);
+                                let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                                let edge_skew = (lp - ln).abs();
+                                let tot_len = fan_len + 0.5 * (lp + ln);
+                                let better =
+                                    best.as_ref().is_none_or(|b| {
+                                        out_delta + 1e-6 < b.out_delta
                                     || ((out_delta - b.out_delta).abs() <= 1e-6
                                         && ((mid_pad_clear && !b.mid_pad_clear)
                                             || (mid_pad_clear == b.mid_pad_clear
@@ -6759,136 +6769,136 @@ fn try_pair_symmetric_wide_pad_route(
                                                                         <= 0.1
                                                                         && tot_len
                                                                             < b.tot_len)))))))))
-                            });
-                            if better {
-                                best = Some(SymBest {
-                                    out_delta,
-                                    dup_clear,
-                                    mid_pad_clear,
-                                    edge_skew,
-                                    uncoupled,
-                                    tot_len,
-                                    cand,
-                                    shoved,
-                                    layers: vec![layer],
-                                });
+                                    });
+                                if better {
+                                    best = Some(SymBest {
+                                        out_delta,
+                                        dup_clear,
+                                        mid_pad_clear,
+                                        edge_skew,
+                                        uncoupled,
+                                        tot_len,
+                                        cand,
+                                        shoved,
+                                        layers: vec![layer],
+                                    });
+                                }
                             }
                         }
                     }
-                }
 
-                // If direct pair_plan couldn't bridge an obstacle between the
-                // converged heads, try topological routing between them (first
-                // in the existing space, then in the seeded space so newly
-                // placed symmetric fans and multi-layer via escapes are seen).
-                if best.is_none() {
-                    let try_topo_seeded = |sp: &RouteSpace, ax: &SpaceGraphAux| {
-                        let mut tp_params = params.clone();
-                        for attempt in 0..2usize {
-                            if attempt == 1 && tp_params.max_vias > 0 {
-                                tp_params.via_cost = (tp_params.via_cost * 0.75).max(8.0);
+                    // If direct pair_plan couldn't bridge an obstacle between the
+                    // converged heads, try topological routing between them (first
+                    // in the existing space, then in the seeded space so newly
+                    // placed symmetric fans and multi-layer via escapes are seen).
+                    if best.is_none() {
+                        let try_topo_seeded = |sp: &RouteSpace, ax: &SpaceGraphAux| {
+                            let mut tp_params = params.clone();
+                            for attempt in 0..2usize {
+                                if attempt == 1 && tp_params.max_vias > 0 {
+                                    tp_params.via_cost = (tp_params.via_cost * 0.75).max(8.0);
+                                }
+                                let TopoOutcome::Found(tp) = topo::find_path(
+                                    sp,
+                                    ax,
+                                    rules,
+                                    trunk_start_center,
+                                    &[layer],
+                                    None,
+                                    trunk_end_center,
+                                    &[layer],
+                                    None,
+                                    &tp_params,
+                                    pricing,
+                                ) else {
+                                    break;
+                                };
+                                if let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
+                                    &seeded,
+                                    sp,
+                                    rules,
+                                    &tp_params,
+                                    &tp,
+                                    nets,
+                                    trunk_start,
+                                    trunk_end,
+                                    style_on,
+                                    drill,
+                                    diameter,
+                                    mode,
+                                ) && !adds_drc_defect(before_drc, &cand)
+                                    && pair_impedance_defects(&cand, pair) <= before_pair_imp
+                                    && pads_connected_in_graph(
+                                        &cand,
+                                        nets[0],
+                                        &start_pads[0],
+                                        &end_pads[0],
+                                    )
+                                    && pads_connected_in_graph(
+                                        &cand,
+                                        nets[1],
+                                        &start_pads[1],
+                                        &end_pads[1],
+                                    )
+                                {
+                                    return Some((cand, len, shoved, layers));
+                                }
+                                if let Some(mid_portal) = tp.legs.first().and_then(|l| {
+                                    l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                                }) {
+                                    tp_params.banned_portals.insert(mid_portal);
+                                } else {
+                                    break;
+                                }
                             }
-                            let TopoOutcome::Found(tp) = topo::find_path(
-                                sp,
-                                ax,
-                                rules,
-                                trunk_start_center,
-                                &[layer],
-                                None,
-                                trunk_end_center,
-                                &[layer],
-                                None,
-                                &tp_params,
-                                pricing,
-                            ) else {
-                                break;
-                            };
-                            if let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
-                                &seeded,
-                                sp,
-                                rules,
-                                &tp_params,
-                                &tp,
-                                nets,
-                                trunk_start,
-                                trunk_end,
-                                style_on,
-                                drill,
-                                diameter,
-                                mode,
-                            ) && !adds_drc_defect(before_drc, &cand)
-                                && pair_impedance_defects(&cand, pair) <= before_pair_imp
-                                && pads_connected_in_graph(
-                                    &cand,
-                                    nets[0],
-                                    &start_pads[0],
-                                    &end_pads[0],
-                                )
-                                && pads_connected_in_graph(
-                                    &cand,
-                                    nets[1],
-                                    &start_pads[1],
-                                    &end_pads[1],
-                                )
-                            {
-                                return Some((cand, len, shoved, layers));
-                            }
-                            if let Some(mid_portal) = tp.legs.first().and_then(|l| {
-                                l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
-                            }) {
-                                tp_params.banned_portals.insert(mid_portal);
-                            } else {
-                                break;
-                            }
-                        }
-                        None
-                    };
-                    let topo_hit = try_topo_seeded(space, aux).or_else(|| {
-                        let seeded_space = RouteSpace::of(&seeded);
-                        let seeded_ref = ReferencePlaneIndex::of(&seeded);
-                        let seeded_aux =
-                            SpaceGraphAux::with_reference_planes(&seeded_space, &seeded_ref);
-                        try_topo_seeded(&seeded_space, &seeded_aux)
-                    });
-                    if let Some((cand, len, shoved, layers)) = topo_hit {
-                        let out_delta =
-                            (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
-                                - before_outside)
-                                .max(0.0);
-                        let dup_clear = (!start_has_dup
-                            || duplicate_pair_exit_is_clear(&cand, start_pads))
-                            && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
-                        let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
-                            && (!end_has_mid_pad || e_stub >= 1.2);
-                        let c = layout::length::coupling(&cand, pair);
-                        let uncoupled = c.uncoupled[0] + c.uncoupled[1];
-                        let tot_len = fan_len + len;
-                        best = Some(SymBest {
-                            out_delta,
-                            dup_clear,
-                            mid_pad_clear,
-                            edge_skew: 0.05,
-                            uncoupled,
-                            tot_len,
-                            cand,
-                            shoved,
-                            layers,
+                            None
+                        };
+                        let topo_hit = try_topo_seeded(space, aux).or_else(|| {
+                            let seeded_space = RouteSpace::of(&seeded);
+                            let seeded_ref = ReferencePlaneIndex::of(&seeded);
+                            let seeded_aux =
+                                SpaceGraphAux::with_reference_planes(&seeded_space, &seeded_ref);
+                            try_topo_seeded(&seeded_space, &seeded_aux)
                         });
+                        if let Some((cand, len, shoved, layers)) = topo_hit {
+                            let out_delta =
+                                (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
+                                    - before_outside)
+                                    .max(0.0);
+                            let dup_clear = (!start_has_dup
+                                || duplicate_pair_exit_is_clear(&cand, start_pads))
+                                && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
+                            let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
+                                && (!end_has_mid_pad || e_stub >= 1.2);
+                            let c = layout::length::coupling(&cand, pair);
+                            let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                            let tot_len = fan_len + len;
+                            best = Some(SymBest {
+                                out_delta,
+                                dup_clear,
+                                mid_pad_clear,
+                                edge_skew: 0.05,
+                                uncoupled,
+                                tot_len,
+                                cand,
+                                shoved,
+                                layers,
+                            });
+                        }
                     }
-                }
 
-                // Stop trying longer stubs once a clean zero-corridor-violation,
-                // low-skew symmetric fan with unobstructed duplicate-pad &
-                // intervening-pad exits succeeds!
-                if let Some(ref b) = best
-                    && b.out_delta <= 1e-6
-                    && b.mid_pad_clear
-                    && b.dup_clear
-                    && b.edge_skew <= 0.08
-                {
-                    let b = best?;
-                    return Some((b.out_delta, b.cand, b.tot_len, b.shoved, b.layers));
-                }
+                    // Stop trying longer stubs once a clean zero-corridor-violation,
+                    // low-skew symmetric fan with unobstructed duplicate-pad &
+                    // intervening-pad exits succeeds!
+                    if let Some(ref b) = best
+                        && b.out_delta <= 1e-6
+                        && b.mid_pad_clear
+                        && b.dup_clear
+                        && b.edge_skew <= 0.08
+                    {
+                        let b = best?;
+                        return Some((b.out_delta, b.cand, b.tot_len, b.shoved, b.layers));
+                    }
                 }
             }
         }
@@ -6979,324 +6989,326 @@ fn try_pair_normal_approach(
                 end_center[0] + normal[0] * approach_sign * d,
                 end_center[1] + normal[1] * approach_sign * d,
             ];
-        // First try direct `router::pair_plan` (single continuous walkaround)
-        // to `approach`, then one clean normal fan-in step into `end_pts`.
-        let modes: &[RouteMode] = if mode == RouteMode::Shove {
-            &[RouteMode::Shove, RouteMode::Walkaround]
-        } else {
-            &[mode]
-        };
-        for &layer in start_layers.iter().filter(|l| end_layers.contains(l)) {
-            for &m in modes {
-                let mut best_direct: Option<(f64, f64, Project, f64, usize)> = None;
-                for &flip1 in &[false, true] {
-                    let mut cand = work.clone();
-                    let index = RouteIndex::of(&cand);
-                    let req1 = PairStepRequest {
-                        nets,
-                        layer,
-                        style: style_on(&cand, layer),
-                        posture: Posture::Diagonal,
-                        flipped: flip1,
-                        head: PairHead::at(start_pts[0], start_pts[1]),
-                        last: None,
-                        via: None,
-                        to: approach,
-                        finish: None,
-                    };
-                    let plan1 = router::pair_plan(&cand, &index, &req1, m, true);
-                    if !plan1.reached {
-                        continue;
-                    }
-                    let len1 = edits_length(&plan1.step.edits, nets[0]);
-                    let out1 = super::floorplan::edits_outside_corridor_mm(
-                        &cand,
-                        &plan1.step.edits,
-                        &nets,
-                    );
-                    let shoved1 = plan1.shoved.len();
-                    let head = plan1.step.head;
-                    if apply_routes(&mut cand, plan1.step.edits).is_err() {
-                        continue;
-                    }
-                    let last_tracks = find_last_pair_tracks(&cand, nets, head);
-                    for &flip2 in &[false, true] {
-                        let index2 = RouteIndex::of(&cand);
-                        let req2 = PairStepRequest {
+            // First try direct `router::pair_plan` (single continuous walkaround)
+            // to `approach`, then one clean normal fan-in step into `end_pts`.
+            let modes: &[RouteMode] = if mode == RouteMode::Shove {
+                &[RouteMode::Shove, RouteMode::Walkaround]
+            } else {
+                &[mode]
+            };
+            for &layer in start_layers.iter().filter(|l| end_layers.contains(l)) {
+                for &m in modes {
+                    let mut best_direct: Option<(f64, f64, Project, f64, usize)> = None;
+                    for &flip1 in &[false, true] {
+                        let mut cand = work.clone();
+                        let index = RouteIndex::of(&cand);
+                        let req1 = PairStepRequest {
                             nets,
                             layer,
                             style: style_on(&cand, layer),
                             posture: Posture::Diagonal,
-                            flipped: flip2,
+                            flipped: flip1,
+                            head: PairHead::at(start_pts[0], start_pts[1]),
+                            last: None,
+                            via: None,
+                            to: approach,
+                            finish: None,
+                        };
+                        let plan1 = router::pair_plan(&cand, &index, &req1, m, true);
+                        if !plan1.reached {
+                            continue;
+                        }
+                        let len1 = edits_length(&plan1.step.edits, nets[0]);
+                        let out1 = super::floorplan::edits_outside_corridor_mm(
+                            &cand,
+                            &plan1.step.edits,
+                            &nets,
+                        );
+                        let shoved1 = plan1.shoved.len();
+                        let head = plan1.step.head;
+                        if apply_routes(&mut cand, plan1.step.edits).is_err() {
+                            continue;
+                        }
+                        let last_tracks = find_last_pair_tracks(&cand, nets, head);
+                        for &flip2 in &[false, true] {
+                            let index2 = RouteIndex::of(&cand);
+                            let req2 = PairStepRequest {
+                                nets,
+                                layer,
+                                style: style_on(&cand, layer),
+                                posture: Posture::Diagonal,
+                                flipped: flip2,
+                                head,
+                                last: last_tracks.clone(),
+                                via: None,
+                                to: end_center,
+                                finish: Some(end_pts),
+                            };
+                            let plan2 = router::pair_plan(&cand, &index2, &req2, m, true);
+                            if plan2.reached {
+                                let len2 = edits_length(&plan2.step.edits, nets[0]);
+                                let out2 = super::floorplan::edits_outside_corridor_mm(
+                                    &cand,
+                                    &plan2.step.edits,
+                                    &nets,
+                                );
+                                let shoved2 = plan2.shoved.len();
+                                let mut final_cand = cand.clone();
+                                if apply_routes(&mut final_cand, plan2.step.edits).is_ok()
+                                    && !adds_drc_defect(before_drc, &final_cand)
+                                    && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
+                                {
+                                    let tot_out = out1 + out2;
+                                    let tot_len = len1 + len2;
+                                    let better = best_direct.as_ref().is_none_or(|(bo, bl, ..)| {
+                                        tot_out + 1e-6 < *bo
+                                            || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
+                                    });
+                                    if better {
+                                        best_direct = Some((
+                                            tot_out,
+                                            tot_len,
+                                            final_cand,
+                                            tot_len,
+                                            shoved1 + shoved2,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        // When the coupled trunk reached `approach` cleanly but
+                        // the rigid 90° pair mitre cannot fit before the wide pads,
+                        // finish the short diverging fan-in legs directly into
+                        // `end_pts` at `style.fan_width`.
+                        let fan_w = style_on(&cand, layer).fan_width;
+                        for &order in &[[0usize, 1], [1, 0]] {
+                            let mut final_cand = cand.clone();
+                            let mut ok = true;
+                            let mut fan_len = 0.0;
+                            let mut fan_out = 0.0;
+                            for &half in &order {
+                                let mut half_ok = false;
+                                for &f in &[false, true] {
+                                    let p = router::plan(
+                                        &final_cand,
+                                        &RouteIndex::of(&final_cand),
+                                        &RouteStepRequest {
+                                            net: nets[half],
+                                            width: fan_w,
+                                            layer,
+                                            head: head.ends[half],
+                                            to: end_pts[half],
+                                            posture: Posture::Diagonal,
+                                            flipped: f,
+                                            via: None,
+                                            via_layer: None,
+                                            mode: RouteMode::Walkaround,
+                                            move_vias: false,
+                                            max_detour: Some(1.5),
+                                        },
+                                    );
+                                    if p.reached {
+                                        let l = edits_length(&p.edits, nets[half]);
+                                        let o = super::floorplan::edits_outside_corridor_mm(
+                                            &final_cand,
+                                            &p.edits,
+                                            &[nets[half]],
+                                        );
+                                        if apply_routes(&mut final_cand, p.edits).is_ok() {
+                                            if half == 0 {
+                                                fan_len = l;
+                                            }
+                                            fan_out += o;
+                                            half_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !half_ok {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok
+                                && !adds_drc_defect(before_drc, &final_cand)
+                                && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
+                            {
+                                let tot_out = out1 + fan_out;
+                                let tot_len = len1 + fan_len;
+                                let better = best_direct.as_ref().is_none_or(|(bo, bl, ..)| {
+                                    tot_out + 1e-6 < *bo
+                                        || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
+                                });
+                                if better {
+                                    best_direct =
+                                        Some((tot_out, tot_len, final_cand, tot_len, shoved1));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((tot_out, _, final_cand, tot_len, tot_shoved)) = best_direct {
+                        if tot_out <= 1e-6 {
+                            *work = final_cand;
+                            return Some(SingleOutcome::Routed {
+                                length_mm: tot_len,
+                                straight_mm,
+                                shoved: tot_shoved,
+                                layers: vec![layer],
+                            });
+                        }
+                        let better = best_overall.as_ref().is_none_or(|(bo, bl, ..)| {
+                            tot_out + 1e-6 < *bo || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
+                        });
+                        if better {
+                            best_overall =
+                                Some((tot_out, tot_len, final_cand, tot_shoved, vec![layer]));
+                        }
+                    }
+                }
+            }
+            let base_vc = fresh_pricing
+                .via_cost_override
+                .unwrap_or(def_prof.pair_via_cost_mm)
+                .max(def_prof.pair_via_cost_mm);
+            let (needs_unbroken_reference, _) = net_reference_requirement(work, pair.positive);
+            let pair_signal_class =
+                crate::layout::signal_class::classify_net_signal_class(work, pair.positive);
+            let mut params = TopoParams {
+                net: pair.positive,
+                pair_nets: Some(nets),
+                width: envelope,
+                neck_width: None,
+                neck_radius_mm: 0.0,
+                via_diameter: diameter,
+                allowed_layers: allowed_layers.to_vec(),
+                prefer_layers: prefer_layers.to_vec(),
+                plane_layers: plane_layers_for(work, &nets),
+                max_vias,
+                via_cost: base_vc,
+                plane_layer_factor: def_prof.plane_layer_factor,
+                non_preferred_factor: def_prof.non_preferred_layer_factor,
+                corridor_portals: corridor_portals.clone(),
+                corridor_discount: def_prof.corridor_discount,
+                banned_portals: BTreeSet::new(),
+                banned_vias: BTreeSet::new(),
+                max_expansions: def_prof.max_expansions_per_net,
+                allow_non_through_vias: false,
+                needs_unbroken_reference,
+                plane_split_penalty: def_prof.plane_split_penalty_mm,
+                signal_class: pair_signal_class,
+                relax_reference_hard_ban: false,
+            };
+            for attempt in 0..3usize {
+                if attempt >= 2 && max_vias > 0 {
+                    params.via_cost = (base_vc * 0.8).max(10.0);
+                }
+                let TopoOutcome::Found(tp) = topo::find_path(
+                    &space,
+                    &aux,
+                    &rules,
+                    start_center,
+                    start_layers,
+                    None,
+                    approach,
+                    end_layers,
+                    None,
+                    &params,
+                    &fresh_pricing,
+                ) else {
+                    break;
+                };
+                let Ok((mut cand, head, cur_layer, last_tracks, len1, shoved1, mut layers)) =
+                    realize_pair_topo_path_to(
+                        work, &space, &rules, &params, &tp, nets, start_pts, None, style_on, drill,
+                        diameter, mode,
+                    )
+                else {
+                    if let Some(mid_portal) = tp
+                        .legs
+                        .first()
+                        .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
+                    {
+                        params.banned_portals.insert(mid_portal);
+                        continue;
+                    }
+                    break;
+                };
+                let modes: &[RouteMode] = if mode == RouteMode::Shove {
+                    &[RouteMode::Shove, RouteMode::Walkaround]
+                } else {
+                    &[mode]
+                };
+                for &m in modes {
+                    for &flipped in &[false, true] {
+                        let index = RouteIndex::of(&cand);
+                        let req = PairStepRequest {
+                            nets,
+                            layer: cur_layer,
+                            style: style_on(&cand, cur_layer),
+                            posture: Posture::Diagonal,
+                            flipped,
                             head,
                             last: last_tracks.clone(),
                             via: None,
                             to: end_center,
                             finish: Some(end_pts),
                         };
-                        let plan2 = router::pair_plan(&cand, &index2, &req2, m, true);
-                        if plan2.reached {
-                            let len2 = edits_length(&plan2.step.edits, nets[0]);
-                            let out2 = super::floorplan::edits_outside_corridor_mm(
-                                &cand,
-                                &plan2.step.edits,
-                                &nets,
-                            );
-                            let shoved2 = plan2.shoved.len();
+                        let plan = router::pair_plan(&cand, &index, &req, m, true);
+                        if plan.reached {
+                            let len2 = edits_length(&plan.step.edits, nets[0]);
+                            let shoved2 = plan.shoved.len();
                             let mut final_cand = cand.clone();
-                            if apply_routes(&mut final_cand, plan2.step.edits).is_ok()
+                            if apply_routes(&mut final_cand, plan.step.edits).is_ok()
                                 && !adds_drc_defect(before_drc, &final_cand)
                                 && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
                             {
-                                let tot_out = out1 + out2;
+                                if !layers.contains(&cur_layer) {
+                                    layers.push(cur_layer);
+                                }
+                                let tot_out =
+                                    (super::floorplan::tracks_outside_corridor_mm(
+                                        &final_cand,
+                                        &nets,
+                                    ) - super::floorplan::tracks_outside_corridor_mm(work, &nets))
+                                    .max(0.0);
                                 let tot_len = len1 + len2;
-                                let better = best_direct.as_ref().is_none_or(|(bo, bl, ..)| {
+                                if tot_out <= 1e-6 {
+                                    *work = final_cand;
+                                    return Some(SingleOutcome::Routed {
+                                        length_mm: tot_len,
+                                        straight_mm,
+                                        shoved: shoved1 + shoved2,
+                                        layers,
+                                    });
+                                }
+                                let better = best_overall.as_ref().is_none_or(|(bo, bl, ..)| {
                                     tot_out + 1e-6 < *bo
                                         || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
                                 });
                                 if better {
-                                    best_direct = Some((
+                                    best_overall = Some((
                                         tot_out,
                                         tot_len,
                                         final_cand,
-                                        tot_len,
                                         shoved1 + shoved2,
+                                        layers.clone(),
                                     ));
                                 }
                             }
                         }
                     }
-                    // When the coupled trunk reached `approach` cleanly but
-                    // the rigid 90° pair mitre cannot fit before the wide pads,
-                    // finish the short diverging fan-in legs directly into
-                    // `end_pts` at `style.fan_width`.
-                    let fan_w = style_on(&cand, layer).fan_width;
-                    for &order in &[[0usize, 1], [1, 0]] {
-                        let mut final_cand = cand.clone();
-                        let mut ok = true;
-                        let mut fan_len = 0.0;
-                        let mut fan_out = 0.0;
-                        for &half in &order {
-                            let mut half_ok = false;
-                            for &f in &[false, true] {
-                                let p = router::plan(
-                                    &final_cand,
-                                    &RouteIndex::of(&final_cand),
-                                    &RouteStepRequest {
-                                        net: nets[half],
-                                        width: fan_w,
-                                        layer,
-                                        head: head.ends[half],
-                                        to: end_pts[half],
-                                        posture: Posture::Diagonal,
-                                        flipped: f,
-                                        via: None,
-                                        via_layer: None,
-                                        mode: RouteMode::Walkaround,
-                                        move_vias: false,
-                                        max_detour: Some(1.5),
-                                    },
-                                );
-                                if p.reached {
-                                    let l = edits_length(&p.edits, nets[half]);
-                                    let o = super::floorplan::edits_outside_corridor_mm(
-                                        &final_cand,
-                                        &p.edits,
-                                        &[nets[half]],
-                                    );
-                                    if apply_routes(&mut final_cand, p.edits).is_ok() {
-                                        if half == 0 {
-                                            fan_len = l;
-                                        }
-                                        fan_out += o;
-                                        half_ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !half_ok {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok
-                            && !adds_drc_defect(before_drc, &final_cand)
-                            && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
-                        {
-                            let tot_out = out1 + fan_out;
-                            let tot_len = len1 + fan_len;
-                            let better = best_direct.as_ref().is_none_or(|(bo, bl, ..)| {
-                                tot_out + 1e-6 < *bo
-                                    || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
-                            });
-                            if better {
-                                best_direct =
-                                    Some((tot_out, tot_len, final_cand, tot_len, shoved1));
-                            }
-                        }
-                    }
                 }
-                if let Some((tot_out, _, final_cand, tot_len, tot_shoved)) = best_direct {
-                    if tot_out <= 1e-6 {
-                        *work = final_cand;
-                        return Some(SingleOutcome::Routed {
-                            length_mm: tot_len,
-                            straight_mm,
-                            shoved: tot_shoved,
-                            layers: vec![layer],
-                        });
-                    }
-                    let better = best_overall.as_ref().is_none_or(|(bo, bl, ..)| {
-                        tot_out + 1e-6 < *bo || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
-                    });
-                    if better {
-                        best_overall =
-                            Some((tot_out, tot_len, final_cand, tot_shoved, vec![layer]));
-                    }
-                }
-            }
-        }
-        let base_vc = fresh_pricing
-            .via_cost_override
-            .unwrap_or(def_prof.pair_via_cost_mm)
-            .max(def_prof.pair_via_cost_mm);
-        let (needs_unbroken_reference, _) = net_reference_requirement(work, pair.positive);
-        let pair_signal_class =
-            crate::layout::signal_class::classify_net_signal_class(work, pair.positive);
-        let mut params = TopoParams {
-            net: pair.positive,
-            pair_nets: Some(nets),
-            width: envelope,
-            neck_width: None,
-            neck_radius_mm: 0.0,
-            via_diameter: diameter,
-            allowed_layers: allowed_layers.to_vec(),
-            prefer_layers: prefer_layers.to_vec(),
-            plane_layers: plane_layers_for(work, &nets),
-            max_vias,
-            via_cost: base_vc,
-            plane_layer_factor: def_prof.plane_layer_factor,
-            non_preferred_factor: def_prof.non_preferred_layer_factor,
-            corridor_portals: corridor_portals.clone(),
-            corridor_discount: def_prof.corridor_discount,
-            banned_portals: BTreeSet::new(),
-            banned_vias: BTreeSet::new(),
-            max_expansions: def_prof.max_expansions_per_net,
-            allow_non_through_vias: false,
-            needs_unbroken_reference,
-            plane_split_penalty: def_prof.plane_split_penalty_mm,
-            signal_class: pair_signal_class,
-            relax_reference_hard_ban: false,
-        };
-        for attempt in 0..3usize {
-            if attempt >= 2 && max_vias > 0 {
-                params.via_cost = (base_vc * 0.8).max(10.0);
-            }
-            let TopoOutcome::Found(tp) = topo::find_path(
-                &space,
-                &aux,
-                &rules,
-                start_center,
-                start_layers,
-                None,
-                approach,
-                end_layers,
-                None,
-                &params,
-                &fresh_pricing,
-            ) else {
-                break;
-            };
-            let Ok((mut cand, head, cur_layer, last_tracks, len1, shoved1, mut layers)) =
-                realize_pair_topo_path_to(
-                    work, &space, &rules, &params, &tp, nets, start_pts, None, style_on, drill,
-                    diameter, mode,
-                )
-            else {
+                let _ = &mut cand;
                 if let Some(mid_portal) = tp
                     .legs
                     .first()
                     .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
                 {
                     params.banned_portals.insert(mid_portal);
-                    continue;
-                }
-                break;
-            };
-            let modes: &[RouteMode] = if mode == RouteMode::Shove {
-                &[RouteMode::Shove, RouteMode::Walkaround]
-            } else {
-                &[mode]
-            };
-            for &m in modes {
-                for &flipped in &[false, true] {
-                    let index = RouteIndex::of(&cand);
-                    let req = PairStepRequest {
-                        nets,
-                        layer: cur_layer,
-                        style: style_on(&cand, cur_layer),
-                        posture: Posture::Diagonal,
-                        flipped,
-                        head,
-                        last: last_tracks.clone(),
-                        via: None,
-                        to: end_center,
-                        finish: Some(end_pts),
-                    };
-                    let plan = router::pair_plan(&cand, &index, &req, m, true);
-                    if plan.reached {
-                        let len2 = edits_length(&plan.step.edits, nets[0]);
-                        let shoved2 = plan.shoved.len();
-                        let mut final_cand = cand.clone();
-                        if apply_routes(&mut final_cand, plan.step.edits).is_ok()
-                            && !adds_drc_defect(before_drc, &final_cand)
-                            && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
-                        {
-                            if !layers.contains(&cur_layer) {
-                                layers.push(cur_layer);
-                            }
-                            let tot_out =
-                                (super::floorplan::tracks_outside_corridor_mm(&final_cand, &nets)
-                                    - super::floorplan::tracks_outside_corridor_mm(work, &nets))
-                                .max(0.0);
-                            let tot_len = len1 + len2;
-                            if tot_out <= 1e-6 {
-                                *work = final_cand;
-                                return Some(SingleOutcome::Routed {
-                                    length_mm: tot_len,
-                                    straight_mm,
-                                    shoved: shoved1 + shoved2,
-                                    layers,
-                                });
-                            }
-                            let better = best_overall.as_ref().is_none_or(|(bo, bl, ..)| {
-                                tot_out + 1e-6 < *bo
-                                    || ((tot_out - *bo).abs() <= 1e-6 && tot_len < *bl)
-                            });
-                            if better {
-                                best_overall = Some((
-                                    tot_out,
-                                    tot_len,
-                                    final_cand,
-                                    shoved1 + shoved2,
-                                    layers.clone(),
-                                ));
-                            }
-                        }
-                    }
+                } else {
+                    break;
                 }
             }
-            let _ = &mut cand;
-            if let Some(mid_portal) = tp
-                .legs
-                .first()
-                .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
-            {
-                params.banned_portals.insert(mid_portal);
-            } else {
-                break;
-            }
-        }
         }
     }
     if let Some((_, tot_len, final_cand, tot_shoved, layers)) = best_overall {

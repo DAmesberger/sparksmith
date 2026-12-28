@@ -127,9 +127,7 @@ impl PinElectricalFact {
                 .is_none_or(|q| q.len() <= MAX_ELECTRICAL_QUOTE && !q.chars().any(bad))
             && self.conditions.len() <= MAX_ELECTRICAL_CONDITIONS
             && self.conditions.iter().all(|c| {
-                !c.trim().is_empty()
-                    && c.len() <= MAX_ELECTRICAL_SOURCE
-                    && !c.chars().any(bad)
+                !c.trim().is_empty() && c.len() <= MAX_ELECTRICAL_SOURCE && !c.chars().any(bad)
             })
     }
 }
@@ -191,9 +189,7 @@ impl PinElectrical {
             }
             && self.conditions.len() <= MAX_ELECTRICAL_CONDITIONS
             && self.conditions.iter().all(|c| {
-                !c.trim().is_empty()
-                    && c.len() <= MAX_ELECTRICAL_SOURCE
-                    && !c.chars().any(bad)
+                !c.trim().is_empty() && c.len() <= MAX_ELECTRICAL_SOURCE && !c.chars().any(bad)
             })
             && self.facts.len() <= MAX_ELECTRICAL_FACTS
             && self.facts.iter().all(PinElectricalFact::within_bounds)

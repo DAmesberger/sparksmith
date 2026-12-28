@@ -565,8 +565,7 @@ fn reorder_wrapped_cells(spans: &mut [TextSpan]) {
             }
             let col_right = spans[i].along_end.max(spans[j].along_end);
             let intervening_ok = spans[(i + 1)..j].iter().all(|mid| {
-                let mid_orient =
-                    spans[i].ux * mid.ux + spans[i].uy * mid.uy >= SAME_ORIENT_DOT;
+                let mid_orient = spans[i].ux * mid.ux + spans[i].uy * mid.uy >= SAME_ORIENT_DOT;
                 let mid_fs = ref_fs.max(mid.max_fs);
                 mid_orient
                     && mid.along_start > col_right + mid_fs * 0.5
@@ -577,8 +576,7 @@ fn reorder_wrapped_cells(spans: &mut [TextSpan]) {
                 continue;
             }
             let next_is_sibling = spans.get(j + 1).is_some_and(|next| {
-                let next_orient =
-                    spans[j].ux * next.ux + spans[j].uy * next.uy >= SAME_ORIENT_DOT;
+                let next_orient = spans[j].ux * next.ux + spans[j].uy * next.uy >= SAME_ORIENT_DOT;
                 next_orient && (next.perp - spans[j].perp).abs() <= ref_fs * 0.4
             });
             if next_is_sibling {
@@ -1290,8 +1288,8 @@ impl PageStore {
                 )));
             }
         };
-        let physical_pages = render_pages
-            .unwrap_or_else(|| u32::try_from(pages_text.len()).unwrap_or(u32::MAX));
+        let physical_pages =
+            render_pages.unwrap_or_else(|| u32::try_from(pages_text.len()).unwrap_or(u32::MAX));
         let loaded_map = page_map::discover_for_pdf(
             &key,
             &pdf_sha256,
@@ -1553,10 +1551,7 @@ impl Documents for PageStore {
                     map.available_ranges()
                 ));
             }
-        } else if let Some(beyond) = pages
-            .iter()
-            .find(|p| **p == 0 || **p as usize > text.len())
-        {
+        } else if let Some(beyond) = pages.iter().find(|p| **p == 0 || **p as usize > text.len()) {
             return Err(format!(
                 "{document} has pages 1 to {}, not {beyond}",
                 text.len()
@@ -1697,7 +1692,9 @@ fn compare_pinned_page_map(
 
 /// Re-verify pinned documents directly on disk (PDF bytes SHA-256 and
 /// effective verified `page-map.json` sidecar) before loading or advancing.
-pub fn verify_pinned_documents_on_disk(pinned: &[PinnedDocument]) -> std::result::Result<(), String> {
+pub fn verify_pinned_documents_on_disk(
+    pinned: &[PinnedDocument],
+) -> std::result::Result<(), String> {
     for expected in pinned {
         let path = std::path::Path::new(&expected.path);
         let mut total = 0u64;
@@ -2000,7 +1997,11 @@ pub(crate) mod tests {
         let pad_len = min_bytes.saturating_sub(out.len()) + 1024;
         offsets.push(out.len());
         out.extend_from_slice(
-            format!("{} 0 obj\n<< /Length {pad_len} >>\nstream\n", objects.len() + 1).as_bytes(),
+            format!(
+                "{} 0 obj\n<< /Length {pad_len} >>\nstream\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
         );
         out.resize(out.len() + pad_len, b' ');
         out.extend_from_slice(b"\nendstream\nendobj\n");
@@ -2086,8 +2087,7 @@ pub(crate) mod tests {
     fn page_map_provenance_round_trip_for_stem_and_sibling_and_mismatch() -> Result<()> {
         const ORIGINAL_SHA: &str =
             "b9b9d83cda56a95d999ea8d54fe5a540748ae9020e5e7ae19b913d384ba9320e";
-        const SOURCE_URL: &str =
-            "https://example.invalid/datasheets/family-reference-rev-b.pdf";
+        const SOURCE_URL: &str = "https://example.invalid/datasheets/family-reference-rev-b.pdf";
 
         let pdf_bytes = text_pdf(&[
             &words("PAGEFOURTEEN"),
@@ -2177,10 +2177,7 @@ pub(crate) mod tests {
                 .text(title, &[584])
                 .map_err(Error::Protocol)?;
             assert!(text_584.contains("=== page 584 ==="), "{text_584}");
-            assert!(
-                text_584.contains("PAGEFIVEHUNDREDEIGHTYFOUR"),
-                "{text_584}"
-            );
+            assert!(text_584.contains("PAGEFIVEHUNDREDEIGHTYFOUR"), "{text_584}");
             assert!(!text_584.contains("PAGEFOURTEEN"), "{text_584}");
             assert!(text_584.contains(ORIGINAL_SHA), "{text_584}");
             assert!(text_584.contains(SOURCE_URL), "{text_584}");
@@ -2269,7 +2266,8 @@ pub(crate) mod tests {
             // Page 2 reads physical page 2 without remapping; page 584 is refused.
             let text_2 = prepared.pages.text(title, &[2]).map_err(Error::Protocol)?;
             assert!(
-                text_2.starts_with("=== page 2 ===") && text_2.contains("PAGEFIVEHUNDREDEIGHTYFOUR"),
+                text_2.starts_with("=== page 2 ===")
+                    && text_2.contains("PAGEFIVEHUNDREDEIGHTYFOUR"),
                 "{text_2}"
             );
             assert!(!text_2.contains(ORIGINAL_SHA), "{text_2}");
@@ -2604,7 +2602,9 @@ ET";
             "wrapped table cell was split across a blank line:\n{text}"
         );
         assert!(
-            paragraphs.iter().any(|p| p.contains("IOUTMAX") && !p.contains("Output Voltage")),
+            paragraphs
+                .iter()
+                .any(|p| p.contains("IOUTMAX") && !p.contains("Output Voltage")),
             "distinct table row at 2.7*fs gap lost its blank-line separation:\n{text}"
         );
         assert!(
@@ -2712,7 +2712,8 @@ ET";
             "vertical rotated pin label PD4 was fragmented:\n{text}"
         );
         assert!(
-            text.lines().any(|l| l.contains("PD3") && !l.contains("PD4")),
+            text.lines()
+                .any(|l| l.contains("PD3") && !l.contains("PD4")),
             "adjacent vertical pin labels fused onto one line:\n{text}"
         );
         assert!(
@@ -2741,8 +2742,14 @@ BT /F1 8 Tf \
 0 -1 1 0 508 600 Tm (First) Tj \
 ET";
         for (label, pdf) in [
-            ("page_dict", raw_stream_pdf_with_rotate(&[stream], Some(270), None)),
-            ("inherited", raw_stream_pdf_with_rotate(&[stream], None, Some(270))),
+            (
+                "page_dict",
+                raw_stream_pdf_with_rotate(&[stream], Some(270), None),
+            ),
+            (
+                "inherited",
+                raw_stream_pdf_with_rotate(&[stream], None, Some(270)),
+            ),
         ] {
             let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
             assert_eq!(pages.len(), 1, "{label}");
@@ -2866,7 +2873,11 @@ ET";
             for ch in line.chars() {
                 let mut buf = [0u8; 4];
                 let s = ch.encode_utf8(&mut buf);
-                let w = if ch == ' ' || ch == '\u{F020}' { 0.28 } else { 0.6 };
+                let w = if ch == ' ' || ch == '\u{F020}' {
+                    0.28
+                } else {
+                    0.6
+                };
                 let glyph_w = w * 10.0;
                 out.push_glyph(s, x, y, 1.0, 0.0, 10.0, glyph_w, true);
                 x += glyph_w;
@@ -2874,15 +2885,24 @@ ET";
         }
         let text = tidy(&out.finish());
         assert!(text.contains("For VR ≥ 2.5V"), "U+F0B3 not mapped:\n{text}");
-        assert!(text.contains("RGS ≤ 20kΩ"), "U+F0A3/U+F057 not mapped:\n{text}");
-        assert!(text.contains("CE = VCC ± 0.3V"), "U+F0B1 not mapped:\n{text}");
+        assert!(
+            text.contains("RGS ≤ 20kΩ"),
+            "U+F0A3/U+F057 not mapped:\n{text}"
+        );
+        assert!(
+            text.contains("CE = VCC ± 0.3V"),
+            "U+F0B1 not mapped:\n{text}"
+        );
         assert!(text.contains("ID = 250μA"), "U+F06D not mapped:\n{text}");
         assert!(text.contains("-40°C to 85°C"), "U+F0B0 not mapped:\n{text}");
         assert!(
             text.contains("RθJA ΨJT ΔV (a+b) × 2"),
             "Greek/math PUA symbols not mapped:\n{text}"
         );
-        assert!(text.contains("VIN ≥ 2.7V"), "U+F020 space PUA not mapped:\n{text}");
+        assert!(
+            text.contains("VIN ≥ 2.7V"),
+            "U+F020 space PUA not mapped:\n{text}"
+        );
         assert!(
             text.contains("Unknown \u{E123} kept"),
             "unknown PUA codepoint U+E123 must be preserved, not dropped:\n{text}"
@@ -2981,8 +3001,7 @@ ET";
 
     #[test]
     fn broken_type0_font_missing_descendants_still_extracts_valid_text() -> Result<()> {
-        let content =
-            "BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (FALLBACK TEXT 4.7uF) Tj ET";
+        let content = "BT /F2 10 Tf 72 740 Td <0041> Tj ET BT /F1 10 Tf 72 700 Td (FALLBACK TEXT 4.7uF) Tj ET";
         let pdf = build_raw_pdf(&[
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
@@ -3114,7 +3133,16 @@ ET";
         for (idx, ch) in rtl.into_iter().enumerate().rev() {
             let mut buf = [0u8; 4];
             let x = base_x + (idx as f64) * char_w;
-            out.push_glyph(ch.encode_utf8(&mut buf), x, 100.0, 1.0, 0.0, fs, char_w, true);
+            out.push_glyph(
+                ch.encode_utf8(&mut buf),
+                x,
+                100.0,
+                1.0,
+                0.0,
+                fs,
+                char_w,
+                true,
+            );
         }
 
         // 2. Two-column prose: Column 1 (y = 200, 212) followed by Column 2 (y = 200, 212).
@@ -3191,10 +3219,7 @@ ET";
             (text.contains("VCC +") || text.contains("VCC+")) && !text.contains("VC  C"),
             "subscript VCC+ broken:\n{text}"
         );
-        assert!(
-            text.contains("SDA1 Data"),
-            "subscript SDA1 broken:\n{text}"
-        );
+        assert!(text.contains("SDA1 Data"), "subscript SDA1 broken:\n{text}");
     }
 
     #[test]

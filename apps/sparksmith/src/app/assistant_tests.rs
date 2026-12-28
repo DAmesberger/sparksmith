@@ -395,8 +395,7 @@ fn untitled_document_replaced_never_collides_and_save_migrates_chat() -> Fallibl
     // path via `replace` restores the migrated conversation from disk.
     ax.app.replace(doc.clone(), None, None, false, None);
     assert!(ax.app.assistant.history.is_empty());
-    ax.app
-        .replace(doc, Some(saved_path), None, false, None);
+    ax.app.replace(doc, Some(saved_path), None, false, None);
     assert_eq!(ax.app.assistant.threads.project_key(), saved_key);
     assert_eq!(ax.app.assistant.history, expected_history);
     Ok(())

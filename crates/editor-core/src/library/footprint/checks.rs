@@ -1212,7 +1212,8 @@ mod rules_tests {
         let mut out = Vec::new();
         empty_smd.local_findings(DefinitionId(1), &mut out);
         assert!(
-            out.iter().any(|f| f.code == FindingCode::FootprintMaskOpeningEmpty),
+            out.iter()
+                .any(|f| f.code == FindingCode::FootprintMaskOpeningEmpty),
             "degenerate negative expansion <= 0 must emit FootprintMaskOpeningEmpty: {out:?}"
         );
 
@@ -1235,7 +1236,8 @@ mod rules_tests {
         let mut out = Vec::new();
         empty_win.local_findings(DefinitionId(1), &mut out);
         assert!(
-            out.iter().any(|f| f.code == FindingCode::FootprintMaskWindowShape),
+            out.iter()
+                .any(|f| f.code == FindingCode::FootprintMaskWindowShape),
             "empty MaskRule::Windows must emit FootprintMaskWindowShape: {out:?}"
         );
     }
@@ -1306,7 +1308,8 @@ mod rules_tests {
         let mut out = Vec::new();
         bad.local_findings(DefinitionId(1), &mut out);
         assert!(
-            out.iter().any(|f| f.code == FindingCode::FootprintHoleShape),
+            out.iter()
+                .any(|f| f.code == FindingCode::FootprintHoleShape),
             "zero-width HoleShape::Rect must emit FootprintHoleShape: {out:?}"
         );
     }

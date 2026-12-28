@@ -595,7 +595,11 @@ impl App {
                     match res {
                         Ok(0) => {
                             let refused = sparksmith_automation::gate::refusal(
-                                if redo { "nothing_to_redo" } else { "nothing_to_undo" },
+                                if redo {
+                                    "nothing_to_redo"
+                                } else {
+                                    "nothing_to_undo"
+                                },
                                 admitted.subject(),
                                 if redo {
                                     "Nothing to redo in this Co-op Room."
@@ -632,7 +636,9 @@ impl App {
                                 self.say(Level::Info, format!("{verb}: {title}"));
                             }
                         }
-                        Err(sparksmith_assist::collab_client::CollabError::ReadOnly { message }) => {
+                        Err(sparksmith_assist::collab_client::CollabError::ReadOnly {
+                            message,
+                        }) => {
                             let refused = sparksmith_automation::gate::refusal(
                                 "collab.read_only",
                                 admitted.subject(),

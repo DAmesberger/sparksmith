@@ -646,7 +646,11 @@ impl Dims {
             ],
             Construction::To => {
                 let row = (self.pins - 1) * self.pitch + d;
-                [self.body_length.max(row), self.body_width.max(d), s + self.body_height]
+                [
+                    self.body_length.max(row),
+                    self.body_width.max(d),
+                    s + self.body_height,
+                ]
             }
         }
     }

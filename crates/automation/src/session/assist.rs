@@ -785,10 +785,8 @@ impl Session {
             "placement_picker" => {
                 let unplaced_ids = sparksmith_core::layout::sync_preview(project);
                 if !unplaced_ids.is_empty() {
-                    let unplaced_names: Vec<String> = unplaced_ids
-                        .iter()
-                        .map(|&id| designator_of(id))
-                        .collect();
+                    let unplaced_names: Vec<String> =
+                        unplaced_ids.iter().map(|&id| designator_of(id)).collect();
                     let total_placeable = project.placements.len() + unplaced_ids.len();
                     problems.push(FieldProblem {
                         at: "/project/placements".into(),
@@ -1331,8 +1329,7 @@ fn page_list(text: &str) -> std::result::Result<Vec<u32>, String> {
 /// Normalize Unicode dashes (en-dash, em-dash, minus) to ASCII hyphen so
 /// typographic dash differences (`1D-` vs `1D–`) are not flagged as renames.
 fn normalize_dash(s: &str) -> String {
-    s.trim()
-        .replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
+    s.trim().replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
 }
 
 /// Apply `params`' changes to `doc`; the change counts, or why not.
@@ -1376,11 +1373,7 @@ fn edit(
             Value::Array(variants.into_iter().map(Value::Object).collect()),
         );
     }
-    let (a, r) = upsert_peripherals(
-        doc,
-        params.header.peripherals,
-        MAX_PINOUT_PERIPHERALS,
-    )?;
+    let (a, r) = upsert_peripherals(doc, params.header.peripherals, MAX_PINOUT_PERIPHERALS)?;
     changes.insert("peripherals added", a);
     changes.insert("peripherals replaced", r);
     let mut pins = params.pins.upsert;
@@ -1763,10 +1756,9 @@ fn upsert_peripherals(
                     "each role of peripheral {peripheral} needs a text label"
                 ));
             };
-            match existing_roles
-                .iter_mut()
-                .find(|r| r.get("label").and_then(Value::as_str).map(str::trim) == Some(role_label.as_str()))
-            {
+            match existing_roles.iter_mut().find(|r| {
+                r.get("label").and_then(Value::as_str).map(str::trim) == Some(role_label.as_str())
+            }) {
                 Some(Value::Object(slot)) => {
                     if merge_role(peripheral, slot, role_map)? {
                         changed = true;
@@ -2612,8 +2604,16 @@ mod tests {
             .iter()
             .filter_map(|r| r["label"].as_str())
             .collect();
-        assert_eq!(roles, vec!["RTS", "CTS", "RX", "TX"], "must union roles across chunks");
-        assert_eq!(uart["interface"], json!("uart"), "must preserve earlier interface");
+        assert_eq!(
+            roles,
+            vec!["RTS", "CTS", "RX", "TX"],
+            "must union roles across chunks"
+        );
+        assert_eq!(
+            uart["interface"],
+            json!("uart"),
+            "must preserve earlier interface"
+        );
 
         // Chunk 3 sends a conflicting role definition for UART0.RTS -> explicit conflict error!
         let conflict = session.pinout_edit(serde_json::from_value(json!({
@@ -2628,7 +2628,10 @@ mod tests {
                 }]
             }
         }))?);
-        assert!(conflict.is_err(), "conflicting peripheral role capacity must be rejected");
+        assert!(
+            conflict.is_err(),
+            "conflicting peripheral role capacity must be rejected"
+        );
         Ok(())
     }
 
@@ -2704,7 +2707,8 @@ mod tests {
             }))?;
             let err = printed_numbers(&mut grouped);
             assert!(
-                err.as_ref().is_err_and(|m| m.contains(class) && m.contains("own row")),
+                err.as_ref()
+                    .is_err_and(|m| m.contains(class) && m.contains("own row")),
                 "expected refusal for grouped {class} {num}, got {err:?}"
             );
         }

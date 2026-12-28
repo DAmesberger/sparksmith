@@ -283,7 +283,8 @@ impl Run {
                 self.limits.content_mib
             ));
         }
-        let seen_key = seen_as(&event).map(|seen| sha256(&[self.state.as_bytes(), seen.as_bytes()]));
+        let seen_key =
+            seen_as(&event).map(|seen| sha256(&[self.state.as_bytes(), seen.as_bytes()]));
         if let Some(ref key) = seen_key
             && self.met.contains(key)
         {

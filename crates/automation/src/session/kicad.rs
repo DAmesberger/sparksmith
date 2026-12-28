@@ -12,8 +12,8 @@
 //!   chosen; with no choices it is the import (`kicad_import::import`).
 use super::{Error, Result, Session};
 use crate::kicad_import::{self, Choice, Choices, Source};
-use crate::kicad_models::presets::{Ask, Presets};
 pub use crate::kicad_models::presets::MountingStyle;
+use crate::kicad_models::presets::{Ask, Presets};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -2185,8 +2185,12 @@ mod tests {
         // Build and save a 2-board project with an embedded assembly.
         let mut build_engine = Engine::demo()?;
         let mut build_ws = ProjectWorkspace::single_from_engine(&build_engine);
-        let (sensor_id, _) =
-            build_ws.add_board("Sensor Board", None, &mut build_engine, BoardViewState::default())?;
+        let (sensor_id, _) = build_ws.add_board(
+            "Sensor Board",
+            None,
+            &mut build_engine,
+            BoardViewState::default(),
+        )?;
         build_ws.assemblies.push(AssemblyManifestEntry {
             id: "system".into(),
             name: "Main + Sensor".into(),
@@ -2248,7 +2252,11 @@ mod tests {
         assert!(reloaded.boards.contains_key(&sensor_id));
         assert_eq!(reloaded.name, "Edited System");
         assert_eq!(reloaded.assemblies.len(), 1);
-        assert!(reloaded.extra_entries.contains_key("assemblies/system.json"));
+        assert!(
+            reloaded
+                .extra_entries
+                .contains_key("assemblies/system.json")
+        );
         Ok(())
     }
 

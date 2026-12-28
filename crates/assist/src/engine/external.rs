@@ -927,11 +927,9 @@ impl ExternalDriver {
             let rec = shown.recommended.clone();
             (rec.clone(), json!({"value": rec}))
         } else {
-            let structured = submit.values.or_else(|| {
-                submit
-                    .answer
-                    .filter(|v| v.is_object())
-            });
+            let structured = submit
+                .values
+                .or_else(|| submit.answer.filter(|v| v.is_object()));
             match (submit.value, structured) {
                 (value_opt, Some(Value::Object(mut map))) => {
                     let chosen = match value_opt {

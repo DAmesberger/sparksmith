@@ -498,15 +498,7 @@ pub fn text_input(ui: &mut Ui, id: egui::Id, value: &mut String, multiline: bool
 }
 
 /// Like [`text_input`], displaying an optional placeholder `hint` when `value` is empty.
-pub fn text_input_with_hint(
-    ui: &mut Ui,
-    id: egui::Id,
-    value: &mut String,
-    multiline: bool,
-    max_chars: usize,
-    invalid: bool,
-    hint: &str,
-) -> Response {
+pub fn text_input_with_hint(ui: &mut Ui, id: egui::Id, value: &mut String, multiline: bool, max_chars: usize, invalid: bool, hint: &str) -> Response {
     if !multiline {
         return crate::kit::fields::bounded_cell_editor(ui, id, value, hint, invalid, max_chars);
     }
@@ -1226,25 +1218,13 @@ fn rich_option_stack(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[Stri
     clicked
 }
 
-fn rich_option_card(
-    ui: &mut Ui,
-    index: usize,
-    option: &QuestionOption<'_>,
-    on: bool,
-    multiple: bool,
-    lit: bool,
-    wide: bool,
-) -> bool {
+fn rich_option_card(ui: &mut Ui, index: usize, option: &QuestionOption<'_>, on: bool, multiple: bool, lit: bool, wide: bool) -> bool {
     let t = Tokens::get();
     let tone = if on || lit { CardRowTone::Accent } else { CardRowTone::Neutral };
     let pad = if wide { t.space_8 } else { t.space_6 };
     let fill = if on { t.selected_bg } else { t.input_fill() };
     let border = if on { Stroke::new(1.5, t.form_primary) } else { Stroke::new(1.0, tone.border_color(&t)) };
-    let frame = egui::Frame::NONE
-        .fill(fill)
-        .stroke(border)
-        .corner_radius(t.radius_sm)
-        .inner_margin(egui::Margin::same(pad as i8));
+    let frame = egui::Frame::NONE.fill(fill).stroke(border).corner_radius(t.radius_sm).inner_margin(egui::Margin::same(pad as i8));
     let width = dimension(ui.available_width() - 2.0 * pad - 3.0);
     let scoped = Container::show_backing(ui, frame, |ui| {
         ui.set_width(width);
@@ -1274,11 +1254,7 @@ fn rich_option_card(
 
         // Compact monospace specs line.
         if let Some(specs) = option.specs.map(str::trim).filter(|s| !s.is_empty()) {
-            ui.add(
-                egui::Label::new(RichText::new(specs).font(egui::FontId::monospace(t.font_small)).color(t.form_dim))
-                    .selectable(false)
-                    .wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(specs).font(egui::FontId::monospace(t.font_small)).color(t.form_dim)).selectable(false).wrap());
         }
 
         // Plain summary line if present.
@@ -1910,25 +1886,13 @@ pub fn workflow_menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize,
 /// move the highlight over the rows that can be chosen and Enter or Tab chooses it; a click chooses
 /// too. Answers the row chosen.
 pub fn menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize, nav: Option<MenuNav>) -> Option<usize> {
-    let badged: Vec<BadgedMenuRow<'_>> = rows
-        .iter()
-        .map(|row| BadgedMenuRow {
-            title: row.title,
-            summary: row.summary,
-            badge: "",
-            enabled: row.enabled,
-        })
-        .collect();
+    let badged: Vec<BadgedMenuRow<'_>> =
+        rows.iter().map(|row| BadgedMenuRow { title: row.title, summary: row.summary, badge: "", enabled: row.enabled }).collect();
     menu_badged(ui, &badged, highlighted, nav)
 }
 
 /// Like [`menu`], rendering an optional compact type badge pill on the right edge of each row.
-pub fn menu_badged(
-    ui: &mut Ui,
-    rows: &[BadgedMenuRow<'_>],
-    highlighted: &mut usize,
-    nav: Option<MenuNav>,
-) -> Option<usize> {
+pub fn menu_badged(ui: &mut Ui, rows: &[BadgedMenuRow<'_>], highlighted: &mut usize, nav: Option<MenuNav>) -> Option<usize> {
     let t = Tokens::get();
     let mut chosen = None;
     if rows.is_empty() {
@@ -1976,17 +1940,10 @@ pub fn menu_badged(
             let pill_h = (galley.size().y + t.space_2).min(title_h);
             let pill_min = egui::pos2(inner.right() - pill_w, inner.top() + (title_h - pill_h) * 0.5);
             let pill_rect = egui::Rect::from_min_size(pill_min, vec2(pill_w, pill_h));
-            let tone = if row.badge == "TEAM" || row.badge == "FOLDER" {
-                ChipTone::Accent
-            } else {
-                ChipTone::Neutral
-            };
+            let tone = if row.badge == "TEAM" || row.badge == "FOLDER" { ChipTone::Accent } else { ChipTone::Neutral };
             let style = tone.style(&t);
             ui.painter().rect_filled(pill_rect, t.radius_sm, style.fill);
-            let text_pos = egui::pos2(
-                pill_rect.center().x - galley.size().x * 0.5,
-                pill_rect.center().y - galley.size().y * 0.5,
-            );
+            let text_pos = egui::pos2(pill_rect.center().x - galley.size().x * 0.5, pill_rect.center().y - galley.size().y * 0.5);
             ui.painter().galley(text_pos, galley, style.ink);
             pill_w + t.space_6
         };

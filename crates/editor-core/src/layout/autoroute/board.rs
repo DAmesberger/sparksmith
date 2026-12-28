@@ -1890,8 +1890,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         // Stage 4b+ Pin-Swap Open-Net Repair: if unlocked compatible pins can
         // resolve a still-open net (without introducing DRC defects), commit
         // the swap + route on a verified fork.
-        if brief.allow_pin_swap
-            && !remaining_open_connections(&work, &scope, &pair_nets).is_empty()
+        if brief.allow_pin_swap && !remaining_open_connections(&work, &scope, &pair_nets).is_empty()
         {
             repair_open_nets_via_pin_swap(
                 &mut work,
@@ -2306,9 +2305,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     if len_after > max_len {
                         continue;
                     }
-                    let Some((_, trial_findings)) =
-                        stage4_trial_non_regressing(&open_now_by_net, &findings_now, &trial, &scope)
-                    else {
+                    let Some((_, trial_findings)) = stage4_trial_non_regressing(
+                        &open_now_by_net,
+                        &findings_now,
+                        &trial,
+                        &scope,
+                    ) else {
                         continue;
                     };
                     let wrp1 =
@@ -4344,9 +4346,9 @@ fn out_of_scope_open_regressed(
     let Some(sc) = scope else {
         return false;
     };
-    after
-        .iter()
-        .any(|(&net, &after_cnt)| !sc.contains(&net) && after_cnt > before.get(&net).copied().unwrap_or(0))
+    after.iter().any(|(&net, &after_cnt)| {
+        !sc.contains(&net) && after_cnt > before.get(&net).copied().unwrap_or(0)
+    })
 }
 
 /// Choose unlocked foreign nets blocking `pa -> pb` for selective rip-up,
@@ -5155,8 +5157,8 @@ mod tests {
     use super::*;
     use crate::layout::LayoutCommand;
     use crate::layout::fill::{FillCommand, RefillTarget};
-    use crate::{Engine, Operation};
     use crate::units::{Angle, Nm, PointNm};
+    use crate::{Engine, Operation};
 
     fn pt_nm(p: Point) -> PointNm {
         PointNm::from_mm_f64_rounded(p).unwrap_or_default()
@@ -7107,10 +7109,16 @@ mod tests {
         let base = engine.project().clone();
         let open_before_by_net = open_counts_by_net(&base);
         assert_eq!(
-            open_before_by_net.get(&out_of_scope_net).copied().unwrap_or(0),
+            open_before_by_net
+                .get(&out_of_scope_net)
+                .copied()
+                .unwrap_or(0),
             0
         );
-        assert_eq!(open_before_by_net.get(&in_scope_net).copied().unwrap_or(0), 1);
+        assert_eq!(
+            open_before_by_net.get(&in_scope_net).copied().unwrap_or(0),
+            1
+        );
         let findings_before = copper_finding_keys(&base);
 
         // Build a trial where `in_scope_net` is routed straight across while

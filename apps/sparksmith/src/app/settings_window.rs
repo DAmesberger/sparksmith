@@ -2286,8 +2286,7 @@ impl super::App {
                 self.settings_window.libraries.e2ee_rotating = false;
                 self.settings_window.libraries.e2ee_fingerprint =
                     Some(outcome.active_fingerprint.clone());
-                self.settings_window.libraries.e2ee_archived_count =
-                    outcome.report.archived_count;
+                self.settings_window.libraries.e2ee_archived_count = outcome.report.archived_count;
                 self.settings_window.libraries.e2ee_note =
                     Some((outcome.report.summary_message(), false));
                 self.project_sync
@@ -4263,7 +4262,9 @@ mod tests {
             collect_all_texts(&c.shape, &mut texts_empty);
         }
         assert!(
-            texts_empty.iter().any(|t| t.contains("Initialize E2EE Key")),
+            texts_empty
+                .iter()
+                .any(|t| t.contains("Initialize E2EE Key")),
             "expected Initialize E2EE Key button when uninitialized: {texts_empty:?}"
         );
         assert!(
@@ -4313,9 +4314,7 @@ mod tests {
             "SYNC-03: expected Show Recovery Key button when key exists: {texts_existing:?}"
         );
         assert!(
-            texts_existing
-                .iter()
-                .any(|t| t.contains("Rotate E2EE Key")),
+            texts_existing.iter().any(|t| t.contains("Rotate E2EE Key")),
             "SYNC-01: expected safe Rotate E2EE Key… button when key exists: {texts_existing:?}"
         );
         assert!(
@@ -4381,9 +4380,7 @@ mod tests {
             "expected confirmation modal to explain local archive keeps read-only projects readable: {texts_confirm:?}"
         );
         assert!(
-            texts_confirm
-                .iter()
-                .any(|t| t.contains("Recovery Key")),
+            texts_confirm.iter().any(|t| t.contains("Recovery Key")),
             "expected confirmation modal to mention new Recovery Key: {texts_confirm:?}"
         );
         Ok(())

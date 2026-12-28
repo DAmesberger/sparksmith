@@ -1259,7 +1259,11 @@ fn ap2112k_ratings_recover_nominal_voltage_and_current_capability_with_citations
             _ => None,
         })
         .ok_or("missing Part draft")?;
-    assert_eq!(part.specs.len(), 3, "expected Vout + Rated current + Current limit");
+    assert_eq!(
+        part.specs.len(),
+        3,
+        "expected Vout + Rated current + Current limit"
+    );
     let lib = &session.engine().project().library;
     let find_spec = |name: &str| {
         part.specs.iter().find(|s| {
@@ -1338,7 +1342,9 @@ fn winansi_text_pdf(pages: &[&str]) -> Vec<u8> {
         out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", k + 1).as_bytes());
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in offsets {
         out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
@@ -1582,7 +1588,10 @@ fn ne555p_ratings_parse_signed_output_current_with_limits_page_distinct_from_pin
     assert_eq!(out_spec.kind, Some(RatingKind::Capability));
     assert_eq!(out_spec.citation.as_ref().and_then(|c| c.page), Some(4));
     assert_eq!(
-        out_spec.citation.as_ref().and_then(|c| c.location.as_deref()),
+        out_spec
+            .citation
+            .as_ref()
+            .and_then(|c| c.location.as_deref()),
         Some("§5.3")
     );
     assert!(matches!(

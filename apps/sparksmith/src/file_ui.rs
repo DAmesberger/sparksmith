@@ -663,8 +663,7 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                                 board.project.name = multi.name.clone();
                                 board.project.production.project_id = multi.project_id.clone();
                             }
-                        } else if let Some(pid) =
-                            written_doc.project.production.project_id.as_ref()
+                        } else if let Some(pid) = written_doc.project.production.project_id.as_ref()
                         {
                             if multi.project_id.is_none() {
                                 multi.project_id = Some(pid.clone());

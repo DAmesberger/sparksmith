@@ -271,14 +271,15 @@ mod tests {
 
         let mut extra_roots = Vec::new();
         let mut extra_assets = BTreeSet::new();
-        collect_project_roots(&sibling_project, &drafts, &mut extra_roots, &mut extra_assets);
-
-        let report = compact_with_extra_roots(
-            &mut active_project,
+        collect_project_roots(
+            &sibling_project,
             &drafts,
-            extra_roots,
-            extra_assets,
+            &mut extra_roots,
+            &mut extra_assets,
         );
+
+        let report =
+            compact_with_extra_roots(&mut active_project, &drafts, extra_roots, extra_assets);
         assert_eq!(report.removed_revisions, 1);
         assert!(
             !active_project

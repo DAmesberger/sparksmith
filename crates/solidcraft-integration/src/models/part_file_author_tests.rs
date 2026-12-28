@@ -743,13 +743,7 @@ fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
             plane: Some(SketchPlane::YZ),
             z: 0.0,
             offset: Some(-5.0),
-            points: vec![
-                [-4.0, 0.0],
-                [4.0, 0.0],
-                [4.0, 2.5],
-                [1.5, 5.0],
-                [-4.0, 5.0],
-            ],
+            points: vec![[-4.0, 0.0], [4.0, 0.0], [4.0, 2.5], [1.5, 5.0], [-4.0, 5.0]],
             height: 10.0,
             operation: BoolOp::New,
             targets: vec![],
@@ -762,7 +756,11 @@ fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
         "unexpected blocking findings: {:?}",
         yz.report.findings
     );
-    assert_bounds_close(yz.report.bounds_mm, [[-5.0, -4.0, 0.0], [5.0, 4.0, 5.0]], 1e-3);
+    assert_bounds_close(
+        yz.report.bounds_mm,
+        [[-5.0, -4.0, 0.0], [5.0, 4.0, 5.0]],
+        1e-3,
+    );
 
     // Also verify XZ plane (note SolidCraft XZ local v runs along -Z) via JSON deserialization
     // so both `"plane": "XZ"` + `"offset"` and backwards-compatible `"z"` JSON are covered.
@@ -786,7 +784,11 @@ fn extrude_polygon_supports_xz_and_yz_planes_for_sloped_rear_housing() {
         "unexpected blocking findings: {:?}",
         xz.report.findings
     );
-    assert_bounds_close(xz.report.bounds_mm, [[-4.0, -3.0, 0.0], [4.0, 3.0, 4.0]], 1e-3);
+    assert_bounds_close(
+        xz.report.bounds_mm,
+        [[-4.0, -3.0, 0.0], [4.0, 3.0, 4.0]],
+        1e-3,
+    );
 }
 
 #[test]

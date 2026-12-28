@@ -35,15 +35,18 @@ fn outputs_odb_defaults_to_false_and_preserves_legacy_set() -> Fallible<()> {
         .err()
         .ok_or("expected ODB++ refusal in v0.3.5")?;
     assert!(
-        odb_err.to_string().contains("ODB++") && odb_err.to_string().contains("temporarily disabled"),
+        odb_err.to_string().contains("ODB++")
+            && odb_err.to_string().contains("temporarily disabled"),
         "unexpected ODB++ error: {odb_err}"
     );
 
     // Internal ODB++ emitter determinism and readback remain covered directly.
     let stem = fabrication::base_name(snapshot.project(), &with_odb)?;
-    let odb_1 = fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
+    let odb_1 =
+        fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
     assert!(odb_1.name.ends_with("-odb.tgz"));
-    let odb_2 = fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
+    let odb_2 =
+        fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
     assert_eq!(odb_1.bytes, odb_2.bytes);
 
     let mut pairs: Vec<(String, Vec<u8>)> = legacy

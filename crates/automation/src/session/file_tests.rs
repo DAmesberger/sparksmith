@@ -881,7 +881,10 @@ fn hosted_open_loads_multiboard_file_with_all_siblings_and_assembly() -> Fallibl
     let mut lending = Session::lending();
     let hosted = host(&a, Some(rev_before));
     let (reply, changes) = lending.lend_file(&mut engine, &hosted, |s| open(s, &multi));
-    assert_eq!(reply["ok"], true, "expected multi-board hosted open to succeed: {reply}");
+    assert_eq!(
+        reply["ok"], true,
+        "expected multi-board hosted open to succeed: {reply}"
+    );
     assert_eq!(engine.project().name, "Multi Project");
     let [
         FileChange::Opened {

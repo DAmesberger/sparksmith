@@ -1455,9 +1455,7 @@ fn dot_radius(short: i64) -> i64 {
 fn dot_radius_for(short: i64, diameter_override: i64) -> i64 {
     if diameter_override > 0 {
         let max_r = div_round(short, 6).unwrap_or(0).max(1);
-        div_round(diameter_override, 2)
-            .unwrap_or(1)
-            .clamp(1, max_r)
+        div_round(diameter_override, 2).unwrap_or(1).clamp(1, max_r)
     } else {
         dot_radius(short)
     }

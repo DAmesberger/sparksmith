@@ -6163,10 +6163,8 @@ mod tests {
         //    never claim success or advance phase to Fabrication.
         let doc = ax.app.engine.to_file();
         ax.app.replace(doc, None, None, false, None);
-        ax.app
-            .assistant
-            .conversation
-            .upsert_visual_critique(crate::assistant::VisualCritiqueFabCard {
+        ax.app.assistant.conversation.upsert_visual_critique(
+            crate::assistant::VisualCritiqueFabCard {
                 id: 42,
                 title: "Visual Self-Critique & Fabrication".to_owned(),
                 snapshot: None,
@@ -6175,9 +6173,9 @@ mod tests {
                 fab_summary: String::new(),
                 blocking_count: 0,
                 status_note: None,
-            });
-        ax.app.assistant.conversation.active_phase =
-            Some(DesignPhase::VisualCritique);
+            },
+        );
+        ax.app.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
 
         ax.app.mission_generate_fab(42);
         assert!(
@@ -6213,10 +6211,8 @@ mod tests {
         sparksmith_io::write_project(&saved_path, &empty)?;
         ax.app
             .replace(empty, Some(saved_path.clone()), None, false, None);
-        ax.app
-            .assistant
-            .conversation
-            .upsert_visual_critique(crate::assistant::VisualCritiqueFabCard {
+        ax.app.assistant.conversation.upsert_visual_critique(
+            crate::assistant::VisualCritiqueFabCard {
                 id: 43,
                 title: "Visual Self-Critique & Fabrication".to_owned(),
                 snapshot: None,
@@ -6225,9 +6221,9 @@ mod tests {
                 fab_summary: String::new(),
                 blocking_count: 0,
                 status_note: None,
-            });
-        ax.app.assistant.conversation.active_phase =
-            Some(DesignPhase::VisualCritique);
+            },
+        );
+        ax.app.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
 
         ax.app.mission_generate_fab(43);
         assert!(

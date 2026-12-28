@@ -26,10 +26,10 @@
 //!   `BoardScore` final commit.
 use super::isolation;
 use super::mating_edge;
+use super::pin_swap::{PinSwapPair, PinSwapRequest, PinSwapScope, apply_pin_swap};
 use super::place::{LocalPartFootprint, PlacedObstacles, is_placement_locked};
 use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
 use super::power_flow::{self, hungarian_min_cost};
-use super::pin_swap::{PinSwapPair, PinSwapRequest, PinSwapScope, apply_pin_swap};
 use super::route_loop::assert_locked_poses_unchanged;
 use super::silkscreen::{SilkscreenSolveConfig, SilkscreenSolveReport, solve_silkscreen_refdes};
 use crate::diagnostics::{Error, Result};

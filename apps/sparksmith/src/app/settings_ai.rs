@@ -3621,11 +3621,7 @@ mod track_d_keychain_tests {
         page.set_ai_preferences(Some(account::AccountAiPreferences {
             ai_mode: AiPrivacyMode::EuSovereign,
             plan_locked_sovereign: false,
-            allowed_modes: vec![
-                "eu-sovereign".into(),
-                "eu-hybrid".into(),
-                "frontier".into(),
-            ],
+            allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
         }));
 
         // 1. Relaxing EU Sovereign -> Frontier must NOT display Frontier as active
@@ -3649,7 +3645,10 @@ mod track_d_keychain_tests {
         );
         assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
         assert_eq!(page.saving_ai_mode(), None);
-        assert_eq!(page.ai_mode_error(), Some("Could not save AI mode: offline"));
+        assert_eq!(
+            page.ai_mode_error(),
+            Some("Could not save AI mode: offline")
+        );
 
         // 3. Relaxing EU Sovereign -> EU Hybrid while Hub is unavailable (`ai_preferences_unavailable`)
         //    clears pending and shows an explicit offline error without relaxing displayed mode.
@@ -3682,11 +3681,7 @@ mod track_d_keychain_tests {
         page.set_ai_preferences(Some(account::AccountAiPreferences {
             ai_mode: AiPrivacyMode::Frontier,
             plan_locked_sovereign: false,
-            allowed_modes: vec![
-                "eu-sovereign".into(),
-                "eu-hybrid".into(),
-                "frontier".into(),
-            ],
+            allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
         }));
         assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::Frontier));
         assert_eq!(page.saving_ai_mode(), None);
@@ -3711,8 +3706,7 @@ mod track_d_keychain_tests {
         assert_eq!(page.saving_ai_mode(), None);
         assert_eq!(page.take_ai_mode_change(), None);
         assert!(
-            page.ai_mode_error()
-                .is_some_and(|e| e.contains("Sign in")),
+            page.ai_mode_error().is_some_and(|e| e.contains("Sign in")),
             "expected sign-in error, got: {:?}",
             page.ai_mode_error()
         );

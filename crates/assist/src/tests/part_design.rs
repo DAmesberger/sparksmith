@@ -2382,7 +2382,9 @@ fn an_answer_with_a_field_it_does_not_have_is_corrected_in_one_more_request() ->
         .find(|text| text.contains("remove the field `note`"))
         .ok_or_else(|| format!("no request carried the refusal\n{}", ran.record))?;
     assert!(
-        corrected.contains("this answer has only the fields code, custom_package, form, mounting, pitch, terminals"),
+        corrected.contains(
+            "this answer has only the fields code, custom_package, form, mounting, pitch, terminals"
+        ),
         "{corrected}"
     );
     // One attempt, two requests: the package step's model row.
@@ -4646,7 +4648,10 @@ fn a_gull_wing_package_no_preset_has_is_made_by_its_family_with_the_printed_land
     assert_eq!(result["preset"], "", "{result}\n{}", ran.record);
     assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
     assert!(
-        ran.person.shown.iter().all(|id| !id.starts_with("package/")),
+        ran.person
+            .shown
+            .iter()
+            .all(|id| !id.starts_with("package/")),
         "package rules decided it: {:?}",
         ran.person.shown
     );
@@ -5045,7 +5050,8 @@ fn a_dual_flat_lead_package_routes_to_tabbed_flat_construction() -> Fallible {
 /// `custom-body` -> `pins` -> draft Part), preserving exact 0.05 mm outward
 /// land shift and 8/8 SolidCraft lead-body registration.
 #[test]
-fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_solidcraft_body() -> Fallible {
+fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_solidcraft_body()
+-> Fallible {
     let dir = tempfile::tempdir()?;
     // (a) form = "ball-grid" filters out gull-wing TSSOP-8 / MSOP-8.
     let mut session_a = profiled_session();
@@ -5065,7 +5071,10 @@ fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_soli
     )?;
     assert_eq!(
         recorded(&ran_a, "package/generator")?,
-        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        [(
+            "check:library.match_generators".to_owned(),
+            "none".to_owned()
+        )],
         "ball-grid LGA-8 must never select gull-wing TSSOP-8/MSOP-8:\n{}",
         ran_a.record
     );
@@ -5076,7 +5085,11 @@ fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_soli
         ran_a.record
     );
     assert!(
-        !ran_a.person.shown.iter().any(|id| id == "package/generator"),
+        !ran_a
+            .person
+            .shown
+            .iter()
+            .any(|id| id == "package/generator"),
         "no incompatible preset choice card should be shown: {:?}",
         ran_a.person.shown
     );
@@ -5173,7 +5186,10 @@ fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_soli
     )?;
     assert_eq!(
         recorded(&ran_b, "package/generator")?,
-        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        [(
+            "check:library.match_generators".to_owned(),
+            "none".to_owned()
+        )],
         "square-lga must never recommend or select gull-wing presets:\n{}",
         ran_b.record
     );
@@ -5258,7 +5274,11 @@ fn unread_drawing_diagnostic_is_distinct_from_unsupported_package_form() -> Fall
     let End::Ended(ended) = &ran.outcome.end else {
         return Err("the run ended".into());
     };
-    assert!(ended.summary.contains("unread_drawing"), "{}", ended.summary);
+    assert!(
+        ended.summary.contains("unread_drawing"),
+        "{}",
+        ended.summary
+    );
     assert!(
         !ended.summary.contains("unsupported_package_form"),
         "{}",
@@ -5295,7 +5315,10 @@ fn absent_form_never_recommends_unrelated_connectors_and_routes_to_custom() -> F
     )?;
     assert_eq!(
         recorded(&ran, "package/generator")?,
-        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        [(
+            "check:library.match_generators".to_owned(),
+            "none".to_owned()
+        )],
         "absent form must never recommend or select wire-to-board connector presets:\n{}",
         ran.record
     );
@@ -5394,7 +5417,10 @@ fn tht_b3f_1000_rejects_smt_preset_and_authors_custom_tht_package() -> Fallible 
     )?;
     assert_eq!(
         recorded(&ran, "package/generator")?,
-        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        [(
+            "check:library.match_generators".to_owned(),
+            "none".to_owned()
+        )],
         "through-hole B3F-1000 must never match SMT tactile-b3s-1000:\n{}",
         ran.record
     );
@@ -5420,7 +5446,11 @@ fn tht_b3f_1000_rejects_smt_preset_and_authors_custom_tht_package() -> Fallible 
             _ => None,
         })
         .ok_or("missing custom switch component draft")?;
-    assert_eq!(comp.terminals.len(), 2, "4 physical switch contacts must group into 2 logical terminals");
+    assert_eq!(
+        comp.terminals.len(),
+        2,
+        "4 physical switch contacts must group into 2 logical terminals"
+    );
     let binding = session
         .engine()
         .drafts()
@@ -5482,7 +5512,10 @@ fn b3f_1000_omitted_mounting_requires_explicit_mounting_and_never_picks_smt() ->
     )?;
     assert_eq!(
         recorded(&ran, "package/generator")?,
-        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        [(
+            "check:library.match_generators".to_owned(),
+            "none".to_owned()
+        )],
         "omitted mounting must never settle or select SMT tactile-b3s-1000:\n{}",
         ran.record
     );
@@ -5639,7 +5672,11 @@ fn ti_ktt0005b_custom_package_authors_stepped_polygon_flange_and_solidcraft_body
             _ => None,
         })
         .ok_or("missing custom KTT0005B component draft")?;
-    assert_eq!(comp.terminals.len(), 5, "pin 3 + TAB must group into 5 logical terminals");
+    assert_eq!(
+        comp.terminals.len(),
+        5,
+        "pin 3 + TAB must group into 5 logical terminals"
+    );
     let binding = session
         .engine()
         .drafts()
@@ -5786,7 +5823,10 @@ fn bme280_space_grouped_numeric_mpn_settles_without_swapping_maker() -> Fallible
     );
     assert_eq!(
         recorded(&ran, "part/manufacturer")?,
-        [("rule:printed-on-page".to_owned(), "Bosch Sensortec".to_owned())],
+        [(
+            "rule:printed-on-page".to_owned(),
+            "Bosch Sensortec".to_owned()
+        )],
         "manufacturer must settle as Bosch Sensortec, never 0273141185:\n{}",
         ran.record
     );
@@ -6204,21 +6244,75 @@ fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() ->
         ("XIN", "Analogue (XOSC)", "input", None, None),
         ("XOUT", "Analogue (XOSC)", "passive", None, None),
         ("SWCLK", "Digital In", "input", Some(("SWD", "SWCLK")), None),
-        ("SWD", "Digital IO", "bidirectional", Some(("SWD", "SWDIO")), None),
+        (
+            "SWD",
+            "Digital IO",
+            "bidirectional",
+            Some(("SWD", "SWDIO")),
+            None,
+        ),
         ("RUN", "Digital In (FT)", "input", None, Some("RUN_ALT")),
-        ("USB_DM", "USB IO", "bidirectional", Some(("USB", "DM")), None),
-        ("USB_DP", "USB IO", "bidirectional", Some(("USB", "DP")), None),
+        (
+            "USB_DM",
+            "USB IO",
+            "bidirectional",
+            Some(("USB", "DM")),
+            None,
+        ),
+        (
+            "USB_DP",
+            "USB IO",
+            "bidirectional",
+            Some(("USB", "DP")),
+            None,
+        ),
         ("USB_VDD", "", "power_input", None, None),
         ("ADC_AVDD", "", "power_input", None, None),
         ("VREG_IN", "", "power_input", None, None),
         ("VREG_VOUT", "", "power_output", None, None),
         ("TESTEN", "Digital In", "input", None, None),
-        ("QSPI_SCLK", "Digital IO", "output", Some(("XIP", "SCLK")), None),
-        ("QSPI_SS", "Digital IO", "bidirectional", Some(("XIP", "SS")), Some("BOOTSEL")),
-        ("QSPI_SD0", "Digital IO", "bidirectional", Some(("XIP", "SD0")), None),
-        ("QSPI_SD1", "Digital IO", "bidirectional", Some(("XIP", "SD1")), None),
-        ("QSPI_SD2", "Digital IO", "bidirectional", Some(("XIP", "SD2")), Some("WP_N")),
-        ("QSPI_SD3", "Digital IO", "bidirectional", Some(("XIP", "SD3")), None),
+        (
+            "QSPI_SCLK",
+            "Digital IO",
+            "output",
+            Some(("XIP", "SCLK")),
+            None,
+        ),
+        (
+            "QSPI_SS",
+            "Digital IO",
+            "bidirectional",
+            Some(("XIP", "SS")),
+            Some("BOOTSEL"),
+        ),
+        (
+            "QSPI_SD0",
+            "Digital IO",
+            "bidirectional",
+            Some(("XIP", "SD0")),
+            None,
+        ),
+        (
+            "QSPI_SD1",
+            "Digital IO",
+            "bidirectional",
+            Some(("XIP", "SD1")),
+            None,
+        ),
+        (
+            "QSPI_SD2",
+            "Digital IO",
+            "bidirectional",
+            Some(("XIP", "SD2")),
+            Some("WP_N"),
+        ),
+        (
+            "QSPI_SD3",
+            "Digital IO",
+            "bidirectional",
+            Some(("XIP", "SD3")),
+            None,
+        ),
         ("GND", "", "power_input", None, None),
     ];
     for (idx, (name, pin_type, dir, periph, extra_fn)) in dedicated.iter().enumerate() {
@@ -6238,7 +6332,9 @@ fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() ->
         }
         let mut fns = vec![f0];
         if let Some(alt) = extra_fn {
-            fns.push(json!({"label": alt, "direction": "input", "signal": "digital", "drive": "none"}));
+            fns.push(
+                json!({"label": alt, "direction": "input", "signal": "digital", "drive": "none"}),
+            );
         }
         rows.push(json!({
             "number": pad,
@@ -6299,10 +6395,7 @@ fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() ->
         if let Some(at) = text.rfind("Give the rows of pins ") {
             vote_sample_calls += 1;
             let rest = &text[at + 22..];
-            let nums_str = rest
-                .split(" of the pin table")
-                .next()
-                .unwrap_or_default();
+            let nums_str = rest.split(" of the pin table").next().unwrap_or_default();
             let split_this_sample = vote_sample_calls.is_multiple_of(2);
             let matched: Vec<Value> = rows_for_cb
                 .iter()
@@ -6314,9 +6407,8 @@ fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() ->
                     let mut copy = r.clone();
                     // Force splits across vote samples to exercise paginated ShowCard + pin-fix!
                     if split_this_sample
-                        && let Some(first_fn) = copy["functions"]
-                            .as_array_mut()
-                            .and_then(|a| a.first_mut())
+                        && let Some(first_fn) =
+                            copy["functions"].as_array_mut().and_then(|a| a.first_mut())
                     {
                         let cur = first_fn["direction"].as_str().unwrap_or_default();
                         let flipped = match cur {
@@ -6407,7 +6499,11 @@ fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() ->
         .into_iter()
         .max_by_key(|c| c.id)
         .ok_or("missing published component")?;
-    assert_eq!(comp.definition.terminals.len(), 51, "all 51 pin rows must survive");
+    assert_eq!(
+        comp.definition.terminals.len(),
+        51,
+        "all 51 pin rows must survive"
+    );
     let fn_count: usize = comp
         .definition
         .terminals

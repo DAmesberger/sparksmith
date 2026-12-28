@@ -95,8 +95,13 @@ mod traversal;
 
 #[cfg(test)]
 fn candidates(known: &[PathBuf], folder: Option<&Path>) -> Vec<Candidate> {
-    traversal::collect(known, folder, &[], &std::sync::atomic::AtomicBool::new(false))
-        .map_or_else(Vec::new, |found| found.candidates)
+    traversal::collect(
+        known,
+        folder,
+        &[],
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .map_or_else(Vec::new, |found| found.candidates)
 }
 
 /// Whether `query` (the text after `@`) addresses a live filesystem path.
@@ -139,7 +144,10 @@ pub fn parse_path_query(query: &str, base_folder: Option<&Path>) -> Option<PathQ
             display_prefix: "~/".to_owned(),
         });
     }
-    if let Some(rest) = query.strip_prefix("~/").or_else(|| query.strip_prefix("~\\")) {
+    if let Some(rest) = query
+        .strip_prefix("~/")
+        .or_else(|| query.strip_prefix("~\\"))
+    {
         let home = home_dir()?;
         let (sub, filter, display_prefix) = split_dir_and_filter(rest, "~/");
         let parent_dir = if sub.is_empty() {
@@ -161,7 +169,10 @@ pub fn parse_path_query(query: &str, base_folder: Option<&Path>) -> Option<PathQ
             display_prefix: "./".to_owned(),
         });
     }
-    if let Some(rest) = query.strip_prefix("./").or_else(|| query.strip_prefix(".\\")) {
+    if let Some(rest) = query
+        .strip_prefix("./")
+        .or_else(|| query.strip_prefix(".\\"))
+    {
         let base = resolve_base_folder(base_folder)?;
         let (sub, filter, display_prefix) = split_dir_and_filter(rest, "./");
         let parent_dir = if sub.is_empty() {
@@ -214,7 +225,10 @@ pub fn parse_path_query(query: &str, base_folder: Option<&Path>) -> Option<PathQ
         }
         let (dir_part, filter) = split_last_sep(query);
         let (parent_dir, display_prefix) = if dir_part.is_empty() {
-            (PathBuf::from(format!("{}\\", &query[..2])), format!("{}/", &query[..2]))
+            (
+                PathBuf::from(format!("{}\\", &query[..2])),
+                format!("{}/", &query[..2]),
+            )
         } else {
             (PathBuf::from(dir_part), dir_part.to_owned())
         };
@@ -287,11 +301,9 @@ pub fn rank<'a>(query: &str, candidates: &'a [Candidate]) -> Vec<&'a Candidate> 
                 .or_else(|| fuzzy(query, &format!("{}/{}", c.detail, c.name)).map(|s| s - 20))
                 .or_else(|| {
                     c.kind.is_team().then(|| {
-                        fuzzy(query, &format!("team/{}", c.name))
-                            .or_else(|| {
-                                fuzzy(query, &format!("team/{}/{}", c.detail, c.name))
-                                    .map(|s| s - 10)
-                            })
+                        fuzzy(query, &format!("team/{}", c.name)).or_else(|| {
+                            fuzzy(query, &format!("team/{}/{}", c.detail, c.name)).map(|s| s - 10)
+                        })
                     })?
                 })?;
             Some((score + if c.known { 25 } else { 0 }, i, c))
@@ -432,7 +444,9 @@ fn scan_quoted_path(text: &str, start: usize, all: bool) -> Option<(Range<usize>
     let (prefix_len, has_at) = if rest.starts_with("@\"") || rest.starts_with("@'") {
         (1usize, true)
     } else if rest.starts_with('(')
-        && (rest.get(1..).is_some_and(|r| r.starts_with('"') || r.starts_with('\'')))
+        && (rest
+            .get(1..)
+            .is_some_and(|r| r.starts_with('"') || r.starts_with('\'')))
     {
         (1usize, false)
     } else if rest.starts_with('"') || rest.starts_with('\'') {
@@ -549,10 +563,9 @@ mod tests {
                 .any(|c| c.path.starts_with(dir.path().join(".git")))
         );
         // Project folders are also emitted as Folder candidates.
-        assert!(
-            all.iter()
-                .any(|c| c.name == "datasheets" && c.kind == CandidateKind::Folder && c.badge == "FOLDER")
-        );
+        assert!(all.iter().any(|c| c.name == "datasheets"
+            && c.kind == CandidateKind::Folder
+            && c.badge == "FOLDER"));
         let ranked = rank("tlv757", &all);
         assert_eq!(ranked[0].path, elsewhere);
         assert_eq!(ranked[1].name, "tlv757p.pdf");
@@ -596,14 +609,20 @@ mod tests {
         let found = typed_paths(&at_file, false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, plain_pdf);
-        assert_eq!(&at_file[found[0].0.clone()], format!("@{}", plain_pdf.display()));
+        assert_eq!(
+            &at_file[found[0].0.clone()],
+            format!("@{}", plain_pdf.display())
+        );
 
         // 2. Leading `@` on directory path is accepted.
         let at_dir = format!("look in @{}/ now", dir.path().display());
         let found = typed_paths(&at_dir, false);
         assert_eq!(found.len(), 1);
         assert!(found[0].1.is_dir());
-        assert_eq!(&at_dir[found[0].0.clone()], format!("@{}/", dir.path().display()));
+        assert_eq!(
+            &at_dir[found[0].0.clone()],
+            format!("@{}/", dir.path().display())
+        );
 
         // 3. Quoted path with spaces (with leading `@` includes `@"..."`).
         let at_quoted = format!("read @\"{}\" carefully", spaced_pdf.display());
@@ -620,7 +639,10 @@ mod tests {
         let found = typed_paths(&quoted, false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, spaced_pdf);
-        assert_eq!(&quoted[found[0].0.clone()], spaced_pdf.display().to_string());
+        assert_eq!(
+            &quoted[found[0].0.clone()],
+            spaced_pdf.display().to_string()
+        );
 
         // 5. Backslash-escaped spaces (both file and folder).
         let escaped_str = spaced_pdf.display().to_string().replace(' ', "\\ ");
@@ -637,14 +659,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_path_query_handles_abs_home_relative_and_windows_paths() -> Result<(), Box<dyn std::error::Error>> {
+    fn parse_path_query_handles_abs_home_relative_and_windows_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let q = parse_path_query("/tmp/dat", None).ok_or("expected abs query")?;
         assert_eq!(q.parent_dir, PathBuf::from("/tmp"));
         assert_eq!(q.filter, "dat");
         assert_eq!(q.display_prefix, "/tmp/");
 
-        let q = parse_path_query("./datasheets/esp", Some(dir.path())).ok_or("expected rel query")?;
+        let q =
+            parse_path_query("./datasheets/esp", Some(dir.path())).ok_or("expected rel query")?;
         assert_eq!(q.parent_dir, dir.path().join("datasheets"));
         assert_eq!(q.filter, "esp");
         assert_eq!(q.display_prefix, "./datasheets/");
@@ -692,10 +716,8 @@ mod tests {
         assert_eq!(ranked[0].kind, CandidateKind::TeamFile);
 
         let ranked_dir = rank("team/data", &team);
-        assert!(
-            ranked_dir
-                .iter()
-                .any(|c| c.name == "datasheets" && c.kind == CandidateKind::TeamFolder && c.kind.is_folder())
-        );
+        assert!(ranked_dir.iter().any(|c| c.name == "datasheets"
+            && c.kind == CandidateKind::TeamFolder
+            && c.kind.is_folder()));
     }
 }

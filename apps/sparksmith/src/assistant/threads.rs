@@ -670,7 +670,13 @@ impl ProjectThreadWorkspace {
         active_history: &[Message],
         persist_dir: Option<&Path>,
     ) -> bool {
-        self.migrate_project_key_inner(new_project_key, None, active_conv, active_history, persist_dir)
+        self.migrate_project_key_inner(
+            new_project_key,
+            None,
+            active_conv,
+            active_history,
+            persist_dir,
+        )
     }
 
     /// Re-key the active project's threads using stable `project_id` (falling
@@ -807,8 +813,8 @@ impl ProjectThreadWorkspace {
         active_history: &[Message],
         persist_dir: Option<&Path>,
     ) -> bool {
-        let next_key = project_thread_key(project_id, path)
-            .unwrap_or_else(fresh_untitled_project_key);
+        let next_key =
+            project_thread_key(project_id, path).unwrap_or_else(fresh_untitled_project_key);
         let legacy = legacy_path_keys(project_id, path);
         self.assistant_opened_project_with_legacy(
             next_key,
@@ -1147,11 +1153,7 @@ impl super::Assistant {
     /// `FileChange::New` with `own = true`), keyed by stable `project_id` with
     /// automatic one-time legacy path migration and a fresh unique untitled key
     /// when both `project_id` and `path` are `None` (`APP-01-a`, `APP-01-b`).
-    pub fn document_assistant_opened_for(
-        &mut self,
-        project_id: Option<&str>,
-        path: Option<&Path>,
-    ) {
+    pub fn document_assistant_opened_for(&mut self, project_id: Option<&str>, path: Option<&Path>) {
         let persist_dir = self.threads_persist_dir();
         let _ = self.threads.assistant_opened_project_for(
             project_id,
@@ -1375,10 +1377,7 @@ enum LoadWithLegacy {
     },
 }
 
-fn encode_payload_json(
-    payload: &PersistedProjectThreads,
-    pretty: bool,
-) -> Result<Vec<u8>, String> {
+fn encode_payload_json(payload: &PersistedProjectThreads, pretty: bool) -> Result<Vec<u8>, String> {
     let mut encoded_threads = Vec::with_capacity(payload.threads.len());
     for thread in &payload.threads {
         encoded_threads.push(thread.to_json()?);
@@ -1471,8 +1470,7 @@ fn trim_large_parts(payload: &mut PersistedProjectThreads, max_body_bytes: usize
                         }
                     }
                     Part::Opaque { replay }
-                        if max_body_bytes <= 1024
-                            && replay.to_string().len() > max_body_bytes =>
+                        if max_body_bytes <= 1024 && replay.to_string().len() > max_body_bytes =>
                     {
                         *replay = Value::Null;
                         changed = true;
@@ -1624,7 +1622,8 @@ fn preserve_unreadable_file(path: &Path) -> Result<PathBuf, String> {
                 break;
             }
         }
-        candidate = found.ok_or_else(|| "could not allocate unique corrupt backup name".to_owned())?;
+        candidate =
+            found.ok_or_else(|| "could not allocate unique corrupt backup name".to_owned())?;
     }
     std::fs::rename(path, &candidate)
         .map_err(|e| format!("could not move unreadable file aside: {e}"))?;
@@ -2500,12 +2499,7 @@ mod tests {
 
         // First Save migrates untitled -> /projects/buck.sparksmith without clearing chat.
         let saved_key = "/projects/buck.sparksmith";
-        assert!(h.ws.migrate_project_key(
-            saved_key.into(),
-            &h.conv,
-            &h.history,
-            Some(&tmp),
-        ));
+        assert!(h.ws.migrate_project_key(saved_key.into(), &h.conv, &h.history, Some(&tmp),));
         assert_eq!(h.ws.project_key(), saved_key);
         assert!(!h.ws.is_untitled());
         assert_eq!(h.ws.active_thread_id(), rf_id);
@@ -2523,12 +2517,7 @@ mod tests {
         // Save As to a second path scopes subsequent chat to the new path without
         // mutating the first path's persisted history.
         let save_as_key = "/projects/buck-rev2.sparksmith";
-        assert!(h.ws.migrate_project_key(
-            save_as_key.into(),
-            &h.conv,
-            &h.history,
-            Some(&tmp),
-        ));
+        assert!(h.ws.migrate_project_key(save_as_key.into(), &h.conv, &h.history, Some(&tmp),));
         h.history.push(msg(Role::User, "Rev2 only note"));
         let _ = h.ws.save_current_project(&tmp, &h.conv, &h.history)?;
 
@@ -3086,9 +3075,9 @@ mod tests {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(".bak"))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(".bak")
+                })
             })
             .collect();
         assert_eq!(backups.len(), 1, "expected exactly one .corrupt-*.bak file");
@@ -3119,9 +3108,9 @@ mod tests {
         let future_bak_exists = std::fs::read_dir(&store_dir)?
             .filter_map(Result::ok)
             .any(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&format!("{future_stem}.corrupt-")) && n.ends_with(".bak"))
+                e.file_name().to_str().is_some_and(|n| {
+                    n.starts_with(&format!("{future_stem}.corrupt-")) && n.ends_with(".bak")
+                })
             });
         assert!(
             future_bak_exists,

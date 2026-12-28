@@ -248,7 +248,8 @@ pub(super) fn render_copper_xray_snapshot(
     // 14. Optional Set-of-Mark badges + mm ruler (when `som_overlay` or `highlight_nets`).
     let som_legend = if show_som {
         draw_mm_ruler(&mut canvas, &vp, bounds);
-        let ann = build_som_annotation(project, &highlight_ids, overlay.som_overlay, spotlight_mode);
+        let ann =
+            build_som_annotation(project, &highlight_ids, overlay.som_overlay, spotlight_mode);
         let mut placed_pills: Vec<(f32, f32, f32, f32)> = Vec::new();
         for vb in &ann.vias {
             let (tx, ty) = vp.pt(vb.pos_mm);
@@ -316,11 +317,12 @@ fn draw_xray_fills_on_layer(
                     .map(|h| h.iter().map(|p| p.to_mm_f64()).collect())
                     .collect();
                 canvas.fill_polygon_with_holes(vp, &outer_mm, &holes_mm, fill_col);
-                canvas.stroke_dashed_closed_ring(vp, &outer_mm, border_col, 1.4, 6.0, 4.0, dash_phase);
+                canvas.stroke_dashed_closed_ring(
+                    vp, &outer_mm, border_col, 1.4, 6.0, 4.0, dash_phase,
+                );
                 for hole in &holes_mm {
-                    canvas.stroke_dashed_closed_ring(
-                        vp, hole, border_col, 1.2, 5.0, 4.0, dash_phase,
-                    );
+                    canvas
+                        .stroke_dashed_closed_ring(vp, hole, border_col, 1.2, 5.0, 4.0, dash_phase);
                 }
             }
         } else {
@@ -651,7 +653,12 @@ fn draw_refdes_labels(
     }
 }
 
-fn draw_legend_bar(canvas: &mut Canvas, project: &Project, stackup_layers: &[CopperLayer], bar_h: f32) {
+fn draw_legend_bar(
+    canvas: &mut Canvas,
+    project: &Project,
+    stackup_layers: &[CopperLayer],
+    bar_h: f32,
+) {
     let y0 = (canvas.h as f32 - bar_h).max(0.0);
     canvas.fill_rect(0.0, y0, canvas.w as f32, bar_h, LEGEND_BG);
     canvas.stroke_line(0.0, y0, canvas.w as f32, y0, LEGEND_BORDER, 1.0);
@@ -721,7 +728,13 @@ fn draw_legend_bar(canvas: &mut Canvas, project: &Project, stackup_layers: &[Cop
     let fill_label = format!("FILLS:{}", project.fills.len());
     let fill_w = (fill_label.chars().count() as f32) * 6.0 + 4.0;
     if cursor_x + fill_w <= max_x {
-        canvas.draw_text(cursor_x as i32, text_y, &fill_label, 1, [160, 174, 192, 255]);
+        canvas.draw_text(
+            cursor_x as i32,
+            text_y,
+            &fill_label,
+            1,
+            [160, 174, 192, 255],
+        );
     }
 }
 
@@ -761,7 +774,9 @@ mod tests {
         }
     }
 
-    fn decode_rgba(png_bytes: &[u8]) -> std::result::Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
+    fn decode_rgba(
+        png_bytes: &[u8],
+    ) -> std::result::Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
         let mut reader = decoder.read_info()?;
         let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png buffer size")?];
@@ -927,10 +942,22 @@ mod tests {
                 }
             }
         }
-        assert!(red_px > 50, "expected distinct F.Cu red pixels, got {red_px}");
-        assert!(blue_px > 50, "expected distinct B.Cu blue pixels, got {blue_px}");
-        assert!(green_px > 200, "expected distinct In1.Cu green pixels, got {green_px}");
-        assert!(amber_px > 200, "expected distinct In2.Cu amber pixels, got {amber_px}");
+        assert!(
+            red_px > 50,
+            "expected distinct F.Cu red pixels, got {red_px}"
+        );
+        assert!(
+            blue_px > 50,
+            "expected distinct B.Cu blue pixels, got {blue_px}"
+        );
+        assert!(
+            green_px > 200,
+            "expected distinct In1.Cu green pixels, got {green_px}"
+        );
+        assert!(
+            amber_px > 200,
+            "expected distinct In2.Cu amber pixels, got {amber_px}"
+        );
 
         // Sample the center of the antenna keepout cutout at (52 mm, 20 mm):
         // It must NOT contain amber (In2) or green (In1) inner copper fill —

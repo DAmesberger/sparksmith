@@ -177,10 +177,7 @@ fn refused(code: &str, message: String) -> Error {
 fn canonical_granted_roots(allowed_folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for raw in allowed_folders {
-        if raw
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
             continue;
         }
         let Ok(canon) = fs::canonicalize(raw) else {
@@ -386,10 +383,45 @@ fn is_known_binary_extension(path: &Path) -> bool {
     matches!(
         ext.as_deref(),
         Some(
-            "pdf" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico"
-                | "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "glb" | "stl" | "wasm"
-                | "exe" | "dll" | "so" | "dylib" | "a" | "o" | "obj" | "bin" | "elf" | "hex"
-                | "mp4" | "mov" | "avi" | "mp3" | "wav" | "woff" | "woff2" | "ttf" | "otf"
+            "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "ico"
+                | "zip"
+                | "tar"
+                | "gz"
+                | "bz2"
+                | "xz"
+                | "7z"
+                | "rar"
+                | "glb"
+                | "stl"
+                | "wasm"
+                | "exe"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "a"
+                | "o"
+                | "obj"
+                | "bin"
+                | "elf"
+                | "hex"
+                | "mp4"
+                | "mov"
+                | "avi"
+                | "mp3"
+                | "wav"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
         )
     )
 }
@@ -511,7 +543,11 @@ pub fn folder_list(
                 entries.push(entry);
             }
         }
-        entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then(a.path.cmp(&b.path)));
+        entries.sort_by(|a, b| {
+            a.relative_path
+                .cmp(&b.relative_path)
+                .then(a.path.cmp(&b.path))
+        });
         let total_seen = entries.len();
         let truncated = total_seen > limit;
         entries.truncate(limit);
@@ -621,7 +657,11 @@ pub fn folder_list(
         }
     }
 
-    matched.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then(a.path.cmp(&b.path)));
+    matched.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then(a.path.cmp(&b.path))
+    });
     let total_seen = matched.len();
     let truncated = walk_truncated || total_seen > limit;
     matched.truncate(limit);
@@ -635,10 +675,7 @@ pub fn folder_list(
 }
 
 /// JSON value wrapper for [`folder_list`].
-pub fn folder_list_value(
-    allowed_folders: &[PathBuf],
-    params: &FolderListParams,
-) -> Result<Value> {
+pub fn folder_list_value(allowed_folders: &[PathBuf], params: &FolderListParams) -> Result<Value> {
     Ok(serde_json::to_value(folder_list(allowed_folders, params)?)?)
 }
 
@@ -1058,25 +1095,37 @@ mod tests {
 
         // Valid absolute & relative paths inside single granted folder.
         let via_rel = resolve_granted_path(&grants, "docs/spec.md")?;
-        let via_abs = resolve_granted_path(&grants, &allowed.join("docs/spec.md").to_string_lossy())?;
+        let via_abs =
+            resolve_granted_path(&grants, &allowed.join("docs/spec.md").to_string_lossy())?;
         assert_eq!(via_rel, via_abs);
 
         // `..` traversal is always rejected.
         let trav_rel = resolve_granted_path(&grants, "../secret/private.txt");
-        assert_eq!(trav_rel.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            trav_rel.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         let trav_abs = resolve_granted_path(
             &grants,
             &format!("{}/../secret/private.txt", allowed.display()),
         );
-        assert_eq!(trav_abs.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            trav_abs.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         // Direct outside path (existing and non-existing) refused with path_not_granted.
         let outside = resolve_granted_path(&grants, &secret.join("private.txt").to_string_lossy());
-        assert_eq!(outside.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            outside.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
-        let outside_missing =
-            resolve_granted_path(&grants, &secret.join("does_not_exist.txt").to_string_lossy());
+        let outside_missing = resolve_granted_path(
+            &grants,
+            &secret.join("does_not_exist.txt").to_string_lossy(),
+        );
         assert_eq!(
             outside_missing.as_ref().err().and_then(err_code),
             Some("assist.path_not_granted")
@@ -1084,11 +1133,20 @@ mod tests {
 
         // Bare filesystem root is rejected even if passed in allowed_folders!
         let bare_grants = vec![PathBuf::from("/")];
-        let bare_res = resolve_granted_path(&bare_grants, &allowed.join("docs/spec.md").to_string_lossy());
-        assert_eq!(bare_res.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        let bare_res = resolve_granted_path(
+            &bare_grants,
+            &allowed.join("docs/spec.md").to_string_lossy(),
+        );
+        assert_eq!(
+            bare_res.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         let ask_root = resolve_granted_path(&grants, "/");
-        assert_eq!(ask_root.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            ask_root.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         Ok(())
     }
@@ -1116,7 +1174,10 @@ mod tests {
 
         // resolve_granted_path refuses symlink escaping root.
         let resolved = resolve_granted_path(&grants, "escape.txt");
-        assert_eq!(resolved.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            resolved.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         // file_read refuses symlink escaping root.
         let read_err = file_read(
@@ -1128,7 +1189,10 @@ mod tests {
                 max_bytes: None,
             },
         );
-        assert_eq!(read_err.as_ref().err().and_then(err_code), Some("assist.path_not_granted"));
+        assert_eq!(
+            read_err.as_ref().err().and_then(err_code),
+            Some("assist.path_not_granted")
+        );
 
         // folder_list skips both escaping symlinks.
         let listed = folder_list(&grants, &FolderListParams::default())?;
@@ -1150,7 +1214,10 @@ mod tests {
                 ..FolderSearchParams::default()
             },
         )?;
-        assert!(searched.matches.is_empty(), "must not leak symlinked secret");
+        assert!(
+            searched.matches.is_empty(),
+            "must not leak symlinked secret"
+        );
         Ok(())
     }
 
@@ -1173,11 +1240,19 @@ mod tests {
         let grants = vec![root.clone()];
 
         let all = folder_list(&grants, &FolderListParams::default())?;
-        let rels: Vec<&str> = all.entries.iter().map(|e| e.relative_path.as_str()).collect();
+        let rels: Vec<&str> = all
+            .entries
+            .iter()
+            .map(|e| e.relative_path.as_str())
+            .collect();
         assert!(rels.contains(&"README.md"));
         assert!(rels.contains(&"datasheets/mcu.pdf"));
         assert!(rels.contains(&"cad/enclosure.step"));
-        assert!(!rels.iter().any(|r| r.contains(".git") || r.contains("node_modules") || r.contains("target")));
+        assert!(
+            !rels
+                .iter()
+                .any(|r| r.contains(".git") || r.contains("node_modules") || r.contains("target"))
+        );
         let pdf_entry = all
             .entries
             .iter()
@@ -1229,7 +1304,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("docs");
         fs::create_dir_all(&root)?;
-        fs::write(root.join("spec.md"), "Line 1: 3.3V Rail\nLine 2: USB-C PD\nLine 3: 3.3v buck\n")?;
+        fs::write(
+            root.join("spec.md"),
+            "Line 1: 3.3V Rail\nLine 2: USB-C PD\nLine 3: 3.3v buck\n",
+        )?;
         fs::write(root.join("bom.csv"), "Ref,Val\nU1,ESP32-S3\n")?;
         fs::write(root.join("blob.dat"), b"3.3V\x00BINARY")?;
 

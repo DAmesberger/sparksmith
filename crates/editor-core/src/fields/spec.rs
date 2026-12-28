@@ -97,7 +97,10 @@ impl SpecCitation {
         self.location
             .as_ref()
             .is_none_or(|s| ok_text(s, MAX_SPEC_TEXT))
-            && self.quote.as_ref().is_none_or(|s| ok_text(s, MAX_SPEC_QUOTE))
+            && self
+                .quote
+                .as_ref()
+                .is_none_or(|s| ok_text(s, MAX_SPEC_QUOTE))
     }
 }
 

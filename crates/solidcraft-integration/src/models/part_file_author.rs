@@ -368,11 +368,7 @@ fn validate_spec(spec: &PartFileSpec) -> Result<Vec<ParamRow>> {
                 "part_file_author.mid_mount_depth: mid_mount_depth_mm must be finite and within 0..=25 mm (got {depth})"
             )));
         }
-        if let Some(existing) = spec
-            .parameters
-            .iter()
-            .find(|p| p.name == "mid_mount_depth")
-        {
+        if let Some(existing) = spec.parameters.iter().find(|p| p.name == "mid_mount_depth") {
             match existing.value_mm {
                 Some(v) if (v - depth).abs() <= 1e-6 => {}
                 _ => {
@@ -967,10 +963,12 @@ fn execute_op(session: &mut Session, idx: usize, op: &SolidOp) -> Result<()> {
 }
 
 fn exec(session: &mut Session, command: &str, params: Value) -> Result<Value> {
-    session.execute(command, &params).map_err(|e| Error::Engine {
-        command: command.into(),
-        message: e.to_string(),
-    })
+    session
+        .execute(command, &params)
+        .map_err(|e| Error::Engine {
+            command: command.into(),
+            message: e.to_string(),
+        })
 }
 
 fn created_body_names(reply: &Value, fallback: &str) -> Vec<String> {

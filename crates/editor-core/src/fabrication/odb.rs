@@ -2352,13 +2352,7 @@ mod tests {
         let cases: [(Layer, f64, f64, bool, Point); 10] = [
             // Top (`N`): R_cw(360 - theta) * (2, 1) + (10, 20)
             (Layer::Top, 0.0, 0.0, false, [12.0, 21.0]),
-            (
-                Layer::Top,
-                45.0,
-                315.0,
-                false,
-                [10.0 + s2, 20.0 + 3.0 * s2],
-            ),
+            (Layer::Top, 45.0, 315.0, false, [10.0 + s2, 20.0 + 3.0 * s2]),
             (Layer::Top, 90.0, 270.0, false, [9.0, 22.0]),
             (Layer::Top, 180.0, 180.0, false, [8.0, 19.0]),
             (Layer::Top, 270.0, 90.0, false, [11.0, 18.0]),
@@ -2693,9 +2687,10 @@ mod tests {
                 .filter_map(|l| {
                     let parts: Vec<&str> = l.split_whitespace().collect();
                     match parts.first().copied() {
-                        Some("OB" | "OS") if parts.len() >= 3 => {
-                            Some([parts[1].parse().unwrap_or(0.0), parts[2].parse().unwrap_or(0.0)])
-                        }
+                        Some("OB" | "OS") if parts.len() >= 3 => Some([
+                            parts[1].parse().unwrap_or(0.0),
+                            parts[2].parse().unwrap_or(0.0),
+                        ]),
                         _ => None,
                     }
                 })

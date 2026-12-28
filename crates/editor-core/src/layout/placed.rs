@@ -479,9 +479,7 @@ impl PlacedPad {
     /// Empty when tented or shrunk to nothing.
     pub fn mask_pieces(&self, board_expansion: f64, tol: f64) -> Vec<crate::library::OffsetPiece> {
         match &self.pad.mask {
-            crate::library::MaskRule::Inherit => {
-                self.pad.shape.offset_pieces(board_expansion, tol)
-            }
+            crate::library::MaskRule::Inherit => self.pad.shape.offset_pieces(board_expansion, tol),
             crate::library::MaskRule::Tented => Vec::new(),
             crate::library::MaskRule::Expansion(x) => {
                 self.pad.shape.offset_pieces(x.to_mm_f64(), tol)

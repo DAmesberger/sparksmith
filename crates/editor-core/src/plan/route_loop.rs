@@ -20,12 +20,10 @@
 use super::co_opt::{
     CongestionFeedback, SketchEscapeCongestionFeedback, compute_separation_forces,
 };
+use super::pin_swap::{PinSwapRequest, PinSwapScope, apply_pin_swap};
 use super::place::PlacedObstacles;
 use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
-use super::pin_swap::{PinSwapRequest, PinSwapScope, apply_pin_swap};
-use super::propose::{
-    apply_proposal_ops, suggest_pin_swaps, suggest_proposals_with_diagnostics,
-};
+use super::propose::{apply_proposal_ops, suggest_pin_swaps, suggest_proposals_with_diagnostics};
 use super::sample::{SamplePlacementsRequest, sample_placements};
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;

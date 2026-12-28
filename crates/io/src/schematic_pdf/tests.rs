@@ -783,8 +783,7 @@ fn color_and_monochrome_schematic_pdf_emit_expected_palettes() -> TestResult {
     let _ = child;
 
     let default_pdf = schematic_pdf(engine.project(), &[])?;
-    let explicit_color =
-        schematic_pdf_with_style(engine.project(), &[], SchematicPdfStyle::Color)?;
+    let explicit_color = schematic_pdf_with_style(engine.project(), &[], SchematicPdfStyle::Color)?;
     let mono_pdf = schematic_pdf_with_style(engine.project(), &[], SchematicPdfStyle::Monochrome)?;
 
     assert_eq!(

@@ -984,9 +984,17 @@ fn sparse_diagram_only_page_attaches_rendered_png_to_image_paths() -> Fallible {
                 !image_paths.is_empty(),
                 "expected sparse diagram-only page to attach a rendered PNG to image_paths; context={context:?}"
             );
-            assert_eq!(image_paths.len(), 1, "only sparse page 1 should auto-render: {image_paths:?}");
+            assert_eq!(
+                image_paths.len(),
+                1,
+                "only sparse page 1 should auto-render: {image_paths:?}"
+            );
             let png_path = Path::new(&image_paths[0]);
-            assert!(png_path.is_file(), "rendered PNG missing at {}", png_path.display());
+            assert!(
+                png_path.is_file(),
+                "rendered PNG missing at {}",
+                png_path.display()
+            );
             let png_bytes = std::fs::read(png_path)?;
             assert_eq!(
                 png_bytes.get(0..8),
@@ -1020,7 +1028,10 @@ fn swapped_pdf_at_same_path_fails_closed_before_advancing_or_touching_revision()
     let bundle = build_step_fixture_bundle(&bundle_dir)?;
 
     let pdf_path = dir.path().join("device.pdf");
-    let pdf_a = text_pdf(&[&dense_text("DEVICE_ALPHA_P1"), &dense_text("DEVICE_ALPHA_P2")]);
+    let pdf_a = text_pdf(&[
+        &dense_text("DEVICE_ALPHA_P1"),
+        &dense_text("DEVICE_ALPHA_P2"),
+    ]);
     let pdf_b = text_pdf(&[&dense_text("DEVICE_BETA_P1"), &dense_text("DEVICE_BETA_P2")]);
     assert_ne!(
         crate::documents::sha256_hex(&pdf_a),
@@ -1085,17 +1096,18 @@ fn swapped_pdf_at_same_path_fails_closed_before_advancing_or_touching_revision()
         "expected clear SHA-256 mismatch diagnostic on submit, got: {submit_err}"
     );
     assert_eq!(session.engine().revision(), rev_before);
-    assert_eq!(std::fs::read(run_dir.join(DRIVER_FILE))?, driver_json_before);
+    assert_eq!(
+        std::fs::read(run_dir.join(DRIVER_FILE))?,
+        driver_json_before
+    );
     assert_eq!(std::fs::read(run_dir.join(RECORD_FILE))?, record_before);
     Ok(())
 }
 
 #[test]
 fn mutated_page_map_sidecar_fails_closed_before_advancing_or_touching_revision() -> Fallible {
-    const ORIG_SHA_A: &str =
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const ORIG_SHA_B: &str =
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const ORIG_SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ORIG_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const SOURCE_URL: &str = "https://example.invalid/datasheets/device-rev-a.pdf";
 
     let dir = tempfile::tempdir()?;
@@ -1211,14 +1223,16 @@ fn mutated_page_map_sidecar_fails_closed_before_advancing_or_touching_revision()
         "unexpected error: {err}"
     );
     assert_eq!(session.engine().revision(), rev_before);
-    assert_eq!(std::fs::read(run_dir.join(DRIVER_FILE))?, driver_json_before);
+    assert_eq!(
+        std::fs::read(run_dir.join(DRIVER_FILE))?,
+        driver_json_before
+    );
     Ok(())
 }
 
 #[test]
 fn unchanged_pdf_and_page_map_reopen_round_trip_advances_cleanly() -> Fallible {
-    const ORIG_SHA: &str =
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const ORIG_SHA: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const SOURCE_URL: &str = "https://example.invalid/datasheets/device-rev-c.pdf";
 
     let dir = tempfile::tempdir()?;
@@ -1268,7 +1282,8 @@ fn unchanged_pdf_and_page_map_reopen_round_trip_advances_cleanly() -> Fallible {
     drop(driver);
 
     // Reopen with identical PDF + sidecar and submit the valid answer: advances cleanly.
-    let mut reopened = ExternalDriver::open(bundle, &run_dir, PluginLimits::default(), &mut session)?;
+    let mut reopened =
+        ExternalDriver::open(bundle, &run_dir, PluginLimits::default(), &mut session)?;
     let outcome = reopened.submit(
         SubmitAnswer {
             answer: Some(json!({"count": 5})),

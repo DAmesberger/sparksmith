@@ -15,15 +15,13 @@
 use super::board::{
     AutorouteHooks, count_right_angle_bends, plan_autoroute, plan_autoroute_with_strategy_and_hooks,
 };
-use super::connect::{
-    DifferentialEndpointKind, differential_endpoints, open_pair_channel_edges,
-};
-use super::tune::{TunePairsRequest, plan_tune_pairs};
+use super::connect::{DifferentialEndpointKind, differential_endpoints, open_pair_channel_edges};
 use super::escape::{FanoutRequest, plan_fanout};
 use super::global::{AutorouteBrief, solve_global};
 use super::profile::RoutingProfile;
 use super::strategy::{CostSchedulePolicy, L6_NUM_FEATURES, RoutingStrategy};
 use super::synth::apply_plan_to_clone;
+use super::tune::{TunePairsRequest, plan_tune_pairs};
 use crate::Engine;
 use crate::ids::{DefinitionId, Endpoint, PackageTerminalId, PadId, TerminalId};
 use crate::layout::connectivity::CopperGraph;
@@ -1170,10 +1168,34 @@ fn build_three_node_esd_passthrough_board(
 
     // J1: fine-pitch connector with DP, DM, GND, VBUS pads.
     let conn_pads = vec![
-        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "DP", [0.0, 0.25], [0.75, 0.28])?,
-        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "DM", [0.0, -0.25], [0.75, 0.28])?,
-        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "GND", [0.0, 1.25], [0.75, 0.30])?,
-        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "VBUS", [0.0, -1.25], [0.75, 0.30])?,
+        Pad::smd_rect_mm(
+            PadId(1),
+            PackageTerminalId(1),
+            "DP",
+            [0.0, 0.25],
+            [0.75, 0.28],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(2),
+            PackageTerminalId(2),
+            "DM",
+            [0.0, -0.25],
+            [0.75, 0.28],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(3),
+            PackageTerminalId(3),
+            "GND",
+            [0.0, 1.25],
+            [0.75, 0.30],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(4),
+            PackageTerminalId(4),
+            "VBUS",
+            [0.0, -1.25],
+            [0.75, 0.30],
+        )?,
     ];
     register_footprint_and_binding(
         &mut project,
@@ -1187,12 +1209,48 @@ fn build_three_node_esd_passthrough_board(
 
     // D1: 6-pin dual-row 0.95 mm pitch protection package (left row pins 1-3, right row pins 4-6).
     let esd_pads = vec![
-        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "1", [-1.30, 0.95], [0.85, 0.55])?,
-        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "2", [-1.30, 0.00], [0.85, 0.55])?,
-        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "3", [-1.30, -0.95], [0.85, 0.55])?,
-        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "4", [1.30, -0.95], [0.85, 0.55])?,
-        Pad::smd_rect_mm(PadId(5), PackageTerminalId(5), "5", [1.30, 0.00], [0.85, 0.55])?,
-        Pad::smd_rect_mm(PadId(6), PackageTerminalId(6), "6", [1.30, 0.95], [0.85, 0.55])?,
+        Pad::smd_rect_mm(
+            PadId(1),
+            PackageTerminalId(1),
+            "1",
+            [-1.30, 0.95],
+            [0.85, 0.55],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(2),
+            PackageTerminalId(2),
+            "2",
+            [-1.30, 0.00],
+            [0.85, 0.55],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(3),
+            PackageTerminalId(3),
+            "3",
+            [-1.30, -0.95],
+            [0.85, 0.55],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(4),
+            PackageTerminalId(4),
+            "4",
+            [1.30, -0.95],
+            [0.85, 0.55],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(5),
+            PackageTerminalId(5),
+            "5",
+            [1.30, 0.00],
+            [0.85, 0.55],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(6),
+            PackageTerminalId(6),
+            "6",
+            [1.30, 0.95],
+            [0.85, 0.55],
+        )?,
     ];
     register_footprint_and_binding(
         &mut project,
@@ -1206,10 +1264,34 @@ fn build_three_node_esd_passthrough_board(
 
     // U1: MCU with DP, DM, GND, VBUS pads.
     let mcu_pads = vec![
-        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "DP", [0.0, 0.45], [0.75, 0.28])?,
-        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "DM", [0.0, -0.45], [0.75, 0.28])?,
-        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "GND", [0.0, 1.45], [0.75, 0.30])?,
-        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "VBUS", [0.0, -1.45], [0.75, 0.30])?,
+        Pad::smd_rect_mm(
+            PadId(1),
+            PackageTerminalId(1),
+            "DP",
+            [0.0, 0.45],
+            [0.75, 0.28],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(2),
+            PackageTerminalId(2),
+            "DM",
+            [0.0, -0.45],
+            [0.75, 0.28],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(3),
+            PackageTerminalId(3),
+            "GND",
+            [0.0, 1.45],
+            [0.75, 0.30],
+        )?,
+        Pad::smd_rect_mm(
+            PadId(4),
+            PackageTerminalId(4),
+            "VBUS",
+            [0.0, -1.45],
+            [0.75, 0.30],
+        )?,
     ];
     register_footprint_and_binding(
         &mut project,
@@ -1369,8 +1451,7 @@ fn three_node_single_pad_esd_diff_pair_routes_100_percent_with_zero_drc() -> Fal
             .map(|(a, b)| (a.positive.instance, b.positive.instance))
             .collect();
         assert!(
-            hop_insts == vec![(301, 302), (302, 303)]
-                || hop_insts == vec![(303, 302), (302, 301)],
+            hop_insts == vec![(301, 302), (302, 303)] || hop_insts == vec![(303, 302), (302, 301)],
             "rot={esd_rot}: expected chain J1(301)<->D1(302)<->U1(303), got {hop_insts:?}"
         );
 
@@ -1434,7 +1515,11 @@ fn four_pad_passthrough_esd_diff_pair_routes_100_percent_with_zero_drc() -> Fall
         .filter(|ep| ep.positive.instance == 302)
         .map(|ep| (ep.positive.pad, ep.negative.pad))
         .collect();
-    assert_eq!(d1_ports.len(), 2, "D1 must appear once per hop: {d1_ports:?}");
+    assert_eq!(
+        d1_ports.len(),
+        2,
+        "D1 must appear once per hop: {d1_ports:?}"
+    );
     assert_ne!(
         d1_ports[0], d1_ports[1],
         "D1 entry and exit hops must use distinct facing pad ports: {d1_ports:?}"

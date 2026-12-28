@@ -1477,9 +1477,11 @@ mod custom_param_tests {
             ("pin_side", ParamValue::Int(640_000)),
             ("drill", ParamValue::Int(900_000)),
         ]));
-        assert!(too_small_drill
-            .err()
-            .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("drill"))));
+        assert!(
+            too_small_drill
+                .err()
+                .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("drill")))
+        );
 
         // Validation: body_width <= (rows - 1) * row_pitch + pin_side is refused.
         let too_narrow_body = Header::generate(&req_with(&[
@@ -1488,9 +1490,11 @@ mod custom_param_tests {
             ("pin_side", ParamValue::Int(640_000)),
             ("body_width", ParamValue::Int(3_180_000)),
         ]));
-        assert!(too_narrow_body
-            .err()
-            .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("body_width"))));
+        assert!(
+            too_narrow_body
+                .err()
+                .is_some_and(|ps| ps.iter().any(|p| p.field.as_deref() == Some("body_width")))
+        );
         Ok(())
     }
 }

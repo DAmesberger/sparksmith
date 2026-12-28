@@ -52,7 +52,14 @@ pub(super) fn collect(
         } else {
             CandidateKind::File
         };
-        push_candidate(&mut found.candidates, &mut seen, folder, path.clone(), kind, true);
+        push_candidate(
+            &mut found.candidates,
+            &mut seen,
+            folder,
+            path.clone(),
+            kind,
+            true,
+        );
     }
     for team in team_candidates {
         if cancel.load(Ordering::Relaxed) {
@@ -350,23 +357,18 @@ mod tests {
         let found = collect_request(&req, &AtomicBool::new(false)).ok_or("cancelled")?;
         assert_eq!(found.filter_query.as_deref(), Some(""));
         assert!(found.path_prefix.is_some());
+        assert!(found.candidates.iter().any(|c| c.name == "datasheets"
+            && c.kind == CandidateKind::Folder
+            && c.badge == "FOLDER"));
         assert!(
-            found
-                .candidates
-                .iter()
-                .any(|c| c.name == "datasheets" && c.kind == CandidateKind::Folder && c.badge == "FOLDER")
+            found.candidates.iter().any(|c| c.name == "esp32.pdf"
+                && c.kind == CandidateKind::File
+                && c.badge == "PDF")
         );
         assert!(
-            found
-                .candidates
-                .iter()
-                .any(|c| c.name == "esp32.pdf" && c.kind == CandidateKind::File && c.badge == "PDF")
-        );
-        assert!(
-            found
-                .candidates
-                .iter()
-                .any(|c| c.name == "board.png" && c.kind == CandidateKind::File && c.badge == "IMG")
+            found.candidates.iter().any(|c| c.name == "board.png"
+                && c.kind == CandidateKind::File
+                && c.badge == "IMG")
         );
         assert!(!found.candidates.iter().any(|c| c.name == ".secret"));
 
@@ -395,16 +397,14 @@ mod tests {
                 .any(|c| c.name == "docs" && c.kind == CandidateKind::Folder)
         );
         assert!(
-            found
-                .candidates
-                .iter()
-                .any(|c| c.name == "specs" && c.kind == CandidateKind::Folder && c.detail == "docs")
+            found.candidates.iter().any(|c| c.name == "specs"
+                && c.kind == CandidateKind::Folder
+                && c.detail == "docs")
         );
         assert!(
-            found
-                .candidates
-                .iter()
-                .any(|c| c.name == "power.md" && c.kind == CandidateKind::File && c.badge == "TEXT")
+            found.candidates.iter().any(|c| c.name == "power.md"
+                && c.kind == CandidateKind::File
+                && c.badge == "TEXT")
         );
         Ok(())
     }

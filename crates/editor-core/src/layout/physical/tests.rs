@@ -792,12 +792,12 @@ fn g6a_rect_plated_opening_layout_and_fabrication_emission() -> crate::Result<()
     );
 
     // 4. IPC-2581 emits a <Contour><Polygon>...</Polygon></Contour> on DRILL_PTH.
-    let ipc_text = crate::fabrication::ipc2581::render(
-        project,
-        &Default::default(),
-        &Default::default(),
-    )?;
-    assert!(ipc_text.contains("<Contour>"), "expected <Contour> in IPC-2581");
+    let ipc_text =
+        crate::fabrication::ipc2581::render(project, &Default::default(), &Default::default())?;
+    assert!(
+        ipc_text.contains("<Contour>"),
+        "expected <Contour> in IPC-2581"
+    );
     let doc = sparksmith_fabcheck::ipc2581::parse(&ipc_text)
         .map_err(|e| Error::Invalid(format!("ipc2581 parse: {e}")))?;
     let pth = doc

@@ -192,12 +192,7 @@ pub(crate) fn generated_model(
     }
     if let Some(max_env) = geometry.max_envelope_nm {
         let [max_l, max_w, max_h] = max_env.map(mm);
-        if max_l.is_nan()
-            || max_w.is_nan()
-            || max_h.is_nan()
-            || max_l < l
-            || max_w < w
-            || max_h < h
+        if max_l.is_nan() || max_w.is_nan() || max_h.is_nan() || max_l < l || max_w < w || max_h < h
         {
             return Err(refused(format!(
                 "the generation's maximum clearance envelope {max_l} × {max_w} × {max_h} mm is smaller than its nominal {l} × {w} × {h} mm envelope"
@@ -268,7 +263,10 @@ mod tests {
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     fn load_bundle(name: &str) -> TestResult<GeneratorBundle> {
-        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../library/generators"));
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../library/generators"
+        ));
         Ok(GeneratorBundle::load_from_dir(dir, name)?)
     }
 
@@ -327,11 +325,8 @@ mod tests {
             ],
         )?;
         assert_eq!(tssop.package.geometry.envelope_nm[2], 1_000_000);
-        tssop.package.geometry.max_envelope_nm = Some([
-            7_900_000,
-            tssop.package.geometry.envelope_nm[1],
-            1_200_000,
-        ]);
+        tssop.package.geometry.max_envelope_nm =
+            Some([7_900_000, tssop.package.geometry.envelope_nm[1], 1_200_000]);
         let made = generated_model(&engine, &tssop, Some(&bundle))?;
         assert_eq!(made.derived.leads.len(), 24);
 
@@ -346,11 +341,8 @@ mod tests {
             ],
         )?;
         assert_eq!(soic.package.geometry.envelope_nm[2], 1_630_000);
-        soic.package.geometry.max_envelope_nm = Some([
-            5_000_000,
-            soic.package.geometry.envelope_nm[1],
-            1_750_000,
-        ]);
+        soic.package.geometry.max_envelope_nm =
+            Some([5_000_000, soic.package.geometry.envelope_nm[1], 1_750_000]);
         let made_soic = generated_model(&engine, &soic, Some(&bundle))?;
         assert_eq!(made_soic.derived.leads.len(), 8);
 
@@ -360,7 +352,10 @@ mod tests {
             "gull-wing-soic-8-3.9",
             &[("body_height", v1::ParamValue::Int(1_170_000))],
         )?;
-        assert_eq!(with_bh_max.package.geometry.envelope_nm[2], 175_000 + 1_170_000);
+        assert_eq!(
+            with_bh_max.package.geometry.envelope_nm[2],
+            175_000 + 1_170_000
+        );
         with_bh_max.package.geometry.max_envelope_nm = Some([
             5_400_000,
             with_bh_max.package.geometry.envelope_nm[1],
@@ -413,11 +408,8 @@ mod tests {
             &[("body_height", v1::ParamValue::Int(3_300_000))],
         )?;
         assert_eq!(dip.package.geometry.envelope_nm[2], 3_810_000);
-        dip.package.geometry.max_envelope_nm = Some([
-            10_160_000,
-            dip.package.geometry.envelope_nm[1],
-            5_080_000,
-        ]);
+        dip.package.geometry.max_envelope_nm =
+            Some([10_160_000, dip.package.geometry.envelope_nm[1], 5_080_000]);
         let made_dip = generated_model(&engine, &dip, Some(&tht_bundle))?;
         assert_eq!(made_dip.derived.leads.len(), 8);
 

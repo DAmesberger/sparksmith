@@ -669,8 +669,7 @@ impl Session {
             let total = contacts.len();
             let bound = part_file::lead_bodies(&authored.evaluated, &contacts, false)
                 .map_err(|e| invalid(format!("part_file.leads: {e}")))?;
-            let matched_terms: BTreeSet<&str> =
-                bound.iter().map(|l| l.terminal.as_str()).collect();
+            let matched_terms: BTreeSet<&str> = bound.iter().map(|l| l.terminal.as_str()).collect();
             let mut matched = 0usize;
             let mut unmatched = Vec::new();
             for (designation, _) in &contacts {
@@ -708,7 +707,9 @@ impl Session {
             )));
         }
         let expected_revision = params.expected_revision.ok_or_else(|| {
-            invalid("part_file.revision: expected_revision is required when dry_run is false".into())
+            invalid(
+                "part_file.revision: expected_revision is required when dry_run is false".into(),
+            )
         })?;
 
         let (licence, redistribution) = match params.licence.filter(|l| !l.trim().is_empty()) {

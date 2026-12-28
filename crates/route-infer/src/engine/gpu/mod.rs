@@ -738,8 +738,7 @@ impl GpuBackend {
             .map_err(|_| InferError::Gpu("backend state poisoned".into()))?;
         let scopes = ErrorScopesGuard::new(
             self.device.push_error_scope(wgpu::ErrorFilter::Validation),
-            self.device
-                .push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+            self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
         );
         let mut grids = Vec::with_capacity(g.ops.len());
         for (op, ex) in g.ops.iter().zip(&st.ops) {

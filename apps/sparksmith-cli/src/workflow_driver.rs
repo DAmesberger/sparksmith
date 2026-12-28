@@ -555,12 +555,8 @@ mod tests {
             }
             let mut s = open_or_create_project(&project_path)?;
             let g = grant_for_project(Some(&project_path))?;
-            let mut d = ExternalDriver::open(
-                bundle.clone(),
-                &run_dir,
-                PluginLimits::default(),
-                &mut s,
-            )?;
+            let mut d =
+                ExternalDriver::open(bundle.clone(), &run_dir, PluginLimits::default(), &mut s)?;
             let out = d.submit(submit, &mut s, &g)?.clone();
             save_project(&s, &project_path)?;
             d.record_saved_project(&project_path)?;
@@ -606,10 +602,16 @@ mod tests {
                         "pin-rules" => json!({"rules": []}),
                         "device-modes" => json!({"modes": []}),
                         "marking-page" => json!({"document": "", "page": 0, "quote": ""}),
-                        "reference-circuit" => json!({"anchor_slot": "", "quote": "", "slots": [], "topology": []}),
+                        "reference-circuit" => {
+                            json!({"anchor_slot": "", "quote": "", "slots": [], "topology": []})
+                        }
                         "ratings" => json!({"description": "6-pin optocoupler", "ratings": []}),
                         "maker" => json!({"maker": "Broadcom", "page": 3, "quote": "Broadcom"}),
-                        other => return Err(format!("unexpected model prompt {other} in A1 CLI test").into()),
+                        other => {
+                            return Err(
+                                format!("unexpected model prompt {other} in A1 CLI test").into()
+                            );
+                        }
                     };
                     let s = serde_json::to_string(&ans)?;
                     out = submit_cli(&["--answer", &s])?;
@@ -636,7 +638,9 @@ mod tests {
                 sparksmith_assist::engine::StepOutcome::NeedsItem { .. } => {
                     out = submit_cli(&["--accept-recommended"])?;
                 }
-                other => return Err(format!("unexpected outcome before part/number: {other:?}").into()),
+                other => {
+                    return Err(format!("unexpected outcome before part/number: {other:?}").into());
+                }
             }
         }
         assert!(reached_scheme, "workflow must reach part/number decision");

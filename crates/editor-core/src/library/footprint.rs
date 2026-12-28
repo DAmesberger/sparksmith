@@ -1064,9 +1064,7 @@ impl FootprintDefinition {
             if !terminals.contains(&terminal) {
                 out.push(issue(
                     FindingCode::FootprintPadTerminalUnknown,
-                    format!(
-                        "Unlanded terminal {terminal} is not a terminal of the package."
-                    ),
+                    format!("Unlanded terminal {terminal} is not a terminal of the package."),
                     vec![this],
                 ));
             } else if landed.contains(&terminal) {

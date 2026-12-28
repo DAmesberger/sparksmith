@@ -928,8 +928,7 @@ mod tests {
     fn png16_encode_roundtrips_exact_u16_samples() -> Result<(), Box<dyn std::error::Error>> {
         // Non-palindromic 16-bit samples so any endianness byte swap is caught immediately.
         let expected: [u16; 8] = [
-            0x0102, 0x1234, 0x8001, 0xFFFE,
-            0x00FF, 0xFF00, 0xABCD, 0xFFFF,
+            0x0102, 0x1234, 0x8001, 0xFFFE, 0x00FF, 0xFF00, 0xABCD, 0xFFFF,
         ];
         let png = encode_studio_png(2, 1, StudioBitDepth::Png16, &[], &expected)?;
         let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;

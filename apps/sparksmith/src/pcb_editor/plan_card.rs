@@ -3254,8 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn build_power_rail_set_never_silently_guesses_voltage_from_net_name()
-    -> Result<(), String> {
+    fn build_power_rail_set_never_silently_guesses_voltage_from_net_name() -> Result<(), String> {
         let mut project = Engine::default().project().clone();
         let net_names = ["+15V", "VBUS_12V", "+3V3", "GND", "-12V"];
         let mut net_ids = Vec::new();
@@ -3314,14 +3313,12 @@ mod tests {
     }
 
     #[test]
-    fn l5_placement_options_survive_background_fill_store()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn l5_placement_options_survive_background_fill_store() -> Result<(), Box<dyn std::error::Error>>
+    {
         let showcase = Engine::showcase()?;
         let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
-        let opened = sparksmith_core::format::decode_tree(
-            &tree,
-            sparksmith_core::format::LoadMode::Full,
-        )?;
+        let opened =
+            sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)?;
         let mut engine = Engine::from_file(opened)?;
         let base_rev = engine.revision();
 
@@ -3346,9 +3343,11 @@ mod tests {
         // A real document edit invalidates still_at(base_rev) and clears stale options.
         engine.apply(
             engine.revision(),
-            Operation::Schematic(sparksmith_core::schematic::SchematicCommand::RenameProject {
-                name: "Edited After Sample".into(),
-            }),
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Edited After Sample".into(),
+                },
+            ),
         )?;
         assert!(!engine.still_at(base_rev));
         editor.poll_l5_options(&ctx, &engine);

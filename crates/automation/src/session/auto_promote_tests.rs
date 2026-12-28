@@ -343,7 +343,8 @@ fn unpublished_drafts_are_never_auto_promoted_until_published() -> TestResult {
         }),
     );
     assert_eq!(drafted["ok"], true, "{drafted}");
-    let draft_part_id: DefinitionId = serde_json::from_value(drafted["result"]["outcome"]["id"].clone())?;
+    let draft_part_id: DefinitionId =
+        serde_json::from_value(drafted["result"]["outcome"]["id"].clone())?;
 
     // Must NOT be promoted while unpublished, even if helper is invoked directly!
     assert!(

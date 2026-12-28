@@ -34,8 +34,8 @@ use crate::diagnostics::{Error, Result};
 use crate::geometry::{Bounds, Point, distance, polygon_contains, polygons_overlap};
 use crate::ids::Id;
 use crate::instances;
-use crate::layout::autoroute::strategy::RoutingStrategy;
 use crate::layout::antenna;
+use crate::layout::autoroute::strategy::RoutingStrategy;
 use crate::layout::{self, LayoutCommand, board_placeable, placed_keepouts};
 use crate::model::floorplan::{AreaUse, PlacementIntent, RoughPosition};
 use crate::model::{CopperLayer, Layer, Placement, Project};
@@ -957,9 +957,8 @@ fn build_flow_problem(
                     (base, Angle::ZERO, Layer::Top)
                 });
             let tr = LocalPartFootprint::pose_transform([0.0, 0.0], rot, side);
-            let rot_bounds =
-                Bounds::of(fp.local_bounds.corners().into_iter().map(|c| tr.apply(c)))
-                    .unwrap_or(fp.local_bounds);
+            let rot_bounds = Bounds::of(fp.local_bounds.corners().into_iter().map(|c| tr.apply(c)))
+                .unwrap_or(fp.local_bounds);
             let margin = 0.5_f64;
             let min_x = bb.min[0] - rot_bounds.min[0] + margin;
             let max_x = bb.max[0] - rot_bounds.max[0] - margin;
@@ -1128,7 +1127,13 @@ fn build_flow_problem(
     // Respect surface-layer floorplan KeepClear / Isolation / Reserve / Quiet
     // areas (without `Parts` use) as keepout boxes, and surface-layer corridors
     // as exact-distance polylines exempting corridor-member parts (like D1).
-    collect_floorplan_flow_keepouts(project, &board, movable_ids, &idx_by_instance, &mut keepouts);
+    collect_floorplan_flow_keepouts(
+        project,
+        &board,
+        movable_ids,
+        &idx_by_instance,
+        &mut keepouts,
+    );
     let corridors =
         collect_floorplan_flow_corridors(&corridor_obs, &idx_by_instance, movable.len());
 

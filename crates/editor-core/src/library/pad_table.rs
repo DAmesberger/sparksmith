@@ -185,8 +185,8 @@ pub fn resolve_pad_mask(
                 [w.at[0] - half_x, w.at[1] - half_y],
                 [w.at[0] + half_x, w.at[1] + half_y],
             ))?;
-            let ap_id = u32::try_from(idx + 1)
-                .map_err(|_| invalid("mask window index overflow".into()))?;
+            let ap_id =
+                u32::try_from(idx + 1).map_err(|_| invalid("mask window index overflow".into()))?;
             out.push(MaskWindow {
                 id: ApertureId(ap_id),
                 shape: win_shape,
@@ -247,9 +247,7 @@ pub fn resolve_pad_mask(
             build_expansion(mm)
         }
         (Some(PadMaskSpec::Nsmd), None, Some(w)) => build_windows(w),
-        (Some(PadMaskSpec::ExpansionNm(by_nm)), None, None) => {
-            build_expansion(by_nm.to_mm_f64())
-        }
+        (Some(PadMaskSpec::ExpansionNm(by_nm)), None, None) => build_expansion(by_nm.to_mm_f64()),
         (Some(PadMaskSpec::ExpansionMm(mm)), None, None) => build_expansion(*mm),
         (Some(PadMaskSpec::ExpansionNm(_) | PadMaskSpec::ExpansionMm(_)), _, _) => {
             Err(invalid(format!(
@@ -521,7 +519,11 @@ fn row_pad(id: PadId, row: &PadRow, package: &PackageDefinition) -> Result<Pad> 
         row.mask_expansion_mm,
         row.mask_windows.as_deref(),
     )?;
-    let paste = resolve_pad_paste(&row.number, row.paste.as_ref(), row.paste_windows.as_deref())?;
+    let paste = resolve_pad_paste(
+        &row.number,
+        row.paste.as_ref(),
+        row.paste_windows.as_deref(),
+    )?;
     let mut pad = Pad {
         id,
         kind,
@@ -865,7 +867,8 @@ mod tests {
                 .report
                 .findings
                 .iter()
-                .any(|f| f.code == "footprint.paste_window_outside_pad" && !f.blocks_stage(Stage::Publish)),
+                .any(|f| f.code == "footprint.paste_window_outside_pad"
+                    && !f.blocks_stage(Stage::Publish)),
             "expected advisory warning for over-printed paste window: {:?}",
             built.report.findings
         );
@@ -1044,7 +1047,8 @@ mod tests {
         // Empty paste_windows refused with guidance to use paste: "none".
         let err = resolve_pad_paste("1", None, Some(&[]));
         assert!(
-            err.as_ref().is_err_and(|e| e.to_string().contains("paste: \"none\"")),
+            err.as_ref()
+                .is_err_and(|e| e.to_string().contains("paste: \"none\"")),
             "expected empty paste_windows refusal with paste: \"none\" guidance, got {err:?}"
         );
         // Conflicts between paste and paste_windows refused.

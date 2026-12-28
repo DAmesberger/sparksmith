@@ -511,9 +511,7 @@ fn is_bare_integer_angle_range(
     let rest_inner = rest_after(chars, last.end);
     let rest_outer = after_bracket.map(|after| rest_after(chars, after));
     let has_explicit_unit = matches_unit(&rest_inner, want)
-        || rest_outer
-            .as_deref()
-            .is_some_and(|r| matches_unit(r, want));
+        || rest_outer.as_deref().is_some_and(|r| matches_unit(r, want));
     !has_explicit_unit
 }
 
@@ -561,8 +559,7 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
             || has_incompatible_unit(&chars, last.end, unit, declared_linear)
             || after_bracket
                 .is_some_and(|after| has_incompatible_unit(&chars, after, unit, declared_linear))
-            || (is_range
-                && is_bare_integer_angle_range(&chars, first, last, unit, after_bracket));
+            || (is_range && is_bare_integer_angle_range(&chars, first, last, unit, after_bracket));
         if !incompatible && let Some(kind) = within(ends, nom, value) {
             out.push(hit(first.begin, last.end, kind));
         }
@@ -620,8 +617,22 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
                 false,
             );
         } else if dual_row {
-            check_span(&mut out, &group[0], &group[2], [v[0], v[2]], Some(v[1]), false);
-            check_span(&mut out, &group[3], &group[5], [v[3], v[5]], Some(v[4]), false);
+            check_span(
+                &mut out,
+                &group[0],
+                &group[2],
+                [v[0], v[2]],
+                Some(v[1]),
+                false,
+            );
+            check_span(
+                &mut out,
+                &group[3],
+                &group[5],
+                [v[3], v[5]],
+                Some(v[4]),
+                false,
+            );
         } else if dual_range {
             check_span(&mut out, &group[0], &group[1], [v[0], v[1]], None, true);
             check_span(&mut out, &group[2], &group[3], [v[2], v[3]], None, true);
@@ -744,10 +755,7 @@ fn page_declares_unit(text: &str, unit: &str) -> bool {
         if has_units_or_limits && aliases.iter().any(|alias| collapsed == alias) {
             return true;
         }
-        if !CONTEXT_WORDS
-            .iter()
-            .any(|kw| word_printed(collapsed, kw))
-        {
+        if !CONTEXT_WORDS.iter().any(|kw| word_printed(collapsed, kw)) {
             return false;
         }
         aliases.iter().any(|alias| {
@@ -828,9 +836,7 @@ fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool, page_declares_uni
         None => !hits.is_empty(),
         Some(_) => hits.iter().any(|h| {
             h.with_unit
-                || ((h.kind != MatchKind::Exact
-                    || h.reference_bracketed
-                    || page_declares_unit)
+                || ((h.kind != MatchKind::Exact || h.reference_bracketed || page_declares_unit)
                     && unit_on_page)
         }),
     }
@@ -1146,10 +1152,26 @@ mod unit_tests {
         let with_real_range = format!("{page}\nL 0.45 - 0.75");
         assert!(found_on_text(&with_real_range, 0.60, Some("mm")));
         // Incompatible electrical / imperial units are rejected for mm.
-        assert!(!found_on_text("ALL DIMENSIONS IN mm\nVIN 2.5 - 5.5 V", 3.3, Some("mm")));
-        assert!(!found_on_text("ALL DIMENSIONS IN mm\nPITCH 25 - 50 mil", 30.0, Some("mm")));
-        assert!(!found_on_text("ALL DIMENSIONS IN mm\nCAP 1 - 10 µF", 4.7, Some("mm")));
-        assert!(!found_on_text("ALL DIMENSIONS IN mm\nANGLE 0 - 8 deg", 3.0, Some("mm")));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN mm\nVIN 2.5 - 5.5 V",
+            3.3,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN mm\nPITCH 25 - 50 mil",
+            30.0,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN mm\nCAP 1 - 10 µF",
+            4.7,
+            Some("mm")
+        ));
+        assert!(!found_on_text(
+            "ALL DIMENSIONS IN mm\nANGLE 0 - 8 deg",
+            3.0,
+            Some("mm")
+        ));
     }
 
     #[test]
@@ -1245,7 +1267,11 @@ mod unit_tests {
             1.1,
             Some("mm")
         ));
-        assert!(!found_on_text("Output current 2 A typical", 2.0, Some("mm")));
+        assert!(!found_on_text(
+            "Output current 2 A typical",
+            2.0,
+            Some("mm")
+        ));
 
         // Bare numbers on prose pages without an explicit drawing-wide unit declaration stay refused.
         let prose_with_mm = "The device comes in a compact 3 mm x 3 mm package.\nPin 1 is VIN and section 1.3 describes startup.\n1.1";
@@ -1313,7 +1339,9 @@ mod unit_tests {
         let st_table = "Table 62. LQFP48 – Mechanical data\nSymbol\nmillimeters inches(14)\nMin Typ Max Min Typ Max\nA - - 1.60 - - 0.0630\nA1(12) 0.05 - 0.15 0.0020 - 0.0059\nA2 1.35 1.40 1.45 0.0531 0.0551 0.0571\nL 0.45 0.60 0.75 0.0177 0.0236 0.0295\nD1 7.00 BSC 0.2756 BSC";
         assert!(page_declares_unit(st_table, "mm"));
         assert!(page_has_linear_dimensions(st_table, "mm"));
-        for ok_val in [1.60, 0.05, 0.10, 0.15, 1.35, 1.40, 1.45, 0.45, 0.60, 0.75, 7.00] {
+        for ok_val in [
+            1.60, 0.05, 0.10, 0.15, 1.35, 1.40, 1.45, 0.45, 0.60, 0.75, 7.00,
+        ] {
             assert!(
                 found_on_text(st_table, ok_val, Some("mm")),
                 "ST dual-unit table should match {ok_val} mm"
@@ -1322,7 +1350,8 @@ mod unit_tests {
         assert!(!found_on_text(st_table, 4.99, Some("mm")));
 
         // Tolerance notation `0.75±0.05` / `4.00±0.05` and glued CAD multiplier `24X0.60` (2883 p. 24/25):
-        let awinic_p24 = "All Dimensions are in Millimeters\n0.75±0.05\n4.00±0.05\n2.70±0.05\n0.40±0.05";
+        let awinic_p24 =
+            "All Dimensions are in Millimeters\n0.75±0.05\n4.00±0.05\n2.70±0.05\n0.40±0.05";
         assert!(page_has_linear_dimensions(awinic_p24, "mm"));
         for ok_val in [0.70, 0.75, 0.80, 3.95, 4.00, 4.05] {
             assert!(
@@ -1338,6 +1367,10 @@ mod unit_tests {
         assert!(found_on_text(awinic_p25, 0.60, Some("mm")));
         assert!(found_on_text(awinic_p25, 0.25, Some("mm")));
         // Hex literals like `0x10` or part codes like `RGT0016C` must not match.
-        assert!(!found_on_text("All Dimensions are in Millimeters\n0x10 0x1.5 RGT0016C", 1.5, Some("mm")));
+        assert!(!found_on_text(
+            "All Dimensions are in Millimeters\n0x10 0x1.5 RGT0016C",
+            1.5,
+            Some("mm")
+        ));
     }
 }

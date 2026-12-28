@@ -253,9 +253,7 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
                 )));
             }
             if f.electrical_facts.len() > crate::functions::MAX_ELECTRICAL_FACTS
-                || f.electrical_facts
-                    .iter()
-                    .any(|fact| !fact.within_bounds())
+                || f.electrical_facts.iter().any(|fact| !fact.within_bounds())
             {
                 return Err(invalid(format!(
                     "row ‘{row}’ function ‘{}’ has invalid electrical_facts",
@@ -482,12 +480,7 @@ fn pinout_electrical(
         parts.push(title.to_owned());
     }
     let mut push_span = |s: &crate::functions::SourceSpan| {
-        if let Some(table) = s
-            .table
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(table) = s.table.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             parts.push(table.to_owned());
         }
         if let Some(page) = s.page {
@@ -496,11 +489,13 @@ fn pinout_electrical(
     };
     if let Some(elec_span) = f.electrical_source.as_ref() {
         push_span(elec_span);
-    } else if f
-        .electrical_facts
-        .iter()
-        .any(|fact| fact.page.is_some() || fact.location.as_deref().is_some_and(|l| !l.trim().is_empty()))
-    {
+    } else if f.electrical_facts.iter().any(|fact| {
+        fact.page.is_some()
+            || fact
+                .location
+                .as_deref()
+                .is_some_and(|l| !l.trim().is_empty())
+    }) {
         let mut seen_locs = BTreeSet::new();
         let mut seen_pages = BTreeSet::new();
         for fact in &f.electrical_facts {
@@ -2081,8 +2076,8 @@ mod typed_tests {
     /// (`deny_unknown_fields`) and stage `PinElectrical` citing page 27 rather
     /// than the pin table's page 11.
     #[test]
-    fn plugin_wire_electrical_fields_deserialize_strictly_and_stage_distinct_source()
-    -> Result<()> {
+    fn plugin_wire_electrical_fields_deserialize_strictly_and_stage_distinct_source() -> Result<()>
+    {
         let wire_json = r#"{
             "format": 1,
             "device": {

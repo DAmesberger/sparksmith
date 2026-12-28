@@ -3343,11 +3343,18 @@ impl App {
                                 path,
                                 record,
                             },
-                            Err(SyncError::Config(msg)) if board.is_some() || msg.contains("Multi-board") => {
+                            Err(SyncError::Config(msg))
+                                if board.is_some() || msg.contains("Multi-board") =>
+                            {
                                 HubJobDone::Failed(msg)
                             }
                             Err(_) => {
-                                match download_public_project(&registry_url, &project, revision, &dir) {
+                                match download_public_project(
+                                    &registry_url,
+                                    &project,
+                                    revision,
+                                    &dir,
+                                ) {
                                     Ok(dl) => HubJobDone::OpenedProject {
                                         label,
                                         path: dl.path,
@@ -3949,7 +3956,11 @@ impl App {
             if let Some(target_board) = pending.board.as_ref()
                 && self.project_workspace.active_board_id() != target_board.as_str()
             {
-                if self.project_workspace.boards.contains_key(target_board.as_str()) {
+                if self
+                    .project_workspace
+                    .boards
+                    .contains_key(target_board.as_str())
+                {
                     self.switch_board(target_board.as_str());
                     self.project_sync.last_observed_board_id =
                         self.project_workspace.active_board_id().to_owned();
@@ -4352,10 +4363,8 @@ impl App {
                                 {
                                     if pending.project == rec.project {
                                         pending.awaiting_path = Some(path.clone());
-                                        coop_room_note = Some(format!(
-                                            "joining Co-op Room {}",
-                                            pending.room_id
-                                        ));
+                                        coop_room_note =
+                                            Some(format!("joining Co-op Room {}", pending.room_id));
                                     } else {
                                         self.project_sync.pending_coop_room = None;
                                     }
@@ -4365,17 +4374,19 @@ impl App {
                             {
                                 self.project_sync.tab = SyncTab::CurrentProject;
                                 self.project_sync.open = true;
-                                self.project_sync.coop.error = Some(if self.is_canvas_review_signed_in() {
-                                    format!(
-                                        "You are viewing this public project as a guest. Ask the project owner to add you as a collaborator to join Co-op Room '{}'.",
-                                        pending.room_id
-                                    )
-                                } else {
-                                    format!(
-                                        "Sign in to Sparksmith Hub to join Co-op Room '{}'.",
-                                        pending.room_id
-                                    )
-                                });
+                                self.project_sync.coop.error = Some(
+                                    if self.is_canvas_review_signed_in() {
+                                        format!(
+                                            "You are viewing this public project as a guest. Ask the project owner to add you as a collaborator to join Co-op Room '{}'.",
+                                            pending.room_id
+                                        )
+                                    } else {
+                                        format!(
+                                            "Sign in to Sparksmith Hub to join Co-op Room '{}'.",
+                                            pending.room_id
+                                        )
+                                    },
+                                );
                             } else {
                                 self.project_sync.close();
                             }
@@ -5142,11 +5153,8 @@ impl App {
                 match CollabSessionHandle::connect(http, rec.project.clone(), board_slug, join_req)
                 {
                     Ok(handle) => {
-                        let invite_url = format_coop_invite_url(
-                            &rec.project,
-                            handle.room_id(),
-                            handle.board(),
-                        );
+                        let invite_url =
+                            format_coop_invite_url(&rec.project, handle.room_id(), handle.board());
                         let _ = tx.send(CoopConnectResult::Connected {
                             handle: Box::new(handle),
                             invite_url,
@@ -9846,11 +9854,7 @@ mod tests {
             AccountAiPreferences {
                 ai_mode: AiPrivacyMode::EuSovereign,
                 plan_locked_sovereign: false,
-                allowed_modes: vec![
-                    "eu-sovereign".into(),
-                    "eu-hybrid".into(),
-                    "frontier".into(),
-                ],
+                allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
             },
         ))?;
         ax.app.project_sync.program_job = Some(rx);
@@ -9915,8 +9919,13 @@ mod tests {
         let original_name = ax.app.engine.project().name.clone();
         let r2 = ax.app.engine.project().instances[1].id;
 
-        let (handle, ops_tx, _events_tx, out_rx) =
-            CollabSessionHandle::for_test("room-p0-1", "sess-alice", CollabRole::Owner, base_sha, 0);
+        let (handle, ops_tx, _events_tx, out_rx) = CollabSessionHandle::for_test(
+            "room-p0-1",
+            "sess-alice",
+            CollabRole::Owner,
+            base_sha,
+            0,
+        );
         ax.app
             .attach_test_coop_room(handle, pref, SyncBoardSlug::main(), base_sha);
         ax.settle();
@@ -10142,9 +10151,11 @@ mod tests {
         );
         assert!(ax.app.assistant.switch_thread(&b_main_id));
         assert!(
-            ax.app.assistant.history.iter().any(|m| m.content.iter().any(
+            ax.app.assistant.history.iter().any(|m| {
+                m.content.iter().any(
                 |p| matches!(p, Part::Text { text, .. } if text == "Project B main chat message")
-            )),
+            )
+            }),
             "B's main thread history must be intact"
         );
 
@@ -10178,11 +10189,7 @@ mod tests {
         let initial_prefs = ModelPrefs {
             ai_mode: ModelMode::Frontier,
             plan_locked_sovereign: false,
-            allowed_modes: vec![
-                "eu-sovereign".into(),
-                "eu-hybrid".into(),
-                "frontier".into(),
-            ],
+            allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
         };
         ax.app.settings_window.ai.set_test_account(
             "https://hub.sparksmith.test".into(),
@@ -10220,11 +10227,7 @@ mod tests {
             account_ai_prefs: Some(sparksmith_assist::hub_review::AccountAiPreferences {
                 ai_mode: AiPrivacyMode::Frontier,
                 plan_locked_sovereign: false,
-                allowed_modes: vec![
-                    "eu-sovereign".into(),
-                    "eu-hybrid".into(),
-                    "frontier".into(),
-                ],
+                allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
             }),
             project_ai_prefs: None,
         })?;
@@ -10261,10 +10264,7 @@ mod tests {
             Some(ModelMode::Frontier),
             "AUT-01-a: failed PUT must restore prior committed mode in Settings"
         );
-        assert_eq!(
-            ax.app.effective_ai_request_policy().0,
-            ModelMode::Frontier
-        );
+        assert_eq!(ax.app.effective_ai_request_policy().0, ModelMode::Frontier);
 
         // Render Settings › AI to verify the error is visible and mode rolled back.
         ax.app
@@ -10355,10 +10355,7 @@ mod tests {
         assert!(
             matches!(
                 ax.app.project_sync.coop.status,
-                LiveSessionStatus::Connected {
-                    pending_ops: 0,
-                    ..
-                }
+                LiveSessionStatus::Connected { pending_ops: 0, .. }
             ),
             "pending_ops must remain 0 after failed atomic batch, got {:?}",
             ax.app.project_sync.coop.status

@@ -1167,12 +1167,20 @@ fn c2_gerber_mask_layer_emits_smd_negative_expansion_and_explicit_mask_windows()
 
     let first_fp = project
         .instance(first.instance)
-        .and_then(|i| crate::instances::resolve(&project.library, i).ok()?.physical)
+        .and_then(|i| {
+            crate::instances::resolve(&project.library, i)
+                .ok()?
+                .physical
+        })
         .map(|p| p.footprint.id)
         .ok_or("first footprint id")?;
     let second_fp = project
         .instance(second.instance)
-        .and_then(|i| crate::instances::resolve(&project.library, i).ok()?.physical)
+        .and_then(|i| {
+            crate::instances::resolve(&project.library, i)
+                .ok()?
+                .physical
+        })
         .map(|p| p.footprint.id)
         .ok_or("second footprint id")?;
 
@@ -1212,13 +1220,25 @@ fn c2_gerber_mask_layer_emits_smd_negative_expansion_and_explicit_mask_windows()
 
     // SMD opening is 0.70 x 0.70 mm (±0.35 mm): inside (±0.30) is dark, copper rim (±0.42) is clear (covered by mask!).
     assert!(image.dark(smd), "SMD centre must be open");
-    assert!(image.dark([smd[0] + 0.30, smd[1]]), "inside 0.70 mm SMD opening must be open");
-    assert!(!image.dark([smd[0] + 0.42, smd[1]]), "outer copper rim of SMD pad must be covered by mask");
+    assert!(
+        image.dark([smd[0] + 0.30, smd[1]]),
+        "inside 0.70 mm SMD opening must be open"
+    );
+    assert!(
+        !image.dark([smd[0] + 0.42, smd[1]]),
+        "outer copper rim of SMD pad must be covered by mask"
+    );
 
     // Explicit mask window is 0.60 x 0.60 mm (±0.30 mm): ±0.26 mm (beyond 0.20 mm copper!) is open, ±0.35 mm is covered.
     assert!(image.dark(win), "window centre must be open");
-    assert!(image.dark([win[0] + 0.26, win[1]]), "0.60 mm explicit window beyond 0.40 mm land must be open");
-    assert!(!image.dark([win[0] + 0.35, win[1]]), "outside 0.60 mm explicit window must be covered");
+    assert!(
+        image.dark([win[0] + 0.26, win[1]]),
+        "0.60 mm explicit window beyond 0.40 mm land must be open"
+    );
+    assert!(
+        !image.dark([win[0] + 0.35, win[1]]),
+        "outside 0.60 mm explicit window must be covered"
+    );
     Ok(())
 }
 

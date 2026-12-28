@@ -508,13 +508,12 @@ fn build_label_candidates(
                 //   fall back to a compact downward tuck-under so GND never
                 //   hooks upward and stubs never intersect or overlap.
                 let is_ground = matches!(style, PowerStyle::Ground);
-                let straight_bias: i64 = if (!is_ground && prefer_tuck_supply)
-                    || (is_ground && prefer_tall_gnd_split)
-                {
-                    120
-                } else {
-                    0
-                };
+                let straight_bias: i64 =
+                    if (!is_ground && prefer_tuck_supply) || (is_ground && prefer_tall_gnd_split) {
+                        120
+                    } else {
+                        0
+                    };
 
                 // 1. Direct upright R0 at pin end when clear.
                 if start_offset <= 0.0 {
@@ -823,7 +822,9 @@ fn placed_labels(
                     to: w.to,
                     a: seg[0],
                     b: seg[1],
-                    bounds: Bounds::point(seg[0]).including(seg[1]).inflated(WIRE_MM / 2.0),
+                    bounds: Bounds::point(seg[0])
+                        .including(seg[1])
+                        .inflated(WIRE_MM / 2.0),
                 });
             }
         }

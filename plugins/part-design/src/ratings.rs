@@ -471,8 +471,7 @@ fn split_range_text(text: &str) -> Option<(&str, &str)> {
     }
     for sep in [" - ", " \u{2212} "] {
         if let Some((a, b)) = trimmed.split_once(sep) {
-            return (!a.trim().is_empty() && !b.trim().is_empty())
-                .then_some((a.trim(), b.trim()));
+            return (!a.trim().is_empty() && !b.trim().is_empty()).then_some((a.trim(), b.trim()));
         }
     }
     None
@@ -483,7 +482,10 @@ fn split_number_unit(text: &str) -> Option<(&str, &str)> {
     let trimmed = text.trim();
     let mut idx = 0;
     if let Some(first) = trimmed.chars().next()
-        && matches!(first, '+' | '-' | '\u{2212}' | '\u{2013}' | '\u{2012}' | '±')
+        && matches!(
+            first,
+            '+' | '-' | '\u{2212}' | '\u{2013}' | '\u{2012}' | '±'
+        )
     {
         idx += first.len_utf8();
     } else if trimmed.starts_with("+/-") {
@@ -526,7 +528,9 @@ fn matches_wildcard_family(token: &str, mpn: &str) -> bool {
     if clean.is_empty()
         || mpn.is_empty()
         || clean.len() > mpn.len()
-        || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return false;
     }
@@ -569,7 +573,9 @@ fn is_competing_wildcard_family(token: &str, mpn: &str) -> bool {
     if clean.is_empty()
         || mpn.is_empty()
         || clean.len() > mpn.len()
-        || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || matches_mpn(clean, mpn)
     {
         return false;
@@ -722,7 +728,10 @@ fn numeric_tokens(text: &str) -> Vec<String> {
             while i < bytes.len() {
                 if bytes[i].is_ascii_digit() {
                     i += 1;
-                } else if bytes[i] == b'.' && !saw_dot && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                } else if bytes[i] == b'.'
+                    && !saw_dot
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                {
                     saw_dot = true;
                     i += 1;
                 } else {
@@ -775,9 +784,8 @@ fn push_normalized_word(out: &mut String, word: &str) {
     while let Some(ch) = chars.next() {
         let is_unary_dash = matches!(ch, '\u{2212}' | '\u{2013}' | '\u{2012}')
             && chars.peek().is_some_and(char::is_ascii_digit)
-            && prev.is_none_or(|p| {
-                !p.is_alphanumeric() && !matches!(p, ')' | ']' | '}' | '%' | '°')
-            });
+            && prev
+                .is_none_or(|p| !p.is_alphanumeric() && !matches!(p, ')' | ']' | '}' | '%' | '°'));
         let normalized = if is_unary_dash { '-' } else { ch };
         out.push(normalized);
         prev = Some(ch);
@@ -986,8 +994,12 @@ enum VariantColumns {
         target: usize,
         shared_prefix_groups: usize,
     },
-    ConditionGroups { total: usize },
-    AmbiguousMultiVariant { total: usize },
+    ConditionGroups {
+        total: usize,
+    },
+    AmbiguousMultiVariant {
+        total: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1000,7 +1012,10 @@ struct ColumnLayout {
 fn is_variant_header_token(tok: &str) -> bool {
     let clean = tok.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
     if clean.len() < 4
-        || !clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !clean
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         || !clean.chars().any(|c| c.is_ascii_digit())
     {
         return false;
@@ -1052,9 +1067,7 @@ fn parse_header_variant_groups<'a>(tokens: &[&'a str]) -> (Vec<Vec<&'a str>>, Op
             if first_idx.is_none() {
                 first_idx = Some(i);
             }
-            if chain_next
-                && let Some(last) = groups.last_mut()
-            {
+            if chain_next && let Some(last) = groups.last_mut() {
                 last.push(clean);
             } else {
                 groups.push(vec![clean]);
@@ -1081,9 +1094,9 @@ fn has_leading_temp_condition(prefix: &[&str]) -> bool {
             return true;
         }
         if parse_bare_decimal(clean).is_some()
-            && prefix
-                .get(i + 1)
-                .is_some_and(|next| next.contains("°C") || next.contains("°c") || next.contains('℃'))
+            && prefix.get(i + 1).is_some_and(|next| {
+                next.contains("°C") || next.contains("°c") || next.contains('℃')
+            })
         {
             return true;
         }
@@ -1477,8 +1490,10 @@ fn token_is_condition_unit(tokens: &[&str], unit_idx: usize) -> bool {
         if is_condition_operator(p) || p.eq_ignore_ascii_case("at") {
             return true;
         }
-        if matches!(p, "to" | "TO" | "~" | "-" | "\u{2013}" | "\u{2014}" | "\u{2212}")
-            && scan >= 2
+        if matches!(
+            p,
+            "to" | "TO" | "~" | "-" | "\u{2013}" | "\u{2014}" | "\u{2212}"
+        ) && scan >= 2
             && parse_bare_decimal(tokens[scan - 2]).is_some()
         {
             scan -= 2;
@@ -1719,11 +1734,7 @@ fn detect_inline_variant_layout(tokens: &[&str], mpn: &str) -> Option<InlineVari
         let clean = raw.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
         if is_variant_header_token(clean) && matches_mpn(clean, mpn) {
             let pfx = leading_alpha_prefix(clean);
-            if !pfx.is_empty()
-                && !matched_prefixes
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(pfx))
-            {
+            if !pfx.is_empty() && !matched_prefixes.iter().any(|p| p.eq_ignore_ascii_case(pfx)) {
                 matched_prefixes.push(pfx);
             }
         }
@@ -1756,9 +1767,7 @@ fn detect_inline_variant_layout(tokens: &[&str], mpn: &str) -> Option<InlineVari
         if is_family_variant {
             let is_match = matches_mpn(clean, mpn);
             tok_indices.push(i);
-            if chain_next
-                && let Some(last) = groups.last_mut()
-            {
+            if chain_next && let Some(last) = groups.last_mut() {
                 last.end_tok = i;
                 last.matches_mpn |= is_match;
             } else {
@@ -2041,8 +2050,7 @@ fn partition_min_max(slice: &[Decimal]) -> Option<(Vec<Decimal>, Vec<Decimal>)> 
     let k = slice.len() / 2;
     let mins = &slice[0..k];
     let maxs = &slice[k..2 * k];
-    if let (Some(max_min), Some(min_max)) =
-        (mins.iter().copied().max(), maxs.iter().copied().min())
+    if let (Some(max_min), Some(min_max)) = (mins.iter().copied().max(), maxs.iter().copied().min())
         && max_min < min_max
     {
         return Some((mins.to_vec(), maxs.to_vec()));
@@ -2086,9 +2094,7 @@ fn conditions_mention_25c(conditions: &[String]) -> bool {
         let bytes = cc.as_bytes();
         for (i, _) in cc.match_indices("25") {
             let prev_ok = i == 0
-                || (!bytes[i - 1].is_ascii_digit()
-                    && bytes[i - 1] != b'-'
-                    && bytes[i - 1] != b'.');
+                || (!bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'-' && bytes[i - 1] != b'.');
             let rest = &cc[i + 2..];
             let next_ok = rest.starts_with("°c") || rest.starts_with('℃');
             if prev_ok && next_ok {
@@ -2477,7 +2483,10 @@ struct QuoteCtx<'a> {
 /// the last comma/semicolon/period when `quote_line` has no clause break before
 /// `quote` and the previous line does not end a completed sentence).
 fn preceding_clause_tokens(ctx: &QuoteCtx<'_>) -> Vec<String> {
-    let before_on_line = ctx.line.get(ctx.quote_line_offset..ctx.quote_start).unwrap_or("");
+    let before_on_line = ctx
+        .line
+        .get(ctx.quote_line_offset..ctx.quote_start)
+        .unwrap_or("");
     let mut tokens: Vec<String> = Vec::new();
     if before_on_line.contains([',', ';', '.']) {
         let tail = before_on_line
@@ -2485,7 +2494,11 @@ fn preceding_clause_tokens(ctx: &QuoteCtx<'_>) -> Vec<String> {
             .map_or(before_on_line, |(_, t)| t);
         tokens.extend(tail.split_whitespace().map(str::to_string));
     } else {
-        if let Some(prev_line) = ctx.quote_line.checked_sub(1).and_then(|i| ctx.page_lines.get(i)) {
+        if let Some(prev_line) = ctx
+            .quote_line
+            .checked_sub(1)
+            .and_then(|i| ctx.page_lines.get(i))
+        {
             let prev_raw = prev_line.trim();
             if !prev_raw.is_empty() && !prev_raw.ends_with(['.', ';', ':', '!', '?']) {
                 let prev_norm = normalize_evidence(prev_raw);
@@ -2515,7 +2528,10 @@ fn unqualified_grade_variant_ok(
     ctx: &QuoteCtx<'_>,
     mpn: &str,
 ) -> bool {
-    let quote_slice = ctx.line.get(ctx.quote_start..ctx.quote_end).unwrap_or(ctx.line);
+    let quote_slice = ctx
+        .line
+        .get(ctx.quote_start..ctx.quote_end)
+        .unwrap_or(ctx.line);
     if quote_slice.split_whitespace().any(|w| matches_mpn(w, mpn)) {
         return true;
     }
@@ -2854,14 +2870,7 @@ fn match_value_on_line(
         .filter(|&e| e <= quote_end)?;
         let after_low_unit = if !low_unit.is_empty() {
             find_bounded_token(
-                line,
-                low_unit,
-                after_low,
-                true,
-                None,
-                meaning,
-                norm_label,
-                conditions,
+                line, low_unit, after_low, true, None, meaning, norm_label, conditions,
             )
             .filter(|&e| e <= quote_end)?
         } else {
@@ -2891,14 +2900,7 @@ fn match_value_on_line(
         })
         .filter(|&e| e <= quote_end)?;
         let after_unit = find_bounded_token(
-            line,
-            unit,
-            after_high,
-            true,
-            None,
-            meaning,
-            norm_label,
-            conditions,
+            line, unit, after_high, true, None, meaning, norm_label, conditions,
         )
         .filter(|&e| e <= quote_end)
         .or_else(|| find_earlier_merged_unit(line, quote_start, after_high, quote_end, unit))?;
@@ -2923,14 +2925,7 @@ fn match_value_on_line(
     )
     .filter(|&e| e <= quote_end)?;
     let after_unit = find_bounded_token(
-        line,
-        unit,
-        after_num,
-        true,
-        None,
-        meaning,
-        norm_label,
-        conditions,
+        line, unit, after_num, true, None, meaning, norm_label, conditions,
     )
     .filter(|&e| e <= quote_end)
     .or_else(|| find_earlier_merged_unit(line, quote_start, after_num, quote_end, unit))?;
@@ -2963,7 +2958,10 @@ fn is_bare_number_token(word: &str) -> bool {
 fn is_short_cond_symbol(sym: &str) -> bool {
     let clean = sym.trim_matches(['(', ')', '[', ']', ',', ';', ':', '@']);
     (1..=12).contains(&clean.len())
-        && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && clean
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         && clean
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')' | '\''))
@@ -2973,9 +2971,9 @@ fn is_valid_inline_unit(unit: &str) -> bool {
     !unit.is_empty()
         && unit.chars().count() <= 8
         && !unit.chars().any(|c| c.is_ascii_digit())
-        && unit.chars().all(|c| {
-            c.is_alphabetic() || matches!(c, '°' | 'Ω' | 'µ' | 'μ' | '/' | '%' | '·')
-        })
+        && unit
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '°' | 'Ω' | 'µ' | 'μ' | '/' | '%' | '·'))
 }
 
 /// True if an inline `<SYM> = <NUM><UNIT>` fragment contradicts a declared
@@ -3182,164 +3180,162 @@ fn cite_check_normalized(
     let mut best_reason: &'static str = "quote not found on cited page";
     let mut best_rank: u8 = 0;
 
-    let mut eval_window = |buf: &WindowBuf,
-                           best_rank: &mut u8,
-                           best_reason: &mut &'static str|
-     -> WindowVerdict {
-        let mut note_fail = |rank: u8, reason: &'static str| {
-            if rank > *best_rank {
-                *best_rank = rank;
-                *best_reason = reason;
+    let mut eval_window =
+        |buf: &WindowBuf, best_rank: &mut u8, best_reason: &mut &'static str| -> WindowVerdict {
+            let mut note_fail = |rank: u8, reason: &'static str| {
+                if rank > *best_rank {
+                    *best_rank = rank;
+                    *best_reason = reason;
+                }
+            };
+            let line = buf.text.as_str();
+            let Some(quote_start) = line.find(&norm_quote) else {
+                return WindowVerdict::Continue;
+            };
+            let quote_end = quote_start + norm_quote.len();
+            // Reject alternative choice slashes ("3.3 V / 5 V"); compound units
+            // like "V/µs" have no spaces around '/'. Only permit spaced numeric
+            // slashes when claiming a continuous [min, max] range whose endpoints
+            // strictly enclose every slashed typical value (e.g. `1.62 1.8 / 3.3 3.63 V`).
+            if line.contains(" / ") && !slash_alternatives_within_range(&norm_value, line) {
+                note_fail(1, "ambiguous slash-separated alternatives on line");
+                return WindowVerdict::BreakRun;
             }
-        };
-        let line = buf.text.as_str();
-        let Some(quote_start) = line.find(&norm_quote) else {
-            return WindowVerdict::Continue;
-        };
-        let quote_end = quote_start + norm_quote.len();
-        // Reject alternative choice slashes ("3.3 V / 5 V"); compound units
-        // like "V/µs" have no spaces around '/'. Only permit spaced numeric
-        // slashes when claiming a continuous [min, max] range whose endpoints
-        // strictly enclose every slashed typical value (e.g. `1.62 1.8 / 3.3 3.63 V`).
-        if line.contains(" / ") && !slash_alternatives_within_range(&norm_value, line) {
-            note_fail(1, "ambiguous slash-separated alternatives on line");
-            return WindowVerdict::BreakRun;
-        }
-        let Some((val_start, val_end)) = match_value_on_line(
-            &norm_value,
-            &norm_quote,
-            line,
-            quote_start,
-            &row.meaning,
-            &norm_label,
-            &row.conditions,
-        ) else {
-            note_fail(2, "value or unit not matched inside quote");
-            return WindowVerdict::BreakRun;
-        };
-        let (quote_line_offset, quote_line) = buf
-            .line_starts
-            .iter()
-            .rev()
-            .find(|&&(offset, _)| offset <= quote_start)
-            .copied()
-            .unwrap_or((0, 0));
-        let layout = *layout_cache
-            .entry((page_num, quote_line))
-            .or_insert_with(|| detect_column_layout(page_lines, quote_line, mpn));
-        let quote_slice = &line[quote_start..quote_end];
-        let quote_tokens: Vec<&str> = quote_slice.split_whitespace().collect();
-        let inline_variants = detect_inline_variant_layout(&quote_tokens, mpn);
-        let col_ctx = ColumnCheckCtx {
-            quote_slice,
-            quote_start,
-            line_starts: &buf.line_starts,
-            layout,
-            conditions: &row.conditions,
-            inline_variants: inline_variants.as_ref(),
-        };
-        if !range_bounds_ok(&norm_value, &col_ctx)
-            || !single_value_column_ok(&norm_value, &row.meaning, resolved_kind, &col_ctx)
-        {
-            note_fail(3, "value does not match table column or variant");
-            return WindowVerdict::BreakRun;
-        }
-        let allowed_inline_variants: Vec<&str> = inline_variants
-            .as_ref()
-            .map(|iv| {
-                iv.tok_indices
-                    .iter()
-                    .filter_map(|&idx| quote_tokens.get(idx))
-                    .map(|t| t.trim_matches(['(', ')', ':', ',', ';', '[', ']']))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let quote_ctx = QuoteCtx {
-            line,
-            quote_line_offset,
-            quote_start,
-            quote_end,
-            page_lines,
-            quote_line,
-        };
-        if !unqualified_grade_variant_ok(row, &norm_value, &quote_ctx, mpn) {
-            note_fail(4, "unqualified temperature/grade variant without MPN match");
-            return WindowVerdict::Continue;
-        }
-        // Every declared condition must be supported by the source line.
-        if !compact_conds.is_empty() {
-            let compact_line = compact_condition(line);
-            if compact_conds
+            let Some((val_start, val_end)) = match_value_on_line(
+                &norm_value,
+                &norm_quote,
+                line,
+                quote_start,
+                &row.meaning,
+                &norm_label,
+                &row.conditions,
+            ) else {
+                note_fail(2, "value or unit not matched inside quote");
+                return WindowVerdict::BreakRun;
+            };
+            let (quote_line_offset, quote_line) = buf
+                .line_starts
                 .iter()
-                .any(|compact| !compact_line.contains(compact.as_str()))
+                .rev()
+                .find(|&&(offset, _)| offset <= quote_start)
+                .copied()
+                .unwrap_or((0, 0));
+            let layout = *layout_cache
+                .entry((page_num, quote_line))
+                .or_insert_with(|| detect_column_layout(page_lines, quote_line, mpn));
+            let quote_slice = &line[quote_start..quote_end];
+            let quote_tokens: Vec<&str> = quote_slice.split_whitespace().collect();
+            let inline_variants = detect_inline_variant_layout(&quote_tokens, mpn);
+            let col_ctx = ColumnCheckCtx {
+                quote_slice,
+                quote_start,
+                line_starts: &buf.line_starts,
+                layout,
+                conditions: &row.conditions,
+                inline_variants: inline_variants.as_ref(),
+            };
+            if !range_bounds_ok(&norm_value, &col_ctx)
+                || !single_value_column_ok(&norm_value, &row.meaning, resolved_kind, &col_ctx)
             {
-                note_fail(5, "declared condition not printed on source line");
+                note_fail(3, "value does not match table column or variant");
+                return WindowVerdict::BreakRun;
+            }
+            let allowed_inline_variants: Vec<&str> = inline_variants
+                .as_ref()
+                .map(|iv| {
+                    iv.tok_indices
+                        .iter()
+                        .filter_map(|&idx| quote_tokens.get(idx))
+                        .map(|t| t.trim_matches(['(', ')', ':', ',', ';', '[', ']']))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let quote_ctx = QuoteCtx {
+                line,
+                quote_line_offset,
+                quote_start,
+                quote_end,
+                page_lines,
+                quote_line,
+            };
+            if !unqualified_grade_variant_ok(row, &norm_value, &quote_ctx, mpn) {
+                note_fail(4, "unqualified temperature/grade variant without MPN match");
                 return WindowVerdict::Continue;
             }
-        }
-        // Check every word outside the matched value span:
-        // - Outside `row.quote`: only `mpn`, declared condition tokens, or split bus tokens
-        //   (`I\n2C` -> `I 2C`) may carry digits.
-        // - Inside `row.quote`: also allow matched value numbers, condition tokens, `mpn`,
-        //   bare numeric/percentage Min/Typ/Max table column siblings, footnote tokens, and
-        //   inline `<SYM> = <NUM><UNIT>` test-condition fragments.
-        let check_segment = |segment: &str, inside_quote: bool| -> bool {
-            let words: Vec<&str> = segment.split_whitespace().collect();
-            words.iter().enumerate().all(|(idx, &word)| {
-                if !word.chars().any(|c| c.is_ascii_digit()) {
-                    return true;
-                }
-                if matches_mpn(word, mpn) {
-                    return true;
-                }
-                if is_split_bus_token(&words, idx, &row.conditions) {
-                    return true;
-                }
-                let word_nums = numeric_tokens(word);
-                if !word_nums.is_empty()
-                    && word_nums
-                        .iter()
-                        .all(|n| cond_numbers.iter().any(|c| c == n))
+            // Every declared condition must be supported by the source line.
+            if !compact_conds.is_empty() {
+                let compact_line = compact_condition(line);
+                if compact_conds
+                    .iter()
+                    .any(|compact| !compact_line.contains(compact.as_str()))
                 {
-                    return true;
+                    note_fail(5, "declared condition not printed on source line");
+                    return WindowVerdict::Continue;
                 }
-                if inside_quote {
-                    let clean_word = word.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
-                    if allowed_inline_variants.contains(&clean_word) {
+            }
+            // Check every word outside the matched value span:
+            // - Outside `row.quote`: only `mpn`, declared condition tokens, or split bus tokens
+            //   (`I\n2C` -> `I 2C`) may carry digits.
+            // - Inside `row.quote`: also allow matched value numbers, condition tokens, `mpn`,
+            //   bare numeric/percentage Min/Typ/Max table column siblings, footnote tokens, and
+            //   inline `<SYM> = <NUM><UNIT>` test-condition fragments.
+            let check_segment = |segment: &str, inside_quote: bool| -> bool {
+                let words: Vec<&str> = segment.split_whitespace().collect();
+                words.iter().enumerate().all(|(idx, &word)| {
+                    if !word.chars().any(|c| c.is_ascii_digit()) {
                         return true;
                     }
+                    if matches_mpn(word, mpn) {
+                        return true;
+                    }
+                    if is_split_bus_token(&words, idx, &row.conditions) {
+                        return true;
+                    }
+                    let word_nums = numeric_tokens(word);
                     if !word_nums.is_empty()
                         && word_nums
                             .iter()
-                            .all(|n| value_numbers.iter().any(|v| v == n))
+                            .all(|n| cond_numbers.iter().any(|c| c == n))
                     {
                         return true;
                     }
-                    if is_bare_number_token(word) || is_paren_footnote_token(word) {
-                        return true;
+                    if inside_quote {
+                        let clean_word = word.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+                        if allowed_inline_variants.contains(&clean_word) {
+                            return true;
+                        }
+                        if !word_nums.is_empty()
+                            && word_nums
+                                .iter()
+                                .all(|n| value_numbers.iter().any(|v| v == n))
+                        {
+                            return true;
+                        }
+                        if is_bare_number_token(word) || is_paren_footnote_token(word) {
+                            return true;
+                        }
+                        if is_inline_quote_condition_word(&words, idx, &row.conditions) {
+                            return true;
+                        }
                     }
-                    if is_inline_quote_condition_word(&words, idx, &row.conditions) {
-                        return true;
-                    }
-                }
-                false
-            })
-        };
-        let before_quote = &line[..quote_start];
-        let after_quote = &line[quote_end..];
-        let quote_before_val = &line[quote_start..val_start];
-        let quote_after_val = &line[val_end..quote_end];
+                    false
+                })
+            };
+            let before_quote = &line[..quote_start];
+            let after_quote = &line[quote_end..];
+            let quote_before_val = &line[quote_start..val_start];
+            let quote_after_val = &line[val_end..quote_end];
 
-        if check_segment(before_quote, false)
-            && check_segment(after_quote, false)
-            && check_segment(quote_before_val, true)
-            && check_segment(quote_after_val, true)
-        {
-            return WindowVerdict::Pass;
-        }
-        note_fail(6, "unmatched numeric or variant token on line");
-        WindowVerdict::BreakRun
-    };
+            if check_segment(before_quote, false)
+                && check_segment(after_quote, false)
+                && check_segment(quote_before_val, true)
+                && check_segment(quote_after_val, true)
+            {
+                return WindowVerdict::Pass;
+            }
+            note_fail(6, "unmatched numeric or variant token on line");
+            WindowVerdict::BreakRun
+        };
 
     let mut buf = WindowBuf {
         text: String::with_capacity(MAX_WINDOW_CHARS + 64),
@@ -3448,10 +3444,10 @@ fn cite_check_normalized(
 /// or `row.quote`.
 fn extract_rail_or_scope_qualifier(row: &Rating) -> Option<String> {
     const RAIL_NAMES: &[&str] = &[
-        "vddio2", "vddio", "vddusb", "vddcore", "vdd_core", "vdda", "vddd", "vddp", "vddh",
-        "vddl", "vddq", "vdds", "vdd1", "vdd2", "vdd", "vbat", "vbb", "vcca", "vccb", "vccio",
-        "vcc1", "vcc2", "vcc", "avdd", "dvdd", "pvdd", "iovdd", "ovdd", "cvdd", "svdd", "lvdd",
-        "hvdd", "vref+", "vref", "vmot", "vm", "vbus", "vreg_vin", "vin", "vs",
+        "vddio2", "vddio", "vddusb", "vddcore", "vdd_core", "vdda", "vddd", "vddp", "vddh", "vddl",
+        "vddq", "vdds", "vdd1", "vdd2", "vdd", "vbat", "vbb", "vcca", "vccb", "vccio", "vcc1",
+        "vcc2", "vcc", "avdd", "dvdd", "pvdd", "iovdd", "ovdd", "cvdd", "svdd", "lvdd", "hvdd",
+        "vref+", "vref", "vmot", "vm", "vbus", "vreg_vin", "vin", "vs",
     ];
     for text in [row.label.as_str(), row.quote.as_str()] {
         for raw_tok in text.split(|c: char| {
@@ -3683,7 +3679,10 @@ pub fn replied(
             let why = if rejected.is_empty() {
                 "All ratings were refused by the engine.".to_string()
             } else {
-                format!("All ratings were refused by the engine: {}.", rejected.join("; "))
+                format!(
+                    "All ratings were refused by the engine: {}.",
+                    rejected.join("; ")
+                )
             };
             return omit(state, &why);
         }
@@ -3855,14 +3854,7 @@ pub fn replied(
 mod tests {
     use super::*;
 
-    fn row(
-        field: &str,
-        meaning: &str,
-        value: &str,
-        label: &str,
-        page: u32,
-        quote: &str,
-    ) -> Rating {
+    fn row(field: &str, meaning: &str, value: &str, label: &str, page: u32, quote: &str) -> Rating {
         Rating {
             field: field.into(),
             meaning: meaning.into(),
@@ -4179,12 +4171,17 @@ mod tests {
         else {
             return Err(format!("expected dry_run draft_part, got {reqs:?}"));
         };
-        assert!(params.contains("133 MHz") && params.contains("104 MHz"), "{params}");
+        assert!(
+            params.contains("133 MHz") && params.contains("104 MHz"),
+            "{params}"
+        );
         assert!(
             !state
                 .review_notes
                 .iter()
-                .any(|n| n.code == "ratings.omitted" || n.code == "ratings.incomplete" || n.code == "ratings.conflict"),
+                .any(|n| n.code == "ratings.omitted"
+                    || n.code == "ratings.incomplete"
+                    || n.code == "ratings.conflict"),
             "{:?}",
             state.review_notes
         );
@@ -4254,12 +4251,18 @@ mod tests {
         assert_eq!(entry, "library.draft_part");
         assert!(params.contains(r#""ratings":[]"#), "{params}");
         assert!(
-            state.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.conflict"),
             "expected ratings.conflict flag: {:?}",
             state.review_notes
         );
         assert!(
-            state.review_notes.iter().any(|n| n.code == "ratings.omitted"),
+            state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.omitted"),
             "expected ratings.omitted flag: {:?}",
             state.review_notes
         );
@@ -4615,8 +4618,7 @@ V";
         }
 
         // Standard single-row Min / Typ / Max rejects Min and Max as nominal.
-        let single_row_page =
-            "Parameter Conditions Min Typ Max Units\nOutput Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V";
+        let single_row_page = "Parameter Conditions Min Typ Max Units\nOutput Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V";
         for (val, expected) in [("3.3 V", true), ("3.234 V", false), ("3.366 V", false)] {
             let mut r = row(
                 "Output voltage",
@@ -4668,8 +4670,7 @@ V";
         }
 
         // Minimum rating & maximum limit column alignment on 3-column Min / Typ / Max rows.
-        let limit_page =
-            "Parameter Min Typ Max Units\nCurrent limit 900 1100 1500 mA\nDropout voltage 0.8 1.1 1.3 V";
+        let limit_page = "Parameter Min Typ Max Units\nCurrent limit 900 1100 1500 mA\nDropout voltage 0.8 1.1 1.3 V";
         let mut clim = row(
             "Current limit",
             "minimum_rating",
@@ -4811,11 +4812,17 @@ Output Voltage 2.5 3.3 3.6 4.5 5.0 5.5 V";
             );
         }
 
-        let ap_page =
-            "Parameter Conditions Min Typ Max Units\nVOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V";
+        let ap_page = "Parameter Conditions Min Typ Max Units\nVOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V";
         let ap_quote =
             "VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V";
-        let mut ap_ok = row("Output voltage", "exact_nominal", "3.3 V", "Output Voltage", 8, ap_quote);
+        let mut ap_ok = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3 V",
+            "Output Voltage",
+            8,
+            ap_quote,
+        );
         ap_ok.kind = "nominal".into();
         ap_ok.conditions = vec!["VIN = 4.3V".into(), "1mA ≤ IOUT ≤ 30mA".into()];
         assert!(cited(&ap_ok, ap_page, "AP2112K-3.3TRG1"));
@@ -4950,11 +4957,30 @@ Operating Conditions
         assert!(cited(&esp_p2_vcc, esp_p2, "ESP32-S3-WROOM-1-N16R8"));
 
         for (label, quote, val) in [
-            ("105 °C version", "105 °C version: –40 ~ 105 °C", "-40 to 105 °C"),
-            ("85 °C version", "85 °C version: –40 ~ 85 °C", "-40 to 85 °C"),
-            ("65 °C version", "65 °C version: –40 ~ 65 °C", "-40 to 65 °C"),
+            (
+                "105 °C version",
+                "105 °C version: –40 ~ 105 °C",
+                "-40 to 105 °C",
+            ),
+            (
+                "85 °C version",
+                "85 °C version: –40 ~ 85 °C",
+                "-40 to 85 °C",
+            ),
+            (
+                "65 °C version",
+                "65 °C version: –40 ~ 65 °C",
+                "-40 to 65 °C",
+            ),
         ] {
-            let mut grade = row("Operating temperature", "minimum_rating", val, label, 2, quote);
+            let mut grade = row(
+                "Operating temperature",
+                "minimum_rating",
+                val,
+                label,
+                2,
+                quote,
+            );
             grade.kind = "operating_range".into();
             assert!(
                 !cited(&grade, esp_p2, "ESP32-S3-WROOM-1-N16R8"),
@@ -5070,13 +5096,18 @@ Operating Industrial Plus –40 +105 °C";
             return Err(format!("expected dry_run draft_part, got {reqs:?}"));
         };
         assert_eq!(entry, "library.draft_part");
-        assert!(params.contains("600mA") && params.contains("3.3 V"), "{params}");
+        assert!(
+            params.contains("600mA") && params.contains("3.3 V"),
+            "{params}"
+        );
         assert!(
             !params.contains("\\n") && !params.contains("\\r") && !params.contains("\\t"),
             "draft_part params must contain zero control escapes: {params}"
         );
         assert!(
-            params.contains("VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V"),
+            params.contains(
+                "VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V"
+            ),
             "{params}"
         );
         assert!(
@@ -5158,7 +5189,10 @@ Operating Industrial Plus –40 +105 °C";
             return Err(format!("expected dry_run draft_part, got {reqs:?}"));
         };
         assert_eq!(entry, "library.draft_part");
-        assert!(params.contains("330 µA") && params.contains("420 µA"), "{params}");
+        assert!(
+            params.contains("330 µA") && params.contains("420 µA"),
+            "{params}"
+        );
         assert!(params.contains(r#""meaning":"typical""#), "{params}");
         assert!(params.contains(r#""meaning":"maximum_limit""#), "{params}");
         assert!(
@@ -5170,7 +5204,10 @@ Operating Industrial Plus –40 +105 °C";
             "expected description in draft_part params: {params}"
         );
         assert!(
-            !state.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            !state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.conflict"),
             "distinct meanings must not trigger ratings.conflict: {:?}",
             state.review_notes
         );
@@ -5217,7 +5254,10 @@ Operating Industrial Plus –40 +105 °C";
             ),
         )?;
         assert!(
-            st_bad.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            st_bad
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.conflict"),
             "same-meaning conflicting ratings must trigger ratings.conflict: {:?}",
             st_bad.review_notes
         );
@@ -5313,7 +5353,9 @@ Operating Industrial Plus –40 +105 °C";
             },
         )?;
         let [Request::Data { id, .. }] = reqs.as_slice() else {
-            return Err(format!("expected ratings-cite for mapped Unicode, got {reqs:?}"));
+            return Err(format!(
+                "expected ratings-cite for mapped Unicode, got {reqs:?}"
+            ));
         };
         let (st_ok, reqs) = step(
             Some(st_ok),
@@ -5390,9 +5432,16 @@ Operating Industrial Plus –40 +105 °C";
         };
         let (st, reqs) = step(
             Some(st),
-            reply(*id, r#"{"/text":"=== page 2 ===\nOutput Current 250 mA\nIQ 5 uA"}"#),
+            reply(
+                *id,
+                r#"{"/text":"=== page 2 ===\nOutput Current 250 mA\nIQ 5 uA"}"#,
+            ),
         )?;
-        assert_eq!(st.ratings.rows.len(), 1, "only the valid rating should remain");
+        assert_eq!(
+            st.ratings.rows.len(),
+            1,
+            "only the valid rating should remain"
+        );
         assert_eq!(st.ratings.rows[0].field, "Output current");
         assert!(
             matches!(reqs.as_slice(), [Request::Call { entry, dry_run: true, .. }] if entry == "library.draft_part"),
@@ -5591,13 +5640,33 @@ VBAT Backup operating voltage - 1.65 - 3.6 V";
             "distinct rails (VDD vs VBAT) and scopes (per I/O pin vs total) must not conflict: {:?}",
             st.review_notes
         );
-        assert_eq!(st.ratings.rows.len(), 4, "all 4 distinct scoped ratings must be kept");
-        let [Request::Call { params, dry_run: true, .. }] = reqs.as_slice() else {
+        assert_eq!(
+            st.ratings.rows.len(),
+            4,
+            "all 4 distinct scoped ratings must be kept"
+        );
+        let [
+            Request::Call {
+                params,
+                dry_run: true,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
             return Err(format!("expected dry_run draft_part, got {reqs:?}"));
         };
-        assert!(params.contains("1.8–3.6 V") && params.contains("1.65–3.6 V"), "{params}");
-        assert!(params.contains("25 mA") && params.contains("150 mA"), "{params}");
-        assert!(params.contains(r#""VDD""#) && params.contains(r#""VBAT""#), "{params}");
+        assert!(
+            params.contains("1.8–3.6 V") && params.contains("1.65–3.6 V"),
+            "{params}"
+        );
+        assert!(
+            params.contains("25 mA") && params.contains("150 mA"),
+            "{params}"
+        );
+        assert!(
+            params.contains(r#""VDD""#) && params.contains(r#""VBAT""#),
+            "{params}"
+        );
         // Dropped rating must be named with field, value, and reason in ratings.incomplete!
         let incomplete = st
             .review_notes
@@ -5811,7 +5880,14 @@ VBAT Backup operating voltage - 1.65 - 3.6 V";
         r_bad.kind = "nominal".into();
         st.ratings.rows = vec![r_bad.clone(), r_good.clone()];
         let check_reqs = ask(&mut st, "ratings-check", Phase::PartDraft);
-        let [Request::Call { id: batch_id, dry_run: true, .. }] = check_reqs.as_slice() else {
+        let [
+            Request::Call {
+                id: batch_id,
+                dry_run: true,
+                ..
+            },
+        ] = check_reqs.as_slice()
+        else {
             return Err(format!("expected batch ratings-check: {check_reqs:?}"));
         };
 
@@ -5833,7 +5909,15 @@ VBAT Backup operating voltage - 1.65 - 3.6 V";
         assert!(st.ratings.probing);
         assert_eq!(st.ratings.rows.len(), 1);
         assert_eq!(st.ratings.rows[0].value, "12 Vdc");
-        let [Request::Call { id: p1_id, params: p1_params, dry_run: true, .. }] = probe1_reqs.as_slice() else {
+        let [
+            Request::Call {
+                id: p1_id,
+                params: p1_params,
+                dry_run: true,
+                ..
+            },
+        ] = probe1_reqs.as_slice()
+        else {
             return Err(format!("expected probe 1 ratings-check: {probe1_reqs:?}"));
         };
         assert!(p1_params.contains("12 Vdc") && !p1_params.contains("-40 to +70"));
@@ -5856,7 +5940,15 @@ VBAT Backup operating voltage - 1.65 - 3.6 V";
         assert!(st.ratings.probing);
         assert_eq!(st.ratings.rows.len(), 1);
         assert_eq!(st.ratings.rows[0].value, "-40 to +70 °C");
-        let [Request::Call { id: p2_id, params: p2_params, dry_run: true, .. }] = probe2_reqs.as_slice() else {
+        let [
+            Request::Call {
+                id: p2_id,
+                params: p2_params,
+                dry_run: true,
+                ..
+            },
+        ] = probe2_reqs.as_slice()
+        else {
             return Err(format!("expected probe 2 ratings-check: {probe2_reqs:?}"));
         };
         assert!(p2_params.contains("-40 to +70") && !p2_params.contains("12 Vdc"));
@@ -6049,9 +6141,15 @@ The TL43xxQ devices are characterized for operation from –40°C to 125°C.";
     -> Result<(), String> {
         // 1. MCP7383X-2 vs MCP73831T-2ACI/OT (0126, 0943, 1432, 2057) + strict negative controls.
         assert!(matches_mpn("MCP7383X-2", "MCP73831T-2ACI/OT"));
-        assert!(!is_competing_wildcard_family("MCP7383X-2", "MCP73831T-2ACI/OT"));
+        assert!(!is_competing_wildcard_family(
+            "MCP7383X-2",
+            "MCP73831T-2ACI/OT"
+        ));
         assert!(!matches_mpn("MCP7383X-3", "MCP73831T-2ACI/OT"));
-        assert!(is_competing_wildcard_family("MCP7383X-3", "MCP73831T-2ACI/OT"));
+        assert!(is_competing_wildcard_family(
+            "MCP7383X-3",
+            "MCP73831T-2ACI/OT"
+        ));
         assert!(!matches_mpn("MCP7383X-4", "MCP73831T-2ACI/OT"));
         assert!(!matches_mpn("MCP7383X-2", "MCP73831T-20ACI/OT"));
         assert!(!matches_mpn("TL43xxC", "TL431BIDBZR"));
@@ -6263,10 +6361,16 @@ Forward Voltage VF 0.7 1 V";
                 "Quiescent Current IQ 18 25 mA",
             ),
         ];
-        let view = json(&alloc::collections::BTreeMap::from([("/text", big_page.as_str())]));
+        let view = json(&alloc::collections::BTreeMap::from([(
+            "/text",
+            big_page.as_str(),
+        )]));
         let reqs = replied(&mut st, "ratings-cite", "blob:big".into(), &view, None);
         assert_eq!(st.ratings.rows.len(), 2);
-        assert!(reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.draft_part")));
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.draft_part"))
+        );
         Ok(())
     }
 
@@ -6355,7 +6459,8 @@ at 4.5 V, then with the parallel inputs grounded.";
         );
         assert!(!cited(&r_0009_bad, page_0009, "PART0009"));
 
-        let page_0680 = "Parameter Symbol Min Typ Max Unit\nGate Threshold Voltage VGS(th) 0.45 0.7 1.0 V";
+        let page_0680 =
+            "Parameter Symbol Min Typ Max Unit\nGate Threshold Voltage VGS(th) 0.45 0.7 1.0 V";
         let r_0680_bad = row(
             "Gate threshold voltage (VGS(th))",
             "maximum_limit",
@@ -6826,8 +6931,18 @@ ICC VI = VCC or 0, IO = 0 6 V 8 160 80 µA";
             conditions: &cond_25c,
             inline_variants: None,
         };
-        assert!(single_value_column_ok("8 µA", "maximum_limit", "limit", &ctx_25c));
-        assert!(!single_value_column_ok("160 µA", "maximum_limit", "limit", &ctx_25c));
+        assert!(single_value_column_ok(
+            "8 µA",
+            "maximum_limit",
+            "limit",
+            &ctx_25c
+        ));
+        assert!(!single_value_column_ok(
+            "160 µA",
+            "maximum_limit",
+            "limit",
+            &ctx_25c
+        ));
 
         // Uneven 4-entry row `[typ, max, sn54, sn74]` under `TA = 25°C | SN54HC688 | SN74HC688`.
         let page_1323_uneven = "\

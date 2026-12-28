@@ -1219,10 +1219,7 @@ mod tests {
     /// Helper: clone an existing instance's package/footprint/binding into a
     /// distinct 18 × 25.5 mm RF-module definition carrying a 6 mm AllCopper `+Y`
     /// antenna keepout, and rebind `inst_id` to it so other instances stay non-RF.
-    fn make_instance_rf_module(
-        proj: &mut crate::model::Project,
-        inst_id: Id,
-    ) -> crate::Result<()> {
+    fn make_instance_rf_module(proj: &mut crate::model::Project, inst_id: Id) -> crate::Result<()> {
         use crate::library::FootprintKeepout;
 
         let inst_idx = proj

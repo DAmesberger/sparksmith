@@ -20,11 +20,11 @@ use crate::geometry::{
 };
 use crate::ids::Id;
 use crate::instances;
-use crate::layout::board_edge::{BoardEdges, EdgeVerdict};
-use crate::layout::limits::{BoardRules, mm};
 use crate::layout::antenna::{
     self, AntennaZone, SOLVER_FLUSH_GAP_MM, antenna_edge_gap_mm, footprint_antenna_zone,
 };
+use crate::layout::board_edge::{BoardEdges, EdgeVerdict};
+use crate::layout::limits::{BoardRules, mm};
 use crate::layout::{CopperRing, LayoutCommand, board_placeable, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadSide};
@@ -1983,13 +1983,8 @@ impl PlacedObstacles {
                 // areas so a module's own antenna keepout zone never shoves it off the
                 // board edge while all non-RF parts remain strictly excluded.
                 for inst in &project.instances {
-                    if antenna::is_antenna_keep_clear_area(
-                        project,
-                        board,
-                        area,
-                        &outer_mm,
-                        inst.id,
-                    ) {
+                    if antenna::is_antenna_keep_clear_area(project, board, area, &outer_mm, inst.id)
+                    {
                         exempt_instances.insert(inst.id);
                     }
                 }
@@ -3076,7 +3071,9 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         .collect();
     let mut ordered_targets: Vec<Id> = target_ids.iter().copied().collect();
     ordered_targets.sort_by_key(|&id| {
-        let is_antenna_module = footprints.get(&id).is_some_and(|fp| fp.antenna_zone.is_some());
+        let is_antenna_module = footprints
+            .get(&id)
+            .is_some_and(|fp| fp.antenna_zone.is_some());
         let tier = if intents.has_fixed_edge(id) {
             0_u8
         } else if intents.has_any_edge(id) || is_antenna_module {
@@ -3728,8 +3725,7 @@ fn score_candidate(
     //     an outer board edge pointing outward).
     let antenna_recess_um = if let Some(zone) = &ctx.fp.antenna_zone
         && !ctx.intents.has_fixed_edge(ctx.instance)
-        && let Some(gap) =
-            antenna_edge_gap_mm(ctx.board_outer_ring, zone, pos_mm, rot, ctx.side)
+        && let Some(gap) = antenna_edge_gap_mm(ctx.board_outer_ring, zone, pos_mm, rot, ctx.side)
         && gap > SOLVER_FLUSH_GAP_MM
     {
         ((gap - SOLVER_FLUSH_GAP_MM) * 1000.0).round() as i64

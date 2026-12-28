@@ -751,13 +751,12 @@ mod tests {
                             .map_err(|e| e.to_string())?;
                     }
                     3 => {
-                        let err_body = serde_json::to_vec(
-                            &sparksmith_hub_contract::status::ErrorBody::new(
+                        let err_body =
+                            serde_json::to_vec(&sparksmith_hub_contract::status::ErrorBody::new(
                                 codes::ORG_FILES_CONFLICT,
                                 "expected rev 0 does not match latest rev 1",
-                            ),
-                        )
-                        .map_err(|e| e.to_string())?;
+                            ))
+                            .map_err(|e| e.to_string())?;
                         write_http_response(
                             &mut stream,
                             "409 Conflict",
@@ -826,10 +825,8 @@ mod tests {
             Ok(())
         });
 
-        let client = OrgFilesClient::new(
-            &base_url,
-            Secret::new("test-token").ok_or("test token")?,
-        )?;
+        let client =
+            OrgFilesClient::new(&base_url, Secret::new("test-token").ok_or("test token")?)?;
 
         // Step 0: list 200
         let listed = client.list_files(&org, None)?;
@@ -860,7 +857,10 @@ mod tests {
             None,
         );
         let err = conflict.err().ok_or("expected CAS 409 error")?;
-        assert!(err.is_org_files_conflict(), "expected conflict, got {err:?}");
+        assert!(
+            err.is_org_files_conflict(),
+            "expected conflict, got {err:?}"
+        );
 
         // Step 4: download verified
         let downloaded = client.download_file_verified(&org, &rel, Some(1), pdf_hash)?;
@@ -1028,7 +1028,10 @@ mod tests {
         //    and rejects tampered server bytes fail-closed!
         fs::write(&local_path, b"corrupted-local")?;
         let tampered = cache.materialize_file(&client, &org, &entry);
-        assert!(tampered.is_err(), "tampered download must fail SHA-256 check");
+        assert!(
+            tampered.is_err(),
+            "tampered download must fail SHA-256 check"
+        );
         assert_eq!(download_hits.load(Ordering::SeqCst), 2);
 
         // 7. Path traversal entries are strictly refused before touching disk.

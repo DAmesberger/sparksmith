@@ -307,9 +307,9 @@ impl RotationBackend for HubKeychainRotationBackend {
                 })
                 .map_err(|e| match e {
                     SyncError::NotSignedIn(msg) => RotationError::NotSignedIn(msg),
-                    other => RotationError::Hub(format!(
-                        "Could not list Hub account projects: {other}"
-                    )),
+                    other => {
+                        RotationError::Hub(format!("Could not list Hub account projects: {other}"))
+                    }
                 })?;
             let fetched = page.rows.len();
             for row in page.rows {
@@ -366,15 +366,19 @@ impl RotationBackend for HubKeychainRotationBackend {
         &self,
         keys: &HubAccountE2eeKeys,
     ) -> Result<HubAccountE2eeKeys, RotationError> {
-        self.e2ee_client.put_account_keys(keys).map_err(|e| match e {
-            HubError::NotSignedIn(msg) => RotationError::NotSignedIn(msg),
-            HubError::Api {
-                status: 409,
-                message,
-                ..
-            } => RotationError::AccountKeyConflict(message),
-            other => RotationError::Hub(format!("Could not update Hub account E2EE keys: {other}")),
-        })
+        self.e2ee_client
+            .put_account_keys(keys)
+            .map_err(|e| match e {
+                HubError::NotSignedIn(msg) => RotationError::NotSignedIn(msg),
+                HubError::Api {
+                    status: 409,
+                    message,
+                    ..
+                } => RotationError::AccountKeyConflict(message),
+                other => {
+                    RotationError::Hub(format!("Could not update Hub account E2EE keys: {other}"))
+                }
+            })
     }
 
     fn activate_staged_keypair(
@@ -391,8 +395,7 @@ impl RotationBackend for HubKeychainRotationBackend {
 pub(crate) fn run_safe_e2ee_key_rotation(
     registry_url: &str,
 ) -> Result<RotationOutcome, RotationError> {
-    let keyring =
-        load_keyring(registry_url).map_err(|e| RotationError::Keychain(e.to_string()))?;
+    let keyring = load_keyring(registry_url).map_err(|e| RotationError::Keychain(e.to_string()))?;
     if keyring.active().is_none() {
         return Err(RotationError::NoActiveKeypair);
     }
@@ -770,11 +773,7 @@ mod tests {
             project: &SyncProjectRef,
         ) -> Result<Option<HubWrappedDekList>, ProjectDekError> {
             let id = project_aad_id(project);
-            Ok(self
-                .projects
-                .borrow()
-                .get(&id)
-                .and_then(|p| p.deks.clone()))
+            Ok(self.projects.borrow().get(&id).and_then(|p| p.deks.clone()))
         }
 
         fn get_project_policy_epoch(
@@ -998,7 +997,10 @@ mod tests {
         let calls = backend.put_account_keys_calls.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].expected_updated_at, Some(1_770_000_500));
-        assert_eq!(calls[0].x25519_pub_b64, outcome.exported_recovery.public_key_b64);
+        assert_eq!(
+            calls[0].x25519_pub_b64,
+            outcome.exported_recovery.public_key_b64
+        );
 
         // Verify new active keypair alone decrypts BOTH epochs of acme/flight-ctrl,
         // and collaborator + org escrow entries are still intact.
@@ -1218,8 +1220,8 @@ mod tests {
             load_active_recovery_key_for_display_with("https://hub.sparksmith.io", |_| Ok(None));
         assert!(missing.is_err());
 
-        let preserved = preserve_first_push_recovery_on_error(Some(modal))
-            .ok_or("expected preserved modal")?;
+        let preserved =
+            preserve_first_push_recovery_on_error(Some(modal)).ok_or("expected preserved modal")?;
         assert_eq!(preserved.fingerprint, expected_fp);
         assert!(
             preserved

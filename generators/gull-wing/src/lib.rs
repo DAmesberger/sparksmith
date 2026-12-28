@@ -217,14 +217,12 @@ fn description_with(presets: Vec<Preset>) -> Description {
     );
     let mut land_inner_span =
         length("land_inner_span", "Land inner span", 0, 0, "lands").advanced();
-    land_inner_span.help = Some(
-        "Explicit inner-to-inner land extent between opposite rows; 0 when not given.".into(),
-    );
+    land_inner_span.help =
+        Some("Explicit inner-to-inner land extent between opposite rows; 0 when not given.".into());
     let mut land_outer_span =
         length("land_outer_span", "Land outer span", 0, 0, "lands").advanced();
-    land_outer_span.help = Some(
-        "Explicit outer-to-outer land extent between opposite rows; 0 when not given.".into(),
-    );
+    land_outer_span.help =
+        Some("Explicit outer-to-outer land extent between opposite rows; 0 when not given.".into());
     let mut body_length_max =
         length("body_length_max", "Maximum body length (x)", 0, 0, "body").advanced();
     body_length_max.help = Some(
@@ -296,8 +294,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         "Exposed thermal pad PCB land length along x (e.g. HTSSOP PowerPAD); 0 for no exposed pad."
             .into(),
     );
-    let mut ep_width =
-        length("ep_width", "Exposed pad width (y)", 0, 0, "exposed pad").advanced();
+    let mut ep_width = length("ep_width", "Exposed pad width (y)", 0, 0, "exposed pad").advanced();
     ep_width.help = Some(
         "Exposed thermal pad PCB land width along y (must clear the gull-wing inner lands); 0 for no exposed pad."
             .into(),
@@ -828,9 +825,7 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
     }
     for (field, span, body, what) in across {
         rule(
-            span > body
-                && 2 * d.foot_length <= span - body
-                && span - body - 2 * d.foot_length > t,
+            span > body && 2 * d.foot_length <= span - body && span - body - 2 * d.foot_length > t,
             field,
             format!(
                 "A span of {} mm leaves no room outside the body {what} of {} mm for {} mm feet and the bend of {} mm leads.",
@@ -1482,30 +1477,28 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         },
         model: Some(model(&d)),
         fields: Vec::new(),
-        notes: vec![
-            if d.land_inner_span > 0 && d.land_outer_span > 0 {
-                let span = d.explicit_row_span().unwrap_or(0);
-                format!(
-                    "Lands use the derived row span ({} + {}) / 2 = {} mm; confirm them against \
+        notes: vec![if d.land_inner_span > 0 && d.land_outer_span > 0 {
+            let span = d.explicit_row_span().unwrap_or(0);
+            format!(
+                "Lands use the derived row span ({} + {}) / 2 = {} mm; confirm them against \
                      the package's recommended land pattern.",
-                    mm(d.land_outer_span),
-                    mm(d.land_inner_span),
-                    mm(span)
-                )
-            } else if d.land_width > 0
-                || d.land_length > 0
-                || d.land_offset != 0
-                || d.explicit_row_span().is_some()
-            {
-                "Lands are the given land size and offset; confirm them against the package's \
+                mm(d.land_outer_span),
+                mm(d.land_inner_span),
+                mm(span)
+            )
+        } else if d.land_width > 0
+            || d.land_length > 0
+            || d.land_offset != 0
+            || d.explicit_row_span().is_some()
+        {
+            "Lands are the given land size and offset; confirm them against the package's \
              recommended land pattern."
-                    .into()
-            } else {
-                "Lands are estimated from the leads (the foot + 0.6 mm long, the lead plus the land \
+                .into()
+        } else {
+            "Lands are estimated from the leads (the foot + 0.6 mm long, the lead plus the land \
              rule's extra wide); confirm them against the package's recommended land pattern."
-                    .into()
-            },
-        ],
+                .into()
+        }],
     })
 }
 

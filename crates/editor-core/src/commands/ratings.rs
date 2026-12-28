@@ -5,15 +5,15 @@
 //! compound rate units (`0.3 V/µs`), and condition-dependent specifications
 //! (`@ TA = 25 °C`, `@ VIN = 4.3 V`) against the project's typed standard
 //! fields, preserving per-fact provenance and capability-vs-limit semantics.
-use crate::library::{
-    Basis, Bundle, ComponentDefinition, Definition, DraftEdit, PartDefinition, Reference,
-    ReferenceKind, drafts, standard_fields, standards,
-};
 use crate::commands::{PartDatasheet, PrintedRating};
 use crate::diagnostics::{Error, Result};
 use crate::fields::{
     self, FieldSelection, FieldValue, MAX_SPEC_CONDITIONS, MAX_SPEC_TEXT, QuantityKind, RatedSpec,
     RatingKind, SpecCitation, ValueType,
+};
+use crate::library::{
+    Basis, Bundle, ComponentDefinition, Definition, DraftEdit, PartDefinition, Reference,
+    ReferenceKind, drafts, standard_fields, standards,
 };
 use crate::model::Document;
 use crate::quantity;
@@ -44,7 +44,10 @@ fn replace_unit_token(text: &str, from: &str, to: &str) -> String {
     while let Some(idx) = rest.find(from) {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + from.len()..];
-        let continues_word = after.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+        let continues_word = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic());
         if continues_word {
             out.push_str(from);
         } else {
@@ -229,8 +232,7 @@ pub fn parse_printed_value(
                 // Single quantity (explicitly signed like `+200 mA` / `-200 mA`
                 // or unsigned positive like `48 mA` / `8 mA`) with an explicit
                 // unit, stored as a degenerate range.
-                let parsed =
-                    quantity::parse(&normalized, &kind_ref.units, &kind_ref.default_unit)?;
+                let parsed = quantity::parse(&normalized, &kind_ref.units, &kind_ref.default_unit)?;
                 if !has_explicit_unit(&parsed, kind_ref) {
                     return Err(Error::Invalid(format!(
                         "‘{trimmed}’ needs an explicit unit"
@@ -260,7 +262,13 @@ fn condition_key(conditions: &[String]) -> Vec<String> {
                 .trim()
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
-                .map(|ch| if matches!(ch, '\u{2212}' | '\u{2013}') { '-' } else { ch })
+                .map(|ch| {
+                    if matches!(ch, '\u{2212}' | '\u{2013}') {
+                        '-'
+                    } else {
+                        ch
+                    }
+                })
                 .collect::<String>()
                 .to_ascii_lowercase()
         })
@@ -273,7 +281,11 @@ fn condition_key(conditions: &[String]) -> Vec<String> {
 
 fn collect_conditions(explicit: &[String], inline: Vec<String>) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for raw in explicit.iter().map(String::as_str).chain(inline.iter().map(String::as_str)) {
+    for raw in explicit
+        .iter()
+        .map(String::as_str)
+        .chain(inline.iter().map(String::as_str))
+    {
         let cleaned = raw.trim().trim_start_matches('@').trim();
         if cleaned.is_empty() {
             continue;
@@ -310,8 +322,14 @@ fn validate_citation(citation: Option<&SpecCitation>) -> Result<Option<SpecCitat
     if citation.page == Some(0) {
         return Err(Error::Invalid("citation page must be positive".into()));
     }
-    if citation.location.as_deref().is_some_and(crate::ids::has_private_use)
-        || citation.quote.as_deref().is_some_and(crate::ids::has_private_use)
+    if citation
+        .location
+        .as_deref()
+        .is_some_and(crate::ids::has_private_use)
+        || citation
+            .quote
+            .as_deref()
+            .is_some_and(crate::ids::has_private_use)
     {
         return Err(Error::Invalid(
             "citation location or quote contains an unreadable private-use font character".into(),
@@ -471,8 +489,8 @@ mod tests {
         Direction, Drive, PinCurrentKind, PinElectrical, PinElectricalFact, SignalKind, SourceSpan,
     };
     use crate::library::pinout::{
-        PinNumbers, PinoutAccept, PinoutClass, PinoutDevice, PinoutDocument, PinoutFunction,
-        PinoutPin, PinoutReference, PinoutTarget, PinoutVariant, PINOUT_FORMAT, stage,
+        PINOUT_FORMAT, PinNumbers, PinoutAccept, PinoutClass, PinoutDevice, PinoutDocument,
+        PinoutFunction, PinoutPin, PinoutReference, PinoutTarget, PinoutVariant, stage,
     };
     use crate::library::{Definition, Drafts, Library, PartDefinition};
     use crate::quantity::UnitOfMeasure;
@@ -537,7 +555,11 @@ mod tests {
         Ok((id, (**part).clone()))
     }
 
-    fn spec_by_name<'a>(engine: &Engine, part: &'a PartDefinition, name: &str) -> Option<&'a RatedSpec> {
+    fn spec_by_name<'a>(
+        engine: &Engine,
+        part: &'a PartDefinition,
+        name: &str,
+    ) -> Option<&'a RatedSpec> {
         part.specs.iter().find(|s| {
             engine
                 .project()
@@ -548,7 +570,8 @@ mod tests {
     }
 
     #[test]
-    fn ap2112k_recovers_nominal_voltage_capability_limit_and_conditions_with_citations() -> Result<()> {
+    fn ap2112k_recovers_nominal_voltage_capability_limit_and_conditions_with_citations()
+    -> Result<()> {
         let (mut engine, comp) = demo_drafted_component()?;
         let (part_id, part) = draft_part_with_ratings(
             &mut engine,
@@ -656,7 +679,11 @@ mod tests {
             .field_view(temp.field)
             .ok_or_else(|| Error::NotFound("temp view".into()))?;
         assert_eq!(
-            fields::display(&temp.value, &temp_view.field.definition.value_type, temp_view.kind_body()),
+            fields::display(
+                &temp.value,
+                &temp_view.field.definition.value_type,
+                temp_view.kind_body()
+            ),
             "-40 °C .. 85 °C"
         );
 
@@ -747,7 +774,9 @@ mod tests {
         let gbw = spec_by_name(&engine, &part, "Gain-bandwidth product")
             .ok_or_else(|| Error::NotFound("Gain-bandwidth product".into()))?;
         assert_eq!(gbw.meaning, SpecMeaning::Typical);
-        assert!(matches!(&gbw.value, FieldValue::Quantity { si, .. } if si.to_string() == "700000"));
+        assert!(
+            matches!(&gbw.value, FieldValue::Quantity { si, .. } if si.to_string() == "700000")
+        );
         let sr = spec_by_name(&engine, &part, "Slew rate")
             .ok_or_else(|| Error::NotFound("Slew rate".into()))?;
         assert_eq!(sr.meaning, SpecMeaning::Typical);
@@ -1246,7 +1275,10 @@ mod tests {
             clk_elec
                 .source
                 .as_deref()
-                .is_some_and(|s| s.contains("p. 65") && s.contains("§9.6") && !s.contains("p. 6,") && !s.ends_with("p. 6"))
+                .is_some_and(|s| s.contains("p. 65")
+                    && s.contains("§9.6")
+                    && !s.contains("p. 6,")
+                    && !s.ends_with("p. 6"))
         );
         assert_eq!(clk_elec.conditions, vec!["VCC = 3.0–3.6 V"]);
         assert_eq!(clk_elec.facts.len(), 3);
@@ -1285,7 +1317,9 @@ mod tests {
             v33_elec
                 .source
                 .as_deref()
-                .is_some_and(|s| s.contains("p. 27") && s.contains("Table 6-2") && !s.contains("p. 11"))
+                .is_some_and(|s| s.contains("p. 27")
+                    && s.contains("Table 6-2")
+                    && !s.contains("p. 11"))
         );
         Ok(())
     }
@@ -1517,7 +1551,11 @@ mod tests {
             )?;
             assert_eq!(part.specs.len(), 2);
             assert!(part.specs.iter().any(|s| s.meaning == low_meaning));
-            assert!(part.specs.iter().any(|s| s.meaning == SpecMeaning::MaximumLimit));
+            assert!(
+                part.specs
+                    .iter()
+                    .any(|s| s.meaning == SpecMeaning::MaximumLimit)
+            );
             // Publishing succeeds with zero PartSpecDuplicate findings.
             engine.apply(
                 engine.revision(),
@@ -1600,7 +1638,10 @@ mod tests {
                 close: true,
             }),
         );
-        assert!(pub_res.is_err(), "same (field, meaning, conditions) duplicate must block publish");
+        assert!(
+            pub_res.is_err(),
+            "same (field, meaning, conditions) duplicate must block publish"
+        );
         Ok(())
     }
 
@@ -1776,8 +1817,12 @@ mod tests {
             .field_view(out_field)
             .ok_or_else(|| Error::NotFound("Output current view".into()))?;
         assert!(
-            parse_printed_value("48", &out_view.field.definition.value_type, out_view.kind_body())
-                .is_err()
+            parse_printed_value(
+                "48",
+                &out_view.field.definition.value_type,
+                out_view.kind_body()
+            )
+            .is_err()
         );
 
         // Additional normalized unit variants (VAC/Vrms/Vpk/Adc/Arms/MHZ/GHZ/HZ/OHM/Ohm).
@@ -1795,7 +1840,8 @@ mod tests {
             ("240 VAC", "240"),
             ("5 Vpk", "5"),
         ] {
-            let parsed = parse_printed_value(raw, &v_view.field.definition.value_type, v_view.kind_body())?;
+            let parsed =
+                parse_printed_value(raw, &v_view.field.definition.value_type, v_view.kind_body())?;
             assert!(
                 matches!(&parsed, FieldValue::Quantity { si, .. } if si.to_string() == expected),
                 "unexpected parse for {raw}: {parsed:?}"
@@ -1809,8 +1855,13 @@ mod tests {
             .library
             .field_view(r_field)
             .ok_or_else(|| Error::NotFound("Resistance view".into()))?;
-        for (raw, expected) in [("100 OHM", "100"), ("10 kOhm", "10000"), ("4.7 kohm", "4700")] {
-            let parsed = parse_printed_value(raw, &r_view.field.definition.value_type, r_view.kind_body())?;
+        for (raw, expected) in [
+            ("100 OHM", "100"),
+            ("10 kOhm", "10000"),
+            ("4.7 kohm", "4700"),
+        ] {
+            let parsed =
+                parse_printed_value(raw, &r_view.field.definition.value_type, r_view.kind_body())?;
             assert!(
                 matches!(&parsed, FieldValue::Quantity { si, .. } if si.to_string() == expected),
                 "unexpected parse for {raw}: {parsed:?}"

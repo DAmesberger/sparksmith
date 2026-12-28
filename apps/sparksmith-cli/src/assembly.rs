@@ -9,9 +9,8 @@ use sparksmith_assembly::{
     AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardSourceRef, CableHarnessInput,
     ConductorKind, ConnectionBuildSpec, DEFAULT_HARNESS_EXTRA_TERM_NM, FfcCableType, HarnessWire,
     MateKind, NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly, ResolvedHarness, bom,
-    build_unified_bom_with_solver,
-    collect_assembly_mesh_parts, compatible_modes_for_pair, execute_command_with,
-    resolve_all_interconnects,
+    build_unified_bom_with_solver, collect_assembly_mesh_parts, compatible_modes_for_pair,
+    execute_command_with, resolve_all_interconnects,
 };
 use sparksmith_core::format::EditorFile;
 use sparksmith_core::geometry::Transform3;
@@ -492,8 +491,7 @@ fn run_mate(args: &[String]) -> Result<()> {
         }
     }
 
-    let mechanicals =
-        AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
+    let mechanicals = AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
     let mech_ports = mechanicals.named_origin_ports();
 
     let mut compatibility: Option<sparksmith_assembly::CompatibilityReport> = None;
@@ -739,8 +737,7 @@ fn run_connect(args: &[String]) -> Result<()> {
         }
     }
 
-    let mechanicals =
-        AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
+    let mechanicals = AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
     let mech_ports = mechanicals.named_origin_ports();
 
     let cmd_opt = match mode {
@@ -783,7 +780,9 @@ fn run_connect(args: &[String]) -> Result<()> {
                     cable_type,
                     thickness_nm: Nm::from_mm_f64_rounded(thickness_mm)?,
                     min_bend_radius_nm: Nm::from_mm_f64_rounded(min_bend_radius_mm)?,
-                    nominal_length_nm: nominal_length_mm.map(Nm::from_mm_f64_rounded).transpose()?,
+                    nominal_length_nm: nominal_length_mm
+                        .map(Nm::from_mm_f64_rounded)
+                        .transpose()?,
                     slack_nm: Nm::from_mm_f64_rounded(slack_mm)?,
                     part_number,
                     expect_pin1_to_pin1: true,
@@ -842,13 +841,8 @@ fn run_connect(args: &[String]) -> Result<()> {
     };
 
     if let Some(cmd) = cmd_opt {
-        let solved = execute_command_with(
-            &spec,
-            &refs,
-            &mech_ports,
-            &SolidCraftAssemblySolver,
-            cmd,
-        )?;
+        let solved =
+            execute_command_with(&spec, &refs, &mech_ports, &SolidCraftAssemblySolver, cmd)?;
         spec = solved.command.spec;
         save_assembly_spec(asm_path, &spec)?;
     }
@@ -946,8 +940,7 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
         }
     }
 
-    let mechanicals =
-        AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
+    let mechanicals = AssemblyMechanicals::load(&spec, asm_path.parent(), &BTreeMap::new(), &[]);
     let mech_ports = mechanicals.named_origin_ports();
 
     let cmd_opt = if let Some(id) = remove_id {
@@ -973,13 +966,8 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
     };
 
     if let Some(cmd) = cmd_opt {
-        let solved = execute_command_with(
-            &spec,
-            &refs,
-            &mech_ports,
-            &SolidCraftAssemblySolver,
-            cmd,
-        )?;
+        let solved =
+            execute_command_with(&spec, &refs, &mech_ports, &SolidCraftAssemblySolver, cmd)?;
         spec = solved.command.spec;
         save_assembly_spec(asm_path, &spec)?;
     }

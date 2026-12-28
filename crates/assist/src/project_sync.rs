@@ -4886,17 +4886,18 @@ mod tests {
         let mut engine = sparksmith_core::Engine::showcase()?;
         engine.refill_stale()?;
         let layer_count = engine.project().stackup.copper.len() as u32;
-        let make_profile = |id: &str, name: &str, fab: &str| -> Result<RuleProfile, Box<dyn std::error::Error>> {
-            let mut p = fixtures::prototype()?;
-            p.id = id.into();
-            p.name = name.into();
-            p.fabricator = Some(fab.into());
-            p.boards = Some(ProfileBoards {
-                copper_layers: vec![layer_count],
-                source: "Test fixture.".into(),
-            });
-            Ok(p)
-        };
+        let make_profile =
+            |id: &str, name: &str, fab: &str| -> Result<RuleProfile, Box<dyn std::error::Error>> {
+                let mut p = fixtures::prototype()?;
+                p.id = id.into();
+                p.name = name.into();
+                p.fabricator = Some(fab.into());
+                p.boards = Some(ProfileBoards {
+                    copper_layers: vec![layer_count],
+                    source: "Test fixture.".into(),
+                });
+                Ok(p)
+            };
         let shipped_profiles = vec![
             make_profile("aisler-4l", "AISLER 4-layer", "aisler")?,
             make_profile("pcbway-4l", "PCBWay 4-layer", "pcbway")?,

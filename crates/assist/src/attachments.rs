@@ -82,8 +82,8 @@ pub fn classify(path: &Path) -> AttachmentKind {
             "md" | "markdown" | "txt" | "csv" | "tsv" | "json" | "toml" | "yaml" | "yml" | "xml"
             | "c" | "h" | "cpp" | "hpp" | "cc" | "hh" | "rs" | "py" | "js" | "mjs" | "cjs" | "ts"
             | "tsx" | "jsx" | "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "kicad_pro"
-            | "kicad_dru" | "log" | "ini" | "cfg" | "conf" | "sh" | "bat" | "ps1" | "cmake"
-            | "mk" | "sql" | "html" | "css" | "spice" | "cir" | "net" | "bom",
+            | "kicad_dru" | "log" | "ini" | "cfg" | "conf" | "sh" | "bat" | "ps1" | "cmake" | "mk"
+            | "sql" | "html" | "css" | "spice" | "cir" | "net" | "bom",
         ) => AttachmentKind::Text,
         _ => AttachmentKind::Binary,
     }
@@ -112,7 +112,11 @@ pub fn badge_for_path(path: &Path, is_dir: bool) -> String {
             | "log" | "ini" | "cfg" | "conf" | "sh" | "spice" | "cir" | "net" | "bom",
         ) => "TEXT".to_owned(),
         Some("zip" | "tar" | "gz" | "7z") => "ZIP".to_owned(),
-        Some(other) if !other.is_empty() && other.len() <= 5 && other.chars().all(|c| c.is_ascii_alphanumeric()) => {
+        Some(other)
+            if !other.is_empty()
+                && other.len() <= 5
+                && other.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
             other.to_ascii_uppercase()
         }
         _ => "FILE".to_owned(),
@@ -145,18 +149,11 @@ pub fn merge_grant_paths(folders: &mut Vec<PathBuf>, attached: &[PathBuf]) {
 fn normalize_grant_path(path: &Path) -> Option<PathBuf> {
     let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
         canon
-    } else if path.is_absolute()
-        && !path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    } else if path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)) {
         path.to_path_buf()
     } else {
         let abs = std::path::absolute(path).ok()?;
-        if abs
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if abs.components().any(|c| matches!(c, Component::ParentDir)) {
             return None;
         }
         abs
@@ -570,7 +567,10 @@ mod tests {
             classify(Path::new("/tmp/main.kicad_sch")),
             AttachmentKind::Text
         );
-        assert_eq!(classify(Path::new("/tmp/enclosure.step")), AttachmentKind::Binary);
+        assert_eq!(
+            classify(Path::new("/tmp/enclosure.step")),
+            AttachmentKind::Binary
+        );
         assert_eq!(classify(Path::new("/tmp/logo.svg")), AttachmentKind::Binary);
         assert_eq!(
             classify(Path::new("/tmp/board.sparksmith")),
@@ -681,7 +681,10 @@ mod tests {
         };
         assert!(text.contains("truncated to 256 KiB"));
         assert!(text.contains('€'));
-        assert!(!text.contains('\u{FFFD}'), "must not produce replacement char at boundary");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "must not produce replacement char at boundary"
+        );
         Ok(())
     }
 
@@ -705,7 +708,8 @@ mod tests {
         assert!(!folders.contains(&PathBuf::from("/")));
 
         // Verify exact-path grant allows the attached file & folder contents via automation Grant
-        let grant = sparksmith_automation::Grant::new(sparksmith_automation::Mode::AllowAll, folders);
+        let grant =
+            sparksmith_automation::Grant::new(sparksmith_automation::Mode::AllowAll, folders);
         let session = sparksmith_automation::Session::default();
         let allow_file = session.check_request(
             &grant,

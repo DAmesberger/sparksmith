@@ -644,7 +644,10 @@ mod clearance_height_tests {
         pkg.definition.max_envelope_nm = Some(max_env);
 
         let h = body_height(&proj, placement.instance).ok_or("body height")?;
-        assert!((h - 3.4).abs() < 1e-6, "expected worst-case 3.4 mm, got {h}");
+        assert!(
+            (h - 3.4).abs() < 1e-6,
+            "expected worst-case 3.4 mm, got {h}"
+        );
 
         let DatumGeometry::Volume { height, .. } = side_height(&proj, placement.layer) else {
             return Err("expected Volume datum geometry for side_height".into());

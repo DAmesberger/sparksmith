@@ -270,7 +270,10 @@ fn every_preset_names_its_part_file_with_every_dimension() -> Result<(), String>
 fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     for (stem, hash) in [
         ("gull-wing-two-sided", parts::GULL_WING_TWO_SIDED),
-        ("gull-wing-two-sided-bevel", parts::GULL_WING_TWO_SIDED_BEVEL),
+        (
+            "gull-wing-two-sided-bevel",
+            parts::GULL_WING_TWO_SIDED_BEVEL,
+        ),
         ("gull-wing-four-sided", parts::GULL_WING_FOUR_SIDED),
         ("gull-wing-two-sided-ep", parts::GULL_WING_TWO_SIDED_EP),
         (
@@ -528,8 +531,20 @@ fn gull_wing_max_body_and_height_envelopes_size_courtyard_and_clearance() -> Res
     params.push(kv("body_height", 1_170_000));
     params.push(kv("body_height_max", 1_450_000));
     let g = GullWing::generate(&request(Scope::Package, &params))?;
-    let min_x = g.footprint.courtyard.iter().map(|p| p[0]).min().unwrap_or(0);
-    let max_x = g.footprint.courtyard.iter().map(|p| p[0]).max().unwrap_or(0);
+    let min_x = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[0])
+        .min()
+        .unwrap_or(0);
+    let max_x = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[0])
+        .max()
+        .unwrap_or(0);
     // Courtyard strictly exceeds max body length 5.40 mm + 2 * 0.25 mm = 5.90 mm.
     assert!(max_x - min_x >= 5_900_000, "courtyard x {}", max_x - min_x);
     // Nominal envelope matches 3D model: standoff (0.175) + nominal body_height (1.17) = 1.345 mm.
@@ -606,8 +621,20 @@ fn gull_wing_span_max_preserves_worst_case_lateral_clearance_and_courtyard()
     );
     // Nominal 3D model stays strictly identical to nominal generation!
     assert_eq!(g.model, g_nom.model);
-    let min_y = g.footprint.courtyard.iter().map(|p| p[1]).min().unwrap_or(0);
-    let max_y = g.footprint.courtyard.iter().map(|p| p[1]).max().unwrap_or(0);
+    let min_y = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[1])
+        .min()
+        .unwrap_or(0);
+    let max_y = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[1])
+        .max()
+        .unwrap_or(0);
     assert!(
         max_y - min_y >= 6_600_000 + 500_000,
         "courtyard y {} must enclose span_max 6.6 mm + margin",
@@ -703,10 +730,7 @@ fn c1_gull_wing_exposed_thermal_pad_drv8874pwpr_and_overlap_refusal() -> Result<
     assert_eq!(g.package.terminals.len(), 17);
     assert_eq!(g.package.geometry.leads.len(), 17);
     assert_eq!(g.binding.len(), 17);
-    assert_eq!(
-        g.component.as_ref().map(|c| c.terminals.len()),
-        Some(17)
-    );
+    assert_eq!(g.component.as_ref().map(|c| c.terminals.len()), Some(17));
 
     let ep = g
         .footprint
@@ -739,10 +763,20 @@ fn c1_gull_wing_exposed_thermal_pad_drv8874pwpr_and_overlap_refusal() -> Result<
     let mut paste_area: i128 = 0;
     for w in windows {
         let v1::Window::Rect { min, max, .. } = w else {
-            return Err(vec![problem("test", "ep_paste", "expected rect window".into())]);
+            return Err(vec![problem(
+                "test",
+                "ep_paste",
+                "expected rect window".into(),
+            )]);
         };
-        assert!(min[0] > -1_775_000 && max[0] < 1_775_000, "window x out of EP: {w:?}");
-        assert!(min[1] > -1_230_000 && max[1] < 1_230_000, "window y out of EP: {w:?}");
+        assert!(
+            min[0] > -1_775_000 && max[0] < 1_775_000,
+            "window x out of EP: {w:?}"
+        );
+        assert!(
+            min[1] > -1_230_000 && max[1] < 1_230_000,
+            "window y out of EP: {w:?}"
+        );
         assert!(max[0] > min[0] && max[1] > min[1]);
         paste_area += i128::from(max[0] - min[0]) * i128::from(max[1] - min[1]);
     }
@@ -817,8 +851,14 @@ fn pin1_dot_diameter_overrides_silk_and_dimple_while_zero_matches_default()
     let mut zero_params = base_params.clone();
     zero_params.push(kv("pin1_dot_diameter", 0));
     let zero_gen = GullWing::generate(&request(Scope::Package, &zero_params))?;
-    assert_eq!(default_gen, zero_gen, "pin1_dot_diameter = 0 must match default");
-    let Some(v1::Model::PartFile { values: def_vals, .. }) = &default_gen.model else {
+    assert_eq!(
+        default_gen, zero_gen,
+        "pin1_dot_diameter = 0 must match default"
+    );
+    let Some(v1::Model::PartFile {
+        values: def_vals, ..
+    }) = &default_gen.model
+    else {
         return Err(Vec::new());
     };
     assert!(!def_vals.contains_key("dimple_radius"));
@@ -832,11 +872,14 @@ fn pin1_dot_diameter_overrides_silk_and_dimple_while_zero_matches_default()
     };
     assert_eq!(values.get("dimple_radius"), Some(&ParamValue::Int(400_000)));
     assert!(
-        custom_gen
-            .footprint
-            .silk
-            .iter()
-            .any(|g| g.key == "pin1" && matches!(g.shape, Primitive::Circle { radius_nm: 400_000, .. })),
+        custom_gen.footprint.silk.iter().any(|g| g.key == "pin1"
+            && matches!(
+                g.shape,
+                Primitive::Circle {
+                    radius_nm: 400_000,
+                    ..
+                }
+            )),
         "silk pin1 dot should use overridden radius 0.4 mm"
     );
     Ok(())

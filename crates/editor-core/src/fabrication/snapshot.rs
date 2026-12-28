@@ -98,10 +98,8 @@ impl<'a> ProductionSnapshot<'a> {
             && snapshot.project.fills.iter().all(|f| f.computed.is_some())
         {
             let candidate = snapshot.project.to_mut();
-            let recomputed = crate::layout::fill::refill(
-                candidate,
-                crate::layout::fill::RefillTarget::All,
-            )?;
+            let recomputed =
+                crate::layout::fill::refill(candidate, crate::layout::fill::RefillTarget::All)?;
             for (id, copper) in recomputed {
                 if let Some(fill) = candidate.fills.iter_mut().find(|f| f.id == id) {
                     fill.computed = Some(copper);

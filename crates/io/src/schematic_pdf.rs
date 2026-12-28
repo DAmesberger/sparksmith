@@ -413,7 +413,14 @@ fn draw(
     let mut page = Page::new(scene.size);
 
     // 1. Page frame & title block.
-    drawing(&mut page, &f, &scene.frame, palette.frame, palette.frame, None);
+    drawing(
+        &mut page,
+        &f,
+        &scene.frame,
+        palette.frame,
+        palette.frame,
+        None,
+    );
 
     // 2. Hierarchical sheet symbols & sheet pins.
     for symbol in project.sheet_symbols.iter().filter(|s| s.sheet == sheet) {
@@ -471,7 +478,14 @@ fn draw(
                 Fill::Body => Some(palette.symbol_body_fill),
                 Fill::Solid => Some(palette.symbol_solid_fill),
             };
-            shape(&mut page, &f, &s.shape, s.width, palette.symbol_stroke, fill);
+            shape(
+                &mut page,
+                &f,
+                &s.shape,
+                s.width,
+                palette.symbol_stroke,
+                fill,
+            );
         }
         for pin in &unit.pins {
             line(&mut page, &f, pin.end, pin.line_end, palette.pin_stroke);

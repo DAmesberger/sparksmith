@@ -234,11 +234,8 @@ fn analyze_with_issues(
         .unwrap_or("Standard");
 
     // Schematic symbol completeness & ERC findings.
-    let placed_occ_instances: BTreeSet<_> = project
-        .occurrences
-        .iter()
-        .map(|occ| occ.instance)
-        .collect();
+    let placed_occ_instances: BTreeSet<_> =
+        project.occurrences.iter().map(|occ| occ.instance).collect();
     let missing_occ_instances = project
         .instances
         .iter()
@@ -381,11 +378,7 @@ fn analyze_with_issues(
             plural(unplaced_symbols, "unplaced symbol", "unplaced symbols")
         )
     } else {
-        format!(
-            "{} · {} ERC",
-            plural(net_count, "net", "nets"),
-            erc_errors
-        )
+        format!("{} · {} ERC", plural(net_count, "net", "nets"), erc_errors)
     };
     let stage3_detail = if !has_floorplan {
         "No floorplan or locked anchors yet".to_owned()
@@ -468,7 +461,10 @@ fn analyze_with_issues(
 
     // Crystal-clear 1-line explanation of *why* this stage is recommended.
     let detected_summary = match recommended_index {
-        0 => format!("Blank board ({board_dims}, {copper_layers}L) → starts at {}", recommended_meta.title),
+        0 => format!(
+            "Blank board ({board_dims}, {copper_layers}L) → starts at {}",
+            recommended_meta.title
+        ),
         1 => {
             let mut reasons = Vec::new();
             reasons.push(plural(instance_count, "part", "parts"));
@@ -478,12 +474,20 @@ fn analyze_with_issues(
                 reasons.push(plural(net_count, "net", "nets"));
             }
             if unplaced_symbols > 0 {
-                reasons.push(plural(unplaced_symbols, "unplaced symbol", "unplaced symbols"));
+                reasons.push(plural(
+                    unplaced_symbols,
+                    "unplaced symbol",
+                    "unplaced symbols",
+                ));
             }
             if erc_errors > 0 {
                 reasons.push(plural(erc_errors, "ERC error", "ERC errors"));
             }
-            format!("{} → ready for {}", reasons.join(", "), recommended_meta.title)
+            format!(
+                "{} → ready for {}",
+                reasons.join(", "),
+                recommended_meta.title
+            )
         }
         2 => format!(
             "{}, {}, 0 ERC, no floorplan yet → ready for {}",
@@ -508,7 +512,11 @@ fn analyze_with_issues(
             if stale_fills > 0 {
                 reasons.push(plural(stale_fills, "uncomputed fill", "uncomputed fills"));
             }
-            format!("{} → ready for {}", reasons.join(", "), recommended_meta.title)
+            format!(
+                "{} → ready for {}",
+                reasons.join(", "),
+                recommended_meta.title
+            )
         }
         _ => format!(
             "{placed_pcb}/{placeable_total} placed, {routed_nets}/{routable_nets} routed, 0 DRC → ready for {}",
@@ -649,7 +657,14 @@ pub fn detect_continue_intent(message: &str) -> Option<StartStep> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    for question_prefix in ["how ", "what ", "why ", "when ", "where ", "can you explain"] {
+    for question_prefix in [
+        "how ",
+        "what ",
+        "why ",
+        "when ",
+        "where ",
+        "can you explain",
+    ] {
         if lower.starts_with(question_prefix) {
             return None;
         }

@@ -509,11 +509,7 @@ fn from_modes(state: &State) -> Vec<Rule> {
             page: first.page,
         };
         let label = label(&row, &rules);
-        let mode_ids = modes
-            .iter()
-            .map(|m| m.id())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mode_ids = modes.iter().map(|m| m.id()).collect::<Vec<_>>().join(", ");
         rules.push(Rule {
             label,
             row,

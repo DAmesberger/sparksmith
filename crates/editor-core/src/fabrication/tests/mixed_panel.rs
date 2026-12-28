@@ -703,7 +703,11 @@ fn panel_and_mixed_panel_excellon_preserve_via_spans_and_readback_rejects_collap
     // Internal mixed-panel ODB++ emitter still preserves span drill layers.
     let stackup = mixed_panel::resolve_mixed_panel_stackup(
         &board_map,
-        suggestion.resolved.slots.iter().map(|s| s.board_id.as_str()),
+        suggestion
+            .resolved
+            .slots
+            .iter()
+            .map(|s| s.board_id.as_str()),
     )?;
     let mixed_odb = crate::fabrication::odb::mixed_panel_archive_file(
         &stackup,

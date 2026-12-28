@@ -813,11 +813,7 @@ fn check_unit_eda_and_components(
                     r.say(
                         &comp_label,
                         Some([comp.x, comp.y]),
-                        &format!(
-                            "{} mirror {}",
-                            key.1,
-                            if comp.mirror { "M" } else { "N" }
-                        ),
+                        &format!("{} mirror {}", key.1, if comp.mirror { "M" } else { "N" }),
                         if expected_mirror {
                             "mirror M"
                         } else {
@@ -1455,33 +1451,29 @@ mod tests {
         assert!(clean.is_empty(), "baseline mismatch: {clean:?}");
 
         // 1. Corrupt top 90° CCW part from ODB++ 270.000 to legacy buggy 90.000.
-        let bad_top = mutate_archive(
-            &odb_file.bytes,
-            "/layers/comp_+_top/components",
-            |text| text.replacen(" 270.000 N ", " 90.000 N ", 1),
-        )?;
+        let bad_top = mutate_archive(&odb_file.bytes, "/layers/comp_+_top/components", |text| {
+            text.replacen(" 270.000 N ", " 90.000 N ", 1)
+        })?;
         assert!(
             !run_check(bad_top)?.is_empty(),
             "readback must reject top CMP written with CCW 90.000 instead of CW 270.000"
         );
 
         // 2. Corrupt bottom 0° CCW part from ODB++ 180.000 to legacy buggy 0.000.
-        let bad_bot_rot = mutate_archive(
-            &odb_file.bytes,
-            "/layers/comp_+_bot/components",
-            |text| text.replacen(" 180.000 M ", " 0.000 M ", 1),
-        )?;
+        let bad_bot_rot =
+            mutate_archive(&odb_file.bytes, "/layers/comp_+_bot/components", |text| {
+                text.replacen(" 180.000 M ", " 0.000 M ", 1)
+            })?;
         assert!(
             !run_check(bad_bot_rot)?.is_empty(),
             "readback must reject bottom CMP written with 0.000 instead of 180.000"
         );
 
         // 3. Corrupt bottom mirror flag from M to N.
-        let bad_bot_mirror = mutate_archive(
-            &odb_file.bytes,
-            "/layers/comp_+_bot/components",
-            |text| text.replacen(" 180.000 M ", " 180.000 N ", 1),
-        )?;
+        let bad_bot_mirror =
+            mutate_archive(&odb_file.bytes, "/layers/comp_+_bot/components", |text| {
+                text.replacen(" 180.000 M ", " 180.000 N ", 1)
+            })?;
         assert!(
             !run_check(bad_bot_mirror)?.is_empty(),
             "readback must reject bottom CMP with mirror N instead of M"
@@ -1597,40 +1589,31 @@ mod tests {
         assert!(clean.is_empty(), "baseline mismatch: {clean:?}");
 
         // 1. Legacy CF-02 bug: `&0 non_plated` text table + `;0=0` on NPTH.
-        let legacy_npth = mutate_archive(
-            &odb_file.bytes,
-            "/layers/drill_npth/features",
-            |text| {
-                text.replace("@0 .drill\n", "@0 .drill\n&0 non_plated\n")
-                    .replace(";0=1", ";0=0")
-            },
-        )?;
+        let legacy_npth = mutate_archive(&odb_file.bytes, "/layers/drill_npth/features", |text| {
+            text.replace("@0 .drill\n", "@0 .drill\n&0 non_plated\n")
+                .replace(";0=1", ";0=0")
+        })?;
         assert!(
             !run_check(legacy_npth)?.is_empty(),
             "readback must reject legacy &0 non_plated + ;0=0 on drill_npth"
         );
 
         // 2. Inverted plating on NPTH (`;0=0` = plated instead of `;0=1` = non_plated).
-        let inverted_npth = mutate_archive(
-            &odb_file.bytes,
-            "/layers/drill_npth/features",
-            |text| text.replace(";0=1", ";0=0"),
-        )?;
+        let inverted_npth =
+            mutate_archive(&odb_file.bytes, "/layers/drill_npth/features", |text| {
+                text.replace(";0=1", ";0=0")
+            })?;
         assert!(
             !run_check(inverted_npth)?.is_empty(),
             "readback must reject NPTH hole marked plated (;0=0)"
         );
 
         // 3. Swapped plated (`;0=0`) and via (`;0=2`) on drill_pth.
-        let swapped_pth = mutate_archive(
-            &odb_file.bytes,
-            "/layers/drill_pth/features",
-            |text| {
-                text.replace(";0=0", ";0=__TMP__")
-                    .replace(";0=2", ";0=0")
-                    .replace(";0=__TMP__", ";0=2")
-            },
-        )?;
+        let swapped_pth = mutate_archive(&odb_file.bytes, "/layers/drill_pth/features", |text| {
+            text.replace(";0=0", ";0=__TMP__")
+                .replace(";0=2", ";0=0")
+                .replace(";0=__TMP__", ";0=2")
+        })?;
         assert!(
             !run_check(swapped_pth)?.is_empty(),
             "readback must reject swapped plated (;0=0) and via (;0=2) drill options"

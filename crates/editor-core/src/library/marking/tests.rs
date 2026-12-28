@@ -1580,7 +1580,10 @@ fn printed_label_finish_roundtrips_and_has_expected_properties() -> Fallible<()>
     assert_eq!(json, "\"printed_label\"");
     let decoded: Finish = serde_json::from_str(&json)?;
     assert_eq!(decoded, Finish::PrintedLabel);
-    assert_eq!(decoded.material(), crate::materials::MaterialId::MarkingInkWhite);
+    assert_eq!(
+        decoded.material(),
+        crate::materials::MaterialId::MarkingInkWhite
+    );
     assert_eq!(decoded.colour(), None);
     assert_eq!(decoded.label(), "Printed label");
     assert!(decoded.lift_mm() > 0.0);

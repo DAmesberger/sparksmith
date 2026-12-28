@@ -925,11 +925,15 @@ fn over_pad_paste_window_warns_while_detached_blocks() -> Result<()> {
     let advisory = footprint_codes(&engine, &f, false)?;
     let blocking = footprint_codes(&engine, &f, true)?;
     assert!(
-        advisory.iter().any(|c| c == "footprint.paste_window_outside_pad"),
+        advisory
+            .iter()
+            .any(|c| c == "footprint.paste_window_outside_pad"),
         "expected non-blocking warning: advisory={advisory:?} blocking={blocking:?}"
     );
     assert!(
-        !blocking.iter().any(|c| c == "footprint.paste_window_outside_pad"),
+        !blocking
+            .iter()
+            .any(|c| c == "footprint.paste_window_outside_pad"),
         "over-pad paste window must not block publish: {blocking:?}"
     );
     publish(&mut engine, f.all())?;
@@ -946,7 +950,9 @@ fn over_pad_paste_window_warns_while_detached_blocks() -> Result<()> {
     })?;
     let blocking2 = footprint_codes(&engine2, &f2, true)?;
     assert!(
-        blocking2.iter().any(|c| c == "footprint.paste_window_shape"),
+        blocking2
+            .iter()
+            .any(|c| c == "footprint.paste_window_shape"),
         "expected blocking shape error for detached paste window: {blocking2:?}"
     );
     refused(&mut engine2, f2.all(), "footprint.paste_window_shape")?;

@@ -1086,7 +1086,9 @@ pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
             continue;
         }
         match &pad.pad.mask {
-            MaskRule::Inherit => out.push(Prim::new(land(&pad.pad.shape), pad.frame, rule, &pad.name)),
+            MaskRule::Inherit => {
+                out.push(Prim::new(land(&pad.pad.shape), pad.frame, rule, &pad.name))
+            }
             MaskRule::Tented => {}
             MaskRule::Expansion(e) => out.push(Prim::new(
                 land(&pad.pad.shape),
@@ -1279,8 +1281,7 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
                     let short = width.min(length);
                     let long = width.max(length);
                     let half = (long - short) / 2.0;
-                    let deg =
-                        angle_mdeg.to_degrees_f64() + if width > length { 90.0 } else { 0.0 };
+                    let deg = angle_mdeg.to_degrees_f64() + if width > length { 90.0 } else { 0.0 };
                     (turned([half, 0.0], deg), short)
                 }
             };

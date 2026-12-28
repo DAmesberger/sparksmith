@@ -2174,7 +2174,10 @@ fn show_compact(
                 }
             });
             if resume.selected == AUTO_DETECT_VALUE {
-                cards::note(ui, &format!("Detected: {}", resume.assessment.detected_summary));
+                cards::note(
+                    ui,
+                    &format!("Detected: {}", resume.assessment.detected_summary),
+                );
             } else if resume.is_continuing_past_stage_1() {
                 cards::note(
                     ui,

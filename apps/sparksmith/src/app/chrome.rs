@@ -2309,9 +2309,11 @@ mod tests {
             offers_before + 1,
             "build-board card must be offered cleanly when references are attached"
         );
-        let (grant, _) = ax.app.chat_grant().map_err(|e| format!("chat_grant: {e}"))?;
-        let expected_file =
-            std::fs::canonicalize(&ref_path).unwrap_or_else(|_| ref_path.clone());
+        let (grant, _) = ax
+            .app
+            .chat_grant()
+            .map_err(|e| format!("chat_grant: {e}"))?;
+        let expected_file = std::fs::canonicalize(&ref_path).unwrap_or_else(|_| ref_path.clone());
         assert!(
             grant.folders.iter().any(|f| {
                 std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()) == expected_file

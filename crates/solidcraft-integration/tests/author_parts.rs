@@ -6913,7 +6913,10 @@ fn tht_and_grid_parts_have_explicit_marking_surfaces() {
         let s = &part.surfaces[0];
         assert_eq!(s.name, "front", "{rel}");
         let SurfaceGeometry::Plane(area) = &s.geometry else {
-            panic!("{rel}: expected planar marking surface, got {:?}", s.geometry);
+            panic!(
+                "{rel}: expected planar marking surface, got {:?}",
+                s.geometry
+            );
         };
         let o = area.origin();
         let sz = area.size();
@@ -6992,7 +6995,10 @@ fn tht_and_grid_parts_have_explicit_marking_surfaces() {
         let s = &part.surfaces[0];
         assert_eq!(s.name, "sleeve", "{rel}");
         let SurfaceGeometry::Cylinder(cyl) = &s.geometry else {
-            panic!("{rel}: expected cylindrical marking surface, got {:?}", s.geometry);
+            panic!(
+                "{rel}: expected cylindrical marking surface, got {:?}",
+                s.geometry
+            );
         };
         let b = cyl.base();
         approx(b[0], -0.4 * 6.5, "axial sleeve base.x");
@@ -7134,7 +7140,11 @@ fn g7a_gull_wing_and_tabbed_tight_foot_and_vssop_evaluate_cleanly() {
         vals.insert("lead_thickness".into(), nm_val(0.16));
         vals.insert("foot_length".into(), nm_val(0.45));
         let part = part_file::evaluate(&bytes, &vals).expect("gull-wing DBV evaluate");
-        assert!(!part.blocked(), "gull-wing DBV blocked: {:?}", part.findings);
+        assert!(
+            !part.blocked(),
+            "gull-wing DBV blocked: {:?}",
+            part.findings
+        );
         assert!(!part.bodies.is_empty());
     }
 

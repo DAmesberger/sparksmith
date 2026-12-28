@@ -564,8 +564,7 @@ impl Session {
                     .instances
                     .iter()
                     .filter(|inst| {
-                        project.placement_of(inst.id).is_none()
-                            && board_placeable(project, inst.id)
+                        project.placement_of(inst.id).is_none() && board_placeable(project, inst.id)
                     })
                     .map(|inst| inst.designator.clone())
                     .collect()
@@ -641,11 +640,7 @@ impl Session {
                     ),
                 )));
             }
-            let normalize = |s: &str| {
-                s.trim()
-                    .to_ascii_lowercase()
-                    .replace([' ', '-'], "_")
-            };
+            let normalize = |s: &str| s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
             let wanted = normalize(raw_id);
             let wanted_short = match wanted.as_str() {
                 "a" => Some("option_a"),
@@ -656,12 +651,9 @@ impl Session {
             let Some(option) = cached.options.iter().find(|opt| {
                 let oid = normalize(&opt.id);
                 let olabel = normalize(&opt.label);
-                oid == wanted
-                    || olabel == wanted
-                    || wanted_short.is_some_and(|short| oid == short)
+                oid == wanted || olabel == wanted || wanted_short.is_some_and(|short| oid == short)
             }) else {
-                let available: Vec<&str> =
-                    cached.options.iter().map(|o| o.id.as_str()).collect();
+                let available: Vec<&str> = cached.options.iter().map(|o| o.id.as_str()).collect();
                 return Err(crate::Error::Document(sparksmith_core::Error::NotFound(
                     format!(
                         "plan.apply_option: unknown option_id `{raw_id}`; available cached options: [{}]",

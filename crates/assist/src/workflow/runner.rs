@@ -239,10 +239,10 @@ pub fn run_workflow(
     }
     let mut given_inputs = run.inputs;
     let resume_plan = if let Some(start_step) = run.start_step {
-        let assessment =
-            desk::with(desk, |session| resume::analyze_session_progress(session)).ok_or_else(
-                || Error::Config("could not inspect the open board to resolve start_step".into()),
-            )?;
+        let assessment = desk::with(desk, |session| resume::analyze_session_progress(session))
+            .ok_or_else(|| {
+                Error::Config("could not inspect the open board to resolve start_step".into())
+            })?;
         let target_id = match start_step {
             StartStep::AutoDetect => assessment.recommended_step.clone(),
             StartStep::Stage(id) => id,

@@ -1471,12 +1471,8 @@ mod tests {
             "oshpark",
             vec![layer_count],
         )?;
-        let entries_no_rb = compute_fab_compatibility(
-            &project,
-            &manifest,
-            &[aisler_no_rb, oshpark_no_rb],
-            None,
-        );
+        let entries_no_rb =
+            compute_fab_compatibility(&project, &manifest, &[aisler_no_rb, oshpark_no_rb], None);
         sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries_no_rb)?;
         assert!(entries_no_rb[0].compatible);
         assert!(!entries_no_rb[0].readback_verified);
@@ -1602,9 +1598,7 @@ mod tests {
             Some(&pcbway_pkg),
         );
         assert!(
-            entries_unverified_pkg
-                .iter()
-                .all(|e| !e.readback_verified),
+            entries_unverified_pkg.iter().all(|e| !e.readback_verified),
             "archive with unverified extra BOM/CPL files must never set readback_verified"
         );
         Ok(())
@@ -1764,8 +1758,18 @@ mod tests {
         let single = showcase_project()?;
         let layer_count = single.stackup.copper.len() as u32;
         let profiles = vec![
-            make_fab_profile("aisler-4-layer", "AISLER 4-layer", "aisler", vec![layer_count])?,
-            make_fab_profile("pcbway-4-layer", "PCBWay 4-layer", "pcbway", vec![layer_count])?,
+            make_fab_profile(
+                "aisler-4-layer",
+                "AISLER 4-layer",
+                "aisler",
+                vec![layer_count],
+            )?,
+            make_fab_profile(
+                "pcbway-4-layer",
+                "PCBWay 4-layer",
+                "pcbway",
+                vec![layer_count],
+            )?,
             make_fab_profile(
                 "oshpark-4-layer",
                 "OSH Park 4-layer",
@@ -1824,13 +1828,18 @@ mod tests {
                     msg.contains("fabrication.panel_order_unsupported"),
                     "unexpected error for {fab_id}: {msg}"
                 ),
-                other => return Err(format!("expected Export error for {fab_id}, got {other}").into()),
+                other => {
+                    return Err(format!("expected Export error for {fab_id}, got {other}").into());
+                }
             }
 
             // Ensure normal single-board orders still succeed for enabled providers
             // (and AISLER fails cleanly with the ODB++ temporary-disable error).
             let ok_report = check_fab_profile_compatibility(&single, fab_id, &profiles);
-            assert!(ok_report.is_orderable(), "{fab_id} single board: {ok_report:#?}");
+            assert!(
+                ok_report.is_orderable(),
+                "{fab_id} single board: {ok_report:#?}"
+            );
             if provider == FabProviderId::Aisler {
                 let err = build_verified_fab_zip(&single, provider, "Single Board")
                     .err()
@@ -1899,7 +1908,8 @@ mod tests {
     }
 
     #[test]
-    fn prepare_fab_order_and_zip_export_identical_refilled_copper_for_stricter_profile() -> Fallible {
+    fn prepare_fab_order_and_zip_export_identical_refilled_copper_for_stricter_profile() -> Fallible
+    {
         use sparksmith_core::rules::CopperObject;
 
         let project = showcase_project()?;
@@ -1925,8 +1935,7 @@ mod tests {
             ),
         )?;
 
-        let prepared =
-            prepare_fab_order(&project, "pcbway", std::slice::from_ref(&strict_pcbway));
+        let prepared = prepare_fab_order(&project, "pcbway", std::slice::from_ref(&strict_pcbway));
         assert!(prepared.report.is_orderable(), "{:#?}", prepared.report);
         let snapshot = prepared
             .snapshot()

@@ -461,9 +461,17 @@ fn a_bend_room_above_half_lead_thickness_is_made_and_less_is_refused() {
         sdk::generate::<Tabbed>(&request(Scope::Component, &params))
     };
     // TI DBV SOT-23-6 (`0789`) exact midpoints: room = 0.15 mm > 0.08 mm = t / 2.
-    assert!(sot(450_000, 160_000).is_ok(), "{:?}", sot(450_000, 160_000).err());
+    assert!(
+        sot(450_000, 160_000).is_ok(),
+        "{:?}",
+        sot(450_000, 160_000).err()
+    );
     // Boundary at t = 0.15 mm: room = 0.075001 mm succeeds, 0.075 mm (= t / 2) is refused.
-    assert!(sot(524_999, 150_000).is_ok(), "{:?}", sot(524_999, 150_000).err());
+    assert!(
+        sot(524_999, 150_000).is_ok(),
+        "{:?}",
+        sot(524_999, 150_000).err()
+    );
     let refused = sot(525_000, 150_000).err().unwrap_or_default();
     assert!(
         refused.iter().any(|p| p.field.as_deref() == Some("span")
@@ -649,7 +657,11 @@ fn component_name_reflects_package_construction_family() -> Result<(), Vec<Probl
         Scope::Component,
         &preset("tabbed-plcc4-5050-ws2812b"),
     ))?;
-    let plcc_name = plcc.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    let plcc_name = plcc
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or("");
     assert!(
         plcc_name.starts_with("PLCC-4 LED"),
         "expected PLCC description for led_plcc, got: {plcc_name}"
@@ -660,14 +672,22 @@ fn component_name_reflects_package_construction_family() -> Result<(), Vec<Probl
     );
 
     let sot23 = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-sot-23-5")))?;
-    let sot23_name = sot23.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    let sot23_name = sot23
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or("");
     assert!(
         sot23_name.starts_with("SOT 5 leads"),
         "expected SOT description for SOT-23-5, got: {sot23_name}"
     );
 
     let sot666 = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-sot-666")))?;
-    let sot666_name = sot666.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    let sot666_name = sot666
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or("");
     assert!(
         sot666_name.starts_with("SOT flat 6 leads"),
         "expected SOT flat description for SOT-666, got: {sot666_name}"
@@ -683,7 +703,11 @@ fn component_name_reflects_package_construction_family() -> Result<(), Vec<Probl
     );
 
     let dpak = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-dpak")))?;
-    let dpak_name = dpak.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    let dpak_name = dpak
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or("");
     assert!(
         dpak_name.starts_with("DPAK 2 leads"),
         "expected DPAK description for DPAK, got: {dpak_name}"

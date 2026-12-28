@@ -98,8 +98,10 @@ impl RoutingContext {
             for s in &drawing.strokes {
                 let is_leader = (s.width - scene::WIRE_MM).abs() < 1e-6 && !s.filled;
                 if is_leader {
-                    self.label_obstacles
-                        .push((obs_net, s.shape.bounds(s.width).inflated(LABEL_STUB_MARGIN_MM)));
+                    self.label_obstacles.push((
+                        obs_net,
+                        s.shape.bounds(s.width).inflated(LABEL_STUB_MARGIN_MM),
+                    ));
                 } else {
                     let b = s.shape.bounds(s.width);
                     core_bounds = Some(match core_bounds {
@@ -1465,7 +1467,10 @@ pub(super) fn build_routing_context(
             }
             for t in unit.texts.iter().chain(&unit.fields) {
                 if !t.text.trim().is_empty() {
-                    text_keepouts.push(t.bounds(scene::LABEL_METRIC).inflated(TEXT_KEEPOUT_MARGIN_MM));
+                    text_keepouts.push(
+                        t.bounds(scene::LABEL_METRIC)
+                            .inflated(TEXT_KEEPOUT_MARGIN_MM),
+                    );
                 }
             }
             for pin in &unit.pins {

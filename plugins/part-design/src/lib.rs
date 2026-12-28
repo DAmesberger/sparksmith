@@ -1266,10 +1266,8 @@ fn described(view: &str, preset: bool) -> Result<Described, String> {
             Some((key.clone(), value))
         })
         .collect();
-    let preset_params: BTreeMap<String, String> = preset
-        .into_iter()
-        .map(|(k, v)| (k, v.0))
-        .collect();
+    let preset_params: BTreeMap<String, String> =
+        preset.into_iter().map(|(k, v)| (k, v.0)).collect();
     Ok(Described {
         list,
         lengths,
@@ -1866,12 +1864,7 @@ fn part_number(part: &str) -> &str {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len()
-            && trimmed[i..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace)
-        {
+        while i < bytes.len() && trimmed[i..].chars().next().is_some_and(char::is_whitespace) {
             i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
         }
         let start = i;
@@ -1923,9 +1916,7 @@ pub(crate) fn is_ep_pin_row(row: &pins::Seen) -> bool {
             || low.contains("heatsink")
             || low.contains("epad")
     };
-    is_ep_token(&row.number)
-        || mentions_ep(&row.name)
-        || row.labels.iter().any(|l| mentions_ep(l))
+    is_ep_token(&row.number) || mentions_ep(&row.name) || row.labels.iter().any(|l| mentions_ep(l))
 }
 
 fn ask(state: &mut State, what: &str, phase: Phase) -> Vec<Request> {
@@ -2402,7 +2393,10 @@ fn decided(
         if state.drawing_read && !forms::is_unread_form(&state.form) {
             requests.extend(custom_pkg::start(state));
         } else {
-            requests.extend(unmade_from_drawing(state, forms::UnmadeReason::UnreadDrawing));
+            requests.extend(unmade_from_drawing(
+                state,
+                forms::UnmadeReason::UnreadDrawing,
+            ));
         }
         return requests;
     }
@@ -4034,11 +4028,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     // A row too large for one edit: its other functions next,
                     // read again from the answer.
                     if state.pin_more == 0 {
-                        let ep_in_chunk = state
-                            .chunk_rows
-                            .iter()
-                            .filter(|r| is_ep_pin_row(r))
-                            .count() as u32;
+                        let ep_in_chunk =
+                            state.chunk_rows.iter().filter(|r| is_ep_pin_row(r)).count() as u32;
                         state.ep_terminals = state.ep_terminals.saturating_add(ep_in_chunk);
                         pins::written(&mut state)
                     } else {
@@ -4075,11 +4066,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     pins::note_renamed(&mut state, &view);
                     state.pin_more_sent = state.pin_more_sent.saturating_add(1);
                     if state.pin_more_sent > state.pin_more {
-                        let ep_in_chunk = state
-                            .chunk_rows
-                            .iter()
-                            .filter(|r| is_ep_pin_row(r))
-                            .count() as u32;
+                        let ep_in_chunk =
+                            state.chunk_rows.iter().filter(|r| is_ep_pin_row(r)).count() as u32;
                         state.ep_terminals = state.ep_terminals.saturating_add(ep_in_chunk);
                         pins::written(&mut state)
                     } else {
@@ -4560,9 +4548,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             }
                         }
                     }
-                    if state.open.iter().any(|o| {
-                        matches!(o.what.as_str(), "printed" | "drawn" | "drawn-outer")
-                    }) {
+                    if state
+                        .open
+                        .iter()
+                        .any(|o| matches!(o.what.as_str(), "printed" | "drawn" | "drawn-outer"))
+                    {
                         extra_requests
                     } else {
                         // On datasheets where a separate `land_pattern` page pairs
@@ -4704,9 +4694,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 #[serde(rename = "/text", default)]
                                 text: String,
                             }
-                            if let Ok(read_text) = crate::decoded::<Text>(&view, "the engine's reply")
+                            if let Ok(read_text) =
+                                crate::decoded::<Text>(&view, "the engine's reply")
                                 && let publish::EarlyOrderingCheck::Inadmissible { page, reason } =
-                                    publish::check_early_ordering_admissibility(&state, &read_text.text)
+                                    publish::check_early_ordering_admissibility(
+                                        &state,
+                                        &read_text.text,
+                                    )
                             {
                                 let reqs =
                                     publish::start_early_ordering_check(&mut state, page, reason);
@@ -4870,11 +4864,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             forms: BTreeMap<String, forms::Family>,
                         }
                         let mut gens: Vec<String> = match refusal {
-                            None if !cut => crate::decoded::<AllForms>(&view, "the bundle's forms")?
-                                .forms
-                                .into_values()
-                                .flat_map(|f| f.compatible_generators())
-                                .collect(),
+                            None if !cut => {
+                                crate::decoded::<AllForms>(&view, "the bundle's forms")?
+                                    .forms
+                                    .into_values()
+                                    .flat_map(|f| f.compatible_generators())
+                                    .collect()
+                            }
                             _ => Vec::new(),
                         };
                         gens.sort();
@@ -5002,7 +4998,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             ask(&mut state, "choose", Phase::Choosing)
                         }
                         (true, 0) => {
-                            let why = if state.form_generators.as_deref().is_some_and(<[String]>::is_empty) {
+                            let why = if state
+                                .form_generators
+                                .as_deref()
+                                .is_some_and(<[String]>::is_empty)
+                            {
                                 "No shipped generator preset supports this package form.".into()
                             } else if state.code_none {
                                 format!(
@@ -5114,10 +5114,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             "unsupported_package_form: preset {rejected_preset} ({rejected_gen}) has {key}={actual}, contradicting form {} (requires {key}={expected})",
                             state.form,
                         );
-                        let summary = cut_to(
-                            &format!("{}: {why}.", state.part),
-                            limits::NAME_BYTES,
-                        );
+                        let summary =
+                            cut_to(&format!("{}: {why}.", state.part), limits::NAME_BYTES);
                         let mut requests = vec![Request::Record {
                             decisions: vec![
                                 generator_decision(&state, None, Status::Open),
@@ -5125,7 +5123,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             ],
                         }];
                         let res = result(&state, PATH_FROM_DRAWING, FROM_DRAWING, "");
-                        requests.extend(end(&mut state, Phase::Done, Outcome::Partial, summary, res));
+                        requests.extend(end(
+                            &mut state,
+                            Phase::Done,
+                            Outcome::Partial,
+                            summary,
+                            res,
+                        ));
                         requests
                     } else {
                         state.form_constraints.clear();
@@ -5547,10 +5551,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 Some(why) => refused(&mut state, "pages", Phase::Pages, limit, why),
                                 None => {
                                     state.pages = pages;
-                                    if let Some(desc) = found
-                                        .description
-                                        .as_deref()
-                                        .and_then(clean_description)
+                                    if let Some(desc) =
+                                        found.description.as_deref().and_then(clean_description)
                                     {
                                         state.description = desc;
                                     }
@@ -6023,9 +6025,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 values,
                 actor,
             },
-        )
-            if id != 0 && id == state.values_item =>
-        {
+        ) if id != 0 && id == state.values_item => {
             let requests = values::input_by(&mut state, &action, &values, &actor);
             (state, requests)
         }
@@ -6037,9 +6037,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 values,
                 actor,
             },
-        )
-            if id != 0 && id == state.modes.item =>
-        {
+        ) if id != 0 && id == state.modes.item => {
             let requests = modes::input_by(&mut state, &action, &values, &actor);
             (state, requests)
         }
@@ -6084,12 +6082,7 @@ pub(crate) fn advance_after_pin_cite(state: &mut State) -> Vec<Request> {
 /// value `"18-20"` / `"18"` / `"give_up"`, validates against the document's
 /// page count and [`MAX_PIN_TABLE_PAGES`], and re-reads the widened range
 /// without losing settled earlier stages.
-fn handle_pages_revise(
-    state: &mut State,
-    action: &str,
-    values: &str,
-    actor: &str,
-) -> Vec<Request> {
+fn handle_pages_revise(state: &mut State, action: &str, values: &str, actor: &str) -> Vec<Request> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Fields {
@@ -6668,7 +6661,10 @@ mod tests {
         };
         assert_eq!(forms_want, &vec!["/forms/castellated-module".to_string()]);
         let (state, reqs) = step(Some(state), reply_ok(*forms_id, "{}"))?;
-        assert!(state.custom.active, "readable drawing with no preset/family routes to custom package");
+        assert!(
+            state.custom.active,
+            "readable drawing with no preset/family routes to custom package"
+        );
         assert_eq!(state.phase, Phase::CustomPackage);
         assert!(
             reqs.iter().any(|r| matches!(
@@ -6701,7 +6697,10 @@ mod tests {
                 r#"{"/presets/0/why":"named BGA-64","/presets/*/fits":[true],"/presets/*/generator":["gull-wing"],"/presets/*/preset":["gull-wing-soic-8-3.9"]}"#,
             ),
         )?;
-        assert!(state.preset.is_empty(), "gull-wing must never match ball-grid");
+        assert!(
+            state.preset.is_empty(),
+            "gull-wing must never match ball-grid"
+        );
         assert!(state.generator.is_empty());
 
         // 3. square-lga blocks incompatible no-lead preset and routes to ground-up custom package
@@ -6725,7 +6724,10 @@ mod tests {
             ),
         )?;
         assert!(state.preset.is_empty());
-        assert!(state.custom.active, "readable square-lga must enter ground-up custom package");
+        assert!(
+            state.custom.active,
+            "readable square-lga must enter ground-up custom package"
+        );
         assert_eq!(state.phase, Phase::CustomPackage);
         assert!(
             reqs.iter().any(|r| matches!(
@@ -6771,7 +6773,8 @@ mod tests {
     }
 
     #[test]
-    fn mounting_forwarding_hybrid_confirmation_and_custom_package_lifecycle() -> Result<(), String> {
+    fn mounting_forwarding_hybrid_confirmation_and_custom_package_lifecycle() -> Result<(), String>
+    {
         let reply_ok = |id: u32, view: &str| Event::Reply {
             id,
             handle: String::new(),
@@ -6994,7 +6997,10 @@ mod tests {
                 samples: Vec::new(),
             },
         )?;
-        let Some(Request::Data { id: binspect_id, .. }) = reqs.first() else {
+        let Some(Request::Data {
+            id: binspect_id, ..
+        }) = reqs.first()
+        else {
             return Err(format!("expected custom-body-inspect: {reqs:?}"));
         };
         let (state, reqs) = step(
@@ -7072,7 +7078,9 @@ mod tests {
         assert!(state.custom.active);
         assert_eq!(state.phase, Phase::CustomPackage);
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")
+            ),
             "{reqs:?}"
         );
         Ok(())
@@ -7106,7 +7114,11 @@ mod tests {
             let Request::Call { params, .. } = req else {
                 return Err(format!("expected library.value_on_page call: {req:?}"));
             };
-            let expected_page = if at == 0 { "\"page\":584" } else { "\"page\":585" };
+            let expected_page = if at == 0 {
+                "\"page\":584"
+            } else {
+                "\"page\":585"
+            };
             assert!(
                 params.contains(expected_page),
                 "param {} expected {expected_page}, got {params}",
@@ -7224,12 +7236,10 @@ mod tests {
             );
             let (state, reqs) = step(Some(state), reply_ok(*match_id, &match_view))?;
             let Some(Request::Call {
-                id: desc_id,
-                entry,
-                ..
-            }) = reqs
-                .iter()
-                .find(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generators"))
+                id: desc_id, entry, ..
+            }) = reqs.iter().find(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.generators"),
+            )
             else {
                 return Err(format!("expected describe call: {reqs:?}"));
             };
@@ -7241,7 +7251,8 @@ mod tests {
         };
 
         let flat_view = r#"{"/forms/dual-flat-lead":{"generator":"tabbed","set":{"construction":"flat","tab":"none"}}}"#;
-        let plcc_view = r#"{"/preset_forms/plcc":{"generator":"tabbed","set":{"construction":"led_plcc"}}}"#;
+        let plcc_view =
+            r#"{"/preset_forms/plcc":{"generator":"tabbed","set":{"construction":"led_plcc"}}}"#;
 
         // 1. Negative control: 5050 + dual-flat-lead vs tabbed-plcc4-5050-ws2812b (led_plcc) -> BLOCKED
         let (state, reqs) = run_case(
@@ -7252,10 +7263,15 @@ mod tests {
             "tabbed-plcc4-5050-ws2812b",
             "led_plcc",
         )?;
-        assert!(state.preset.is_empty(), "contradictory preset must be cleared");
+        assert!(
+            state.preset.is_empty(),
+            "contradictory preset must be cleared"
+        );
         assert_eq!(state.form_diagnostic, "unsupported_package_form");
         assert!(
-            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            !reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")
+            ),
             "must never advance to values-pages on contradiction: {reqs:?}"
         );
         assert!(
@@ -7277,10 +7293,15 @@ mod tests {
             "tabbed-sot-666",
             "flat",
         )?;
-        assert!(state.preset.is_empty(), "contradictory preset must be cleared");
+        assert!(
+            state.preset.is_empty(),
+            "contradictory preset must be cleared"
+        );
         assert_eq!(state.form_diagnostic, "unsupported_package_form");
         assert!(
-            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            !reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")
+            ),
             "must never advance to values-pages on contradiction: {reqs:?}"
         );
         assert!(
@@ -7305,7 +7326,9 @@ mod tests {
         assert_eq!(state.preset, "tabbed-plcc4-5050-ws2812b");
         assert!(state.form_diagnostic.is_empty());
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")
+            ),
             "matching PLCC preset must advance to values-pages: {reqs:?}"
         );
 
@@ -7321,7 +7344,9 @@ mod tests {
         assert_eq!(state.preset, "tabbed-sot-666");
         assert!(state.form_diagnostic.is_empty());
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")
+            ),
             "matching dual-flat-lead preset must advance to values-pages: {reqs:?}"
         );
 
@@ -7381,7 +7406,10 @@ mod tests {
             })
             .ok_or("expected recorded pub-maker decision")?;
         let ans = recorded.answer.as_ref().ok_or("missing answer")?;
-        assert_eq!(ans.by, "agent", "headless agent choice must record by=agent");
+        assert_eq!(
+            ans.by, "agent",
+            "headless agent choice must record by=agent"
+        );
         assert!(
             !ans.why.to_ascii_lowercase().contains("person"),
             "agent choice prose must never mention person: {}",
@@ -7411,7 +7439,8 @@ mod tests {
     }
 
     #[test]
-    fn d3_agent_cannot_override_refused_marking_lands_or_pin_direction_checks() -> Result<(), String> {
+    fn d3_agent_cannot_override_refused_marking_lands_or_pin_direction_checks() -> Result<(), String>
+    {
         // 1. Refused marking check (`mark-check` + `apply`) by agent must be refused.
         let mut mark_state = started("JSCJ MMBT3904")?;
         mark_state.open.clear();
@@ -7444,21 +7473,29 @@ mod tests {
             },
         )?;
         assert!(
-            !mark_reqs.iter().any(|r| matches!(r, Request::Record { .. })),
+            !mark_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Record { .. })),
             "agent override of refused marking must never record a decision: {mark_reqs:?}"
         );
         assert!(
-            !mark_reqs
-                .iter()
-                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")),
+            !mark_reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")
+            ),
             "agent override of refused marking must never apply marking: {mark_reqs:?}"
         );
         assert!(
-            mark_reqs.iter().any(|r| matches!(r, Request::Item { layout, .. } if layout == "marking")),
+            mark_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Item { layout, .. } if layout == "marking")),
             "agent override must re-open marking check with refusal note: {mark_reqs:?}"
         );
         assert!(
-            after_agent_mark.marking.note.to_ascii_lowercase().contains("agent"),
+            after_agent_mark
+                .marking
+                .note
+                .to_ascii_lowercase()
+                .contains("agent"),
             "refusal note should explain agent cannot override: {}",
             after_agent_mark.marking.note
         );
@@ -7505,15 +7542,22 @@ mod tests {
             },
         )?;
         assert!(
-            !lands_reqs.iter().any(|r| matches!(r, Request::Record { .. })),
+            !lands_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Record { .. })),
             "agent keep override on mismatched lands must never record a decision: {lands_reqs:?}"
         );
         assert!(
-            lands_reqs.iter().any(|r| matches!(r, Request::Item { layout, .. } if layout == "lands")),
+            lands_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Item { layout, .. } if layout == "lands")),
             "agent keep override must re-open lands item: {lands_reqs:?}"
         );
         assert!(
-            after_agent_lands.note.to_ascii_lowercase().contains("agent"),
+            after_agent_lands
+                .note
+                .to_ascii_lowercase()
+                .contains("agent"),
             "refusal note should explain agent cannot override lands: {}",
             after_agent_lands.note
         );
@@ -7637,7 +7681,9 @@ mod tests {
                 Request::Decide { id, decision, .. } if decision.id == "pages/revise" => Some(*id),
                 _ => None,
             })
-            .ok_or_else(|| format!("expected page-revision prompt instead of giving up: {reqs:?}"))?;
+            .ok_or_else(|| {
+                format!("expected page-revision prompt instead of giving up: {reqs:?}")
+            })?;
 
         let (revised, next_reqs) = step(
             Some(state),
@@ -7650,7 +7696,10 @@ mod tests {
         )?;
         assert_eq!(revised.pages.pin_table, 18);
         assert_eq!(revised.pages.pin_table_last, 20);
-        assert_eq!(revised.attempt, 1, "revising pages must reset attempt counter");
+        assert_eq!(
+            revised.attempt, 1,
+            "revising pages must reset attempt counter"
+        );
         assert!(
             next_reqs
                 .iter()
@@ -7675,9 +7724,14 @@ mod tests {
                 actor: "agent".into(),
             },
         )?;
-        assert_eq!(after_bad.pages.pin_table, 18, "oversized range must not overwrite pages");
+        assert_eq!(
+            after_bad.pages.pin_table, 18,
+            "oversized range must not overwrite pages"
+        );
         assert!(
-            bad_reqs.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.id == "pages/revise")),
+            bad_reqs.iter().any(
+                |r| matches!(r, Request::Decide { decision, .. } if decision.id == "pages/revise")
+            ),
             "oversized range must re-open pages/revise: {bad_reqs:?}"
         );
         Ok(())
@@ -7824,12 +7878,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!check_ids.is_empty(), "expected value_on_page checks: {reqs:?}");
+        assert!(
+            !check_ids.is_empty(),
+            "expected value_on_page checks: {reqs:?}"
+        );
         let mut last_reqs = Vec::new();
         for call_id in check_ids {
             let (next_st, next_reqs) = step(
                 Some(st),
-                reply_ok(call_id, r#"{"/found":true,"/page_text":"text","/matches/*/words":["2.46"]}"#),
+                reply_ok(
+                    call_id,
+                    r#"{"/found":true,"/page_text":"text","/matches/*/words":["2.46"]}"#,
+                ),
             )?;
             st = next_st;
             last_reqs = next_reqs;
@@ -7843,9 +7903,18 @@ mod tests {
                 _ => None,
             })
             .ok_or_else(|| format!("expected library.generate_part call: {last_reqs:?}"))?;
-        assert!(make_params.contains("\"ep_width\":2460000"), "{make_params}");
-        assert!(make_params.contains("\"ep_length\":3550000"), "{make_params}");
-        assert!(make_params.contains("\"ep_terminal\":\"PAD\""), "{make_params}");
+        assert!(
+            make_params.contains("\"ep_width\":2460000"),
+            "{make_params}"
+        );
+        assert!(
+            make_params.contains("\"ep_length\":3550000"),
+            "{make_params}"
+        );
+        assert!(
+            make_params.contains("\"ep_terminal\":\"PAD\""),
+            "{make_params}"
+        );
 
         // 2. Negative control: non-EP gull-wing package keeps ep_width/ep_length omitted.
         let mut st_no_ep = started("Texas Instruments SN74HC595DR")?;
@@ -7920,7 +7989,8 @@ mod tests {
         assert!(
             mv_map
                 .get("params")
-                .is_some_and(|p| p.to_lowercase().contains("keepout") || p.to_lowercase().contains("keep-out")),
+                .is_some_and(|p| p.to_lowercase().contains("keepout")
+                    || p.to_lowercase().contains("keep-out")),
             "module values prompt must explicitly ask for antenna/copper keep-out zone: {mv_map:?}"
         );
         st.open.clear();
@@ -7944,10 +8014,22 @@ mod tests {
             Some(st),
             reply_ok(s_id, r#"{"/stated":{"count":40,"pitch":{"value":"1.27"}}}"#),
         )?;
-        assert_eq!(st.read_params.get("keepout"), Some(&lengths::Param::Flag(true)));
-        assert_eq!(st.read_params.get("keepout_left"), Some(&lengths::Param::Whole(15_000_000)));
-        assert_eq!(st.read_params.get("keepout_right"), Some(&lengths::Param::Whole(15_000_000)));
-        assert_eq!(st.read_params.get("keepout_top"), Some(&lengths::Param::Whole(15_000_000)));
+        assert_eq!(
+            st.read_params.get("keepout"),
+            Some(&lengths::Param::Flag(true))
+        );
+        assert_eq!(
+            st.read_params.get("keepout_left"),
+            Some(&lengths::Param::Whole(15_000_000))
+        );
+        assert_eq!(
+            st.read_params.get("keepout_right"),
+            Some(&lengths::Param::Whole(15_000_000))
+        );
+        assert_eq!(
+            st.read_params.get("keepout_top"),
+            Some(&lengths::Param::Whole(15_000_000))
+        );
         // Must verify keepout dimensions against datasheet via library.value_on_page!
         let keepout_checks: Vec<_> = reqs
             .iter()
@@ -7967,12 +8049,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!check_ids.is_empty(), "expected value_on_page checks: {reqs:?}");
+        assert!(
+            !check_ids.is_empty(),
+            "expected value_on_page checks: {reqs:?}"
+        );
         let mut pending_reqs = Vec::new();
         for call_id in check_ids {
             let (next_st, next_reqs) = step(
                 Some(st),
-                reply_ok(call_id, r#"{"/found":true,"/page_text":"text","/matches/*/words":["15 mm"]}"#),
+                reply_ok(
+                    call_id,
+                    r#"{"/found":true,"/page_text":"text","/matches/*/words":["15 mm"]}"#,
+                ),
             )?;
             st = next_st;
             pending_reqs = next_reqs;
@@ -7987,9 +8075,18 @@ mod tests {
             })
             .ok_or_else(|| format!("expected library.generate_part call: {pending_reqs:?}"))?;
         assert!(make_params.contains("\"keepout\":true"), "{make_params}");
-        assert!(make_params.contains("\"keepout_left\":15000000"), "{make_params}");
-        assert!(make_params.contains("\"keepout_right\":15000000"), "{make_params}");
-        assert!(make_params.contains("\"keepout_top\":15000000"), "{make_params}");
+        assert!(
+            make_params.contains("\"keepout_left\":15000000"),
+            "{make_params}"
+        );
+        assert!(
+            make_params.contains("\"keepout_right\":15000000"),
+            "{make_params}"
+        );
+        assert!(
+            make_params.contains("\"keepout_top\":15000000"),
+            "{make_params}"
+        );
 
         // 2. Negative control: unprinted keep-out dimension on text page MUST be refused!
         let mut st_bad = started("Espressif ESP32-S3-WROOM-1-N8")?;
@@ -8005,7 +8102,11 @@ mod tests {
         st_bad.preset = "module-esp32-s3-wroom-1".into();
         st_bad.attempts_values = 3;
         st_bad.attempt = 1;
-        st_bad.lengths = vec!["keepout_left".into(), "keepout_right".into(), "keepout_top".into()];
+        st_bad.lengths = vec![
+            "keepout_left".into(),
+            "keepout_right".into(),
+            "keepout_top".into(),
+        ];
         st_bad.values = "blob:esp-bad".into();
         st_bad.open.clear();
         let p_bad = open(&mut st_bad, "params", 0);
@@ -8030,11 +8131,15 @@ mod tests {
             .ok_or_else(|| format!("expected value_on_page for keepout_top: {reqs:?}"))?;
         let (st_bad, reqs) = step(
             Some(st_bad),
-            reply_ok(check_id, r#"{"/found":false,"/page_text":"text","/words":"27 mm not found on page 45"}"#),
+            reply_ok(
+                check_id,
+                r#"{"/found":false,"/page_text":"text","/words":"27 mm not found on page 45"}"#,
+            ),
         )?;
         assert_eq!(st_bad.on_page, "missing");
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            reqs.iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
             "unprinted keepout dimension must refuse and re-ask package-values: {reqs:?}"
         );
 
@@ -8043,7 +8148,11 @@ mod tests {
         st_neg.generator = "module".into();
         st_neg.preset = "module-esp32-s3-wroom-1".into();
         st_neg.attempts_values = 3;
-        st_neg.lengths = vec!["keepout_left".into(), "keepout_right".into(), "keepout_top".into()];
+        st_neg.lengths = vec![
+            "keepout_left".into(),
+            "keepout_right".into(),
+            "keepout_top".into(),
+        ];
         st_neg.values = "blob:esp-neg".into();
         st_neg.open.clear();
         let p_neg = open(&mut st_neg, "params", 0);
@@ -8051,9 +8160,15 @@ mod tests {
             Some(st_neg),
             reply_ok(p_neg.id, r#"{"/params":{"keepout_left":"-5 mm"}}"#),
         )?;
-        assert_eq!(st_neg.phase, Phase::Values, "negative keepout must be refused back to Values");
+        assert_eq!(
+            st_neg.phase,
+            Phase::Values,
+            "negative keepout must be refused back to Values"
+        );
         assert!(
-            neg_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            neg_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
             "negative keepout must re-ask package-values: {neg_reqs:?}"
         );
         Ok(())
@@ -8114,7 +8229,11 @@ mod tests {
             },
         )?;
         assert_eq!(st_bad.phase, Phase::Pages);
-        assert!(bad_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "find-pages")));
+        assert!(
+            bad_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "find-pages"))
+        );
 
         // Valid separate `ordering_document` succeeds, omits `ordering` from `pages_to_read`,
         // and issues `read-ordering` after `read`!
@@ -8136,31 +8255,35 @@ mod tests {
         let read_id = ok_reqs
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_text" && params.contains("main.pdf") =>
-                {
-                    Some(*id)
-                }
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_text" && params.contains("main.pdf") => Some(*id),
                 _ => None,
             })
             .ok_or_else(|| format!("expected read call on main.pdf: {ok_reqs:?}"))?;
         let (st_ro, ro_reqs) = step(
             Some(st_ok),
-            reply_ok(read_id, r#"{"/text":"=== page 8 ===\nSOT-23 mechanical drawing"}"#),
+            reply_ok(
+                read_id,
+                r#"{"/text":"=== page 8 ===\nSOT-23 mechanical drawing"}"#,
+            ),
         )?;
         let ro_id = ro_reqs
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_text"
-                        && params.contains("ordering.pdf")
-                        && params.contains("\"pages\":\"2\"") =>
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_text"
+                    && params.contains("ordering.pdf")
+                    && params.contains("\"pages\":\"2\"") =>
                 {
                     Some(*id)
                 }
                 _ => None,
             })
-            .ok_or_else(|| format!("expected read-ordering call on ordering.pdf p.2: {ro_reqs:?}"))?;
+            .ok_or_else(|| {
+                format!("expected read-ordering call on ordering.pdf p.2: {ro_reqs:?}")
+            })?;
         let (st_pkg, pkg_reqs) = step(
             Some(st_ro),
             reply_ok(
@@ -8169,7 +8292,11 @@ mod tests {
             ),
         )?;
         assert_eq!(st_pkg.phase, Phase::Package);
-        assert!(pkg_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
+        assert!(
+            pkg_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package"))
+        );
 
         // Normalizing `ordering_document == document` clears `ordering_document`.
         let mut st_same = started("Acme AC9001TR")?;
@@ -8207,8 +8334,7 @@ mod tests {
             refusal: None,
             revision: None,
         };
-        let sparse_drawing =
-            "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
+        let sparse_drawing = "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
         assert!(non_marker_chars(sparse_drawing) >= 40);
         assert!(non_marker_chars(sparse_drawing) < SPARSE_PAGE_CHARS);
 
@@ -8262,7 +8388,11 @@ mod tests {
         let nv_entry = open(&mut st_novis, "verify", 0);
         let (st_nv_after, nv_reqs) = step(Some(st_novis), reply_ok(nv_entry.id, &view))?;
         assert_eq!(st_nv_after.phase, Phase::Package);
-        assert!(nv_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package")));
+        assert!(
+            nv_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package"))
+        );
         Ok(())
     }
 
@@ -8287,8 +8417,16 @@ mod tests {
         st.form_generators = Some(vec!["gull-wing".into()]);
         st.open.clear();
         let m_reqs = ask(&mut st, "match", Phase::Matching);
-        let Some(Request::Call { id: m_id, entry, params, .. }) = m_reqs.first() else {
-            return Err(format!("expected library.match_generators call: {m_reqs:?}"));
+        let Some(Request::Call {
+            id: m_id,
+            entry,
+            params,
+            ..
+        }) = m_reqs.first()
+        else {
+            return Err(format!(
+                "expected library.match_generators call: {m_reqs:?}"
+            ));
         };
         assert_eq!(entry, "library.match_generators");
         assert!(
@@ -8308,7 +8446,12 @@ mod tests {
         }"#;
         let (st_choose, choose_reqs) = step(Some(st), reply_ok(*m_id, multi_unnamed))?;
         assert!(!st_choose.choices_named);
-        let Some(Request::Decide { recommended, decision, .. }) = choose_reqs.first() else {
+        let Some(Request::Decide {
+            recommended,
+            decision,
+            ..
+        }) = choose_reqs.first()
+        else {
             return Err(format!("expected choose Decide: {choose_reqs:?}"));
         };
         assert!(
@@ -8341,7 +8484,14 @@ mod tests {
         st_rev.note = "A very long verification failure message ".repeat(6);
         st_rev.open.clear();
         let rev_reqs = ask(&mut st_rev, "pages-revise", Phase::Pins);
-        let [Request::Decide { id: rev_id, decision: rev_dec, .. }] = rev_reqs.as_slice() else {
+        let [
+            Request::Decide {
+                id: rev_id,
+                decision: rev_dec,
+                ..
+            },
+        ] = rev_reqs.as_slice()
+        else {
             return Err(format!("expected pages-revise Decide: {rev_reqs:?}"));
         };
         assert!(
@@ -8361,8 +8511,17 @@ mod tests {
                 actor: "person".into(),
             },
         )?;
-        let [Request::Decide { id: rev_id2, decision: rev_dec2, .. }] = reqs_rev1.as_slice() else {
-            return Err(format!("first revise_pages click must re-ask, not give up: {reqs_rev1:?}"));
+        let [
+            Request::Decide {
+                id: rev_id2,
+                decision: rev_dec2,
+                ..
+            },
+        ] = reqs_rev1.as_slice()
+        else {
+            return Err(format!(
+                "first revise_pages click must re-ask, not give up: {reqs_rev1:?}"
+            ));
         };
         assert_eq!(rev_dec2.id, "pages/revise");
         assert_eq!(st_rev1.page_revise_invalid, 1);
@@ -8375,7 +8534,10 @@ mod tests {
                 actor: "person".into(),
             },
         )?;
-        assert!(!st_rev2.gave_up.is_empty(), "2nd invalid revise click must gracefully give up");
+        assert!(
+            !st_rev2.gave_up.is_empty(),
+            "2nd invalid revise click must gracefully give up"
+        );
 
         // 2. F9 EP `pin-ep-cite` -> `pin-page-image` (`2189`): package drawing without text triggers
         //    `pin-page-image` for drawing page(s), and return in `handle_cite` keeps normal rows
@@ -8408,10 +8570,15 @@ mod tests {
         let ep_entry = open(&mut st_ep, "pin-ep-cite", 0);
         let (mut st_ep, ep_reqs) = step(
             Some(st_ep),
-            reply_ok(ep_entry.id, r#"{"/text":"=== page 22 ===\nOutline figure only\n=== page 23 ===\nLand figure only\n"}"#),
+            reply_ok(
+                ep_entry.id,
+                r#"{"/text":"=== page 22 ===\nOutline figure only\n=== page 23 ===\nLand figure only\n"}"#,
+            ),
         )?;
         assert!(
-            ep_reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            ep_reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "failed pin-ep-cite on vision host must request pin-page-image: {ep_reqs:?}"
         );
         assert_eq!(st_ep.pin_image_pages, vec![22, 23]);
@@ -8426,12 +8593,21 @@ mod tests {
                 _ => [].iter(),
             })
             .collect();
-        let d_vin = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
-        let d_ep = decs.iter().find(|d| d.id == "pin/EP").ok_or("missing pin/EP")?;
+        let d_vin = decs
+            .iter()
+            .find(|d| d.id == "pin/1")
+            .ok_or("missing pin/1")?;
+        let d_ep = decs
+            .iter()
+            .find(|d| d.id == "pin/EP")
+            .ok_or("missing pin/EP")?;
         assert_eq!(d_vin.status, Status::Settled);
         assert_eq!(d_vin.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
         assert_eq!(d_ep.status, Status::Unverified);
-        assert_eq!(d_ep.answer.as_ref().map(|a| a.by.as_str()), Some("page_image"));
+        assert_eq!(
+            d_ep.answer.as_ref().map(|a| a.by.as_str()),
+            Some("page_image")
+        );
 
         // 3. `1955` `package/code` unverified warning: distinguishes sparse-searchable text from
         //    image-only page and emits `package.code_unverified` flag!
@@ -8449,8 +8625,7 @@ mod tests {
         st_1955.attempt = 1;
         st_1955.open.clear();
         let v_entry = open(&mut st_1955, "verify", 0);
-        let sparse_drawing =
-            "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
+        let sparse_drawing = "=== page 5 ===\nPackage outline\nDimensions in mm (see figure)\nAll tolerances +/-0.05 mm\n";
         let view = json(&BTreeMap::from([("/text", sparse_drawing)]));
         let (st_after, reqs) = step(Some(st_1955), reply_ok(v_entry.id, &view))?;
         let recorded = reqs
@@ -8464,7 +8639,9 @@ mod tests {
             recorded.answer.as_ref().is_some_and(|a| a
                 .verified
                 .iter()
-                .any(|c| c.by == "written-on-page" && !c.ok && c.note.contains("sparse searchable text"))),
+                .any(|c| c.by == "written-on-page"
+                    && !c.ok
+                    && c.note.contains("sparse searchable text"))),
             "sparse-searchable drawing must be distinguished from image-only page: {recorded:?}"
         );
         assert!(
@@ -8592,10 +8769,17 @@ mod tests {
             last_reqs = reqs;
         }
         assert!(
-            last_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            last_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
             "missing drawn endpoints must retry values: {last_reqs:?}"
         );
-        assert_eq!(cur.not_printed.len(), 2, "both failed endpoints listed distinctly: {:?}", cur.not_printed);
+        assert_eq!(
+            cur.not_printed.len(),
+            2,
+            "both failed endpoints listed distinctly: {:?}",
+            cur.not_printed
+        );
         assert!(
             cur.not_printed.iter().any(|m| m.contains("1.1 mm"))
                 && cur.not_printed.iter().any(|m| m.contains("1.3 mm")),
@@ -8619,7 +8803,8 @@ mod tests {
         pr.not_printed.push("x".into());
         pr.unchecked.push("y".into());
         pr.drawn_check.push(("body_width".into(), 1_100_000));
-        pr.drawn_bounds.insert("body_width".into(), [1_100_000, 1_300_000]);
+        pr.drawn_bounds
+            .insert("body_width".into(), [1_100_000, 1_300_000]);
         let _ = pins::start(&mut pr);
         assert!(pr.param_list.is_empty());
         assert!(pr.lengths.is_empty());
@@ -8629,8 +8814,10 @@ mod tests {
         assert!(pr.drawn_check.is_empty());
         assert!(pr.drawn_bounds.is_empty());
 
-        pr.peripherals_sent.insert("SPI1".into(), pins::PeripheralTrack::default());
-        pr.peripherals_pending.push(("SPI1".into(), pins::PeripheralTrack::default()));
+        pr.peripherals_sent
+            .insert("SPI1".into(), pins::PeripheralTrack::default());
+        pr.peripherals_pending
+            .push(("SPI1".into(), pins::PeripheralTrack::default()));
         pr.committed_pins.push(("1".into(), "PA0".into(), false));
         let mut seen = pins::Seen::default();
         seen.number = "1".into();
@@ -8642,7 +8829,8 @@ mod tests {
         pr.pin_answer = "blob:ans".into();
         pr.type_map.insert("I".into(), vec!["input".into()]);
         pr.fn_map.insert("I".into(), vec!["input".into()]);
-        pr.role_kinds.insert("spi".into(), pins::RoleKind::default());
+        pr.role_kinds
+            .insert("spi".into(), pins::RoleKind::default());
         let _ = pins::counted(&mut pr);
         assert!(pr.peripherals_sent.is_empty());
         assert!(pr.peripherals_pending.is_empty());
@@ -8658,7 +8846,9 @@ mod tests {
         assert!(pr.fn_map.is_empty());
         assert!(pr.role_kinds.is_empty());
 
-        pr.rules.templates.insert("strapping".into(), rules::Template::default());
+        pr.rules
+            .templates
+            .insert("strapping".into(), rules::Template::default());
         let _ = next(&mut pr, Some(Stage::Rules));
         assert!(pr.rules.templates.is_empty());
 
@@ -8736,10 +8926,16 @@ mod tests {
         let mut st = make_state(true)?;
         let reqs_a1 = pins::handle_cite(&mut st, real_table, true);
         assert!(
-            !reqs_a1.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            !reqs_a1.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "attempt 1 mismatch must NEVER fall back to assist.document_page: {reqs_a1:?}"
         );
-        assert!(reqs_a1.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")));
+        assert!(
+            reqs_a1
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table"))
+        );
         assert_eq!(st.chunk_attempt, 2);
 
         // 2. On exhaustion (attempt 2 == attempts_pins), `pages/revise` offers 3rd candidate `"page_image"`
@@ -8799,19 +8995,25 @@ mod tests {
             })
             .find(|d| d.id == "pages/revise")
             .ok_or("missing recorded pages/revise decision")?;
-        assert_eq!(recorded_rev.answer.as_ref().map(|a| a.by.as_str()), Some("person"));
-        assert_eq!(recorded_rev.answer.as_ref().map(|a| a.value.as_str()), Some("page_image"));
+        assert_eq!(
+            recorded_rev.answer.as_ref().map(|a| a.by.as_str()),
+            Some("person")
+        );
+        assert_eq!(
+            recorded_rev.answer.as_ref().map(|a| a.value.as_str()),
+            Some("page_image")
+        );
         let img_id = reqs_esc
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_page" && params.contains("\"page\":4") =>
-                {
-                    Some(*id)
-                }
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_page" && params.contains("\"page\":4") => Some(*id),
                 _ => None,
             })
-            .ok_or_else(|| format!("expected assist.document_page after page_image answer: {reqs_esc:?}"))?;
+            .ok_or_else(|| {
+                format!("expected assist.document_page after page_image answer: {reqs_esc:?}")
+            })?;
 
         let (mut st_img, reqs_img) = step(
             Some(st_esc),
@@ -8834,7 +9036,12 @@ mod tests {
         st_img.pin_page_image_read = true;
         let reqs_done = pins::handle_cite(&mut st_img, real_table, true);
         assert!(st_img.any_pin_page_image);
-        assert!(st_img.review_notes.iter().any(|n| n.code == "pin.page_image"));
+        assert!(
+            st_img
+                .review_notes
+                .iter()
+                .any(|n| n.code == "pin.page_image")
+        );
         let decs: Vec<_> = reqs_done
             .iter()
             .flat_map(|r| match r {
@@ -8842,8 +9049,14 @@ mod tests {
                 _ => [].iter(),
             })
             .collect();
-        let d_vcc = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
-        let d_vout = decs.iter().find(|d| d.id == "pin/3").ok_or("missing pin/3")?;
+        let d_vcc = decs
+            .iter()
+            .find(|d| d.id == "pin/1")
+            .ok_or("missing pin/1")?;
+        let d_vout = decs
+            .iter()
+            .find(|d| d.id == "pin/3")
+            .ok_or("missing pin/3")?;
         assert_eq!(d_vcc.status, Status::Settled);
         assert_eq!(d_vcc.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
         assert_eq!(d_vout.status, Status::Unverified);
@@ -8913,8 +9126,14 @@ mod tests {
             "land_row_span": {"inner": "4.00 mm", "outer": "6.20 mm"}
         }}"#;
         let (st, reqs) = step(Some(st), reply_ok(params_entry.id, params_view))?;
-        assert_eq!(st.drawn_bounds.get("body_width"), Some(&[3_800_000, 4_070_000]));
-        assert_eq!(st.drawn_bounds.get("land_row_span"), Some(&[4_000_000, 6_200_000]));
+        assert_eq!(
+            st.drawn_bounds.get("body_width"),
+            Some(&[3_800_000, 4_070_000])
+        );
+        assert_eq!(
+            st.drawn_bounds.get("land_row_span"),
+            Some(&[4_000_000, 6_200_000])
+        );
 
         let stated_id = reqs
             .iter()
@@ -8936,13 +9155,17 @@ mod tests {
             st.drawn_check
         );
         assert!(
-            st.drawn_check.contains(&("land_row_span".into(), 4_000_000))
-                && st.drawn_check.contains(&("land_row_span".into(), 6_200_000)),
+            st.drawn_check
+                .contains(&("land_row_span".into(), 4_000_000))
+                && st
+                    .drawn_check
+                    .contains(&("land_row_span".into(), 6_200_000)),
             "preset drawn_check must check printed inner/outer extents: {:?}",
             st.drawn_check
         );
         assert!(
-            !st.drawn_check.contains(&("land_row_span".into(), 5_100_000)),
+            !st.drawn_check
+                .contains(&("land_row_span".into(), 5_100_000)),
             "preset drawn_check must NOT check derived midpoint 5.10 mm: {:?}",
             st.drawn_check
         );
@@ -8975,7 +9198,9 @@ mod tests {
             last_reqs = reqs;
         }
         assert!(
-            last_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
+            last_reqs
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "package-values")),
             "unprinted 4.07 mm on preset run must refuse back to package-values: {last_reqs:?}"
         );
         assert!(
@@ -9016,7 +9241,9 @@ mod tests {
             st_nodraw.drawn_check
         );
         assert!(
-            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.value_on_page")),
+            !reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.value_on_page")
+            ),
             "drawing == 0 must not emit value_on_page calls: {reqs:?}"
         );
         Ok(())
@@ -9082,7 +9309,10 @@ mod tests {
             "body_height: 0 must NOT be added to state.drawn_check: {:?}",
             st.drawn_check
         );
-        assert!(st.drawn_check.contains(&("overall_height_max".into(), 900_000)));
+        assert!(
+            st.drawn_check
+                .contains(&("overall_height_max".into(), 900_000))
+        );
         assert!(st.drawn_check.contains(&("body_width".into(), 3_000_000)));
 
         let check_ids: Vec<u32> = reqs
@@ -9097,7 +9327,10 @@ mod tests {
         for cid in check_ids {
             let (next_st, next_reqs) = step(
                 Some(st),
-                reply_ok(cid, r#"{"/found":true,"/page_text":"text","/matches/*/words":["0.9"]}"#),
+                reply_ok(
+                    cid,
+                    r#"{"/found":true,"/page_text":"text","/matches/*/words":["0.9"]}"#,
+                ),
             )?;
             st = next_st;
             last_reqs = next_reqs;
@@ -9130,7 +9363,11 @@ mod tests {
         st_explicit
             .read_params
             .insert("body_height".into(), lengths::Param::Whole(750_000));
-        let Request::Call { params: explicit_params, .. } = make_call(&st_explicit, 1, false) else {
+        let Request::Call {
+            params: explicit_params,
+            ..
+        } = make_call(&st_explicit, 1, false)
+        else {
             return Err("expected Call from make_call".into());
         };
         assert!(
@@ -9232,9 +9469,9 @@ mod tests {
             last_reqs = next_reqs;
         }
         assert!(
-            last_reqs
-                .iter()
-                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            last_reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")
+            ),
             "drawing + 1 spread via elsewhere must proceed to library.generate_part: {last_reqs:?}"
         );
 
@@ -9293,7 +9530,9 @@ mod tests {
             let (next_st, next_reqs) = step(Some(cur), reply_ok(cid, reply))?;
             cur = next_st;
             for r in next_reqs {
-                if let Request::Call { id, entry, params, .. } = r
+                if let Request::Call {
+                    id, entry, params, ..
+                } = r
                     && entry == "library.value_on_page"
                 {
                     assert!(
@@ -9313,9 +9552,9 @@ mod tests {
             ),
         )?;
         assert!(
-            last_reqs
-                .iter()
-                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            last_reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")
+            ),
             "verified outer span Y1 = 3.200 mm must proceed to generate_part: {last_reqs:?}"
         );
 
@@ -9387,9 +9626,9 @@ mod tests {
             last_reqs = next_reqs;
         }
         assert!(
-            last_reqs
-                .iter()
-                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")),
+            last_reqs.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.generate_part")
+            ),
             "0-of-N artwork land_pattern on separate page must proceed to generate_part: {last_reqs:?}"
         );
         assert_eq!(cur.on_page, "no-text");

@@ -20,8 +20,8 @@ use crate::layout::pin_swap::{
 };
 use crate::library::graphics::{self, Rotation};
 use crate::library::{
-    BindingDefinition, ComponentDefinition, DefinitionMeta, FootprintDefinition, MaskRule, Pad,
-    PadKind, PadShape, PadSide, PackageDefinition, PackageTerminal, PasteRule, Published,
+    BindingDefinition, ComponentDefinition, DefinitionMeta, FootprintDefinition, MaskRule,
+    PackageDefinition, PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule, Published,
     SwapGroup, SwapGroupSource, SymbolDefinition, Terminal, TerminalClass, TerminalMap, Unit,
 };
 use crate::model::{
@@ -1191,7 +1191,10 @@ fn autorouter_allow_pin_swap_untwists_mcu_header_routes_100_and_backpropagates()
     engine.apply_all_hosted(rev, ops, Default::default())?;
 
     let (cr_after, hpwl_after) = measure_instance_airwire_metrics(engine.project(), u1);
-    assert_eq!(cr_after, 0, "autorouter pin-swap must untwist all crossings");
+    assert_eq!(
+        cr_after, 0,
+        "autorouter pin-swap must untwist all crossings"
+    );
     assert!(
         hpwl_after < hpwl_before,
         "HPWL must shorten: before={hpwl_before:.2}, after={hpwl_after:.2}"

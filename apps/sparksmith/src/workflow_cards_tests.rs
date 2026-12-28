@@ -1417,8 +1417,8 @@ fn build_board_shows_live_fab_profile_dropdown_defaulting_to_auto() -> Fallible 
 /// line, makes `brief` optional when continuing past Stage 1, and supports
 /// manually overriding to any of Stages 1–6.
 #[test]
-fn build_board_start_from_picker_auto_detects_non_empty_board_and_allows_stage_override()
--> Fallible {
+fn build_board_start_from_picker_auto_detects_non_empty_board_and_allows_stage_override() -> Fallible
+{
     use sparksmith_assist::workflow::resume::{
         AUTO_DETECT_LABEL, STAGE_AUTOROUTE_REPAIR, STAGE_FLOORPLAN_ANCHOR_LOCK,
         STAGE_REQUIREMENTS_AND_PARTS, StartStep,
@@ -1427,10 +1427,8 @@ fn build_board_start_from_picker_auto_detects_non_empty_board_and_allows_stage_o
     // Case 1: Blank board defaults "Start from" to Stage 1 · Requirements & parts.
     let blank_engine = sparksmith_core::Engine::default();
     let mut blank_chat = Chat::new(SIZES[1])?;
-    blank_chat.cards = WorkflowCards::with(
-        shipped(),
-        Some(blank_chat.dir.path().join("conversation")),
-    );
+    blank_chat.cards =
+        WorkflowCards::with(shipped(), Some(blank_chat.dir.path().join("conversation")));
     blank_chat
         .cards
         .offer_with("build-board", Map::new(), "", Some(&blank_engine))?;

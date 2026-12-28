@@ -510,13 +510,14 @@ mod tests {
 
         // 2. X-05: A single one-turn relay fallback to eu-sovereign records served_mode
         //    WITHOUT mutating requested_mode (`ai_privacy_mode`).
-        ax.app.assistant.conversation.apply(
-            sparksmith_assist::Event::RelayTelemetry(RelayTelemetry {
+        ax.app
+            .assistant
+            .conversation
+            .apply(sparksmith_assist::Event::RelayTelemetry(RelayTelemetry {
                 mode: Some("eu-sovereign".into()),
                 phase: Some("routing".into()),
                 ..RelayTelemetry::default()
-            }),
-        );
+            }));
         assert_eq!(
             ax.app.assistant.conversation.served_mode(),
             Some(ModelMode::EuSovereign)

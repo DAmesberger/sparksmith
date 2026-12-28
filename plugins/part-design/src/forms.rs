@@ -337,7 +337,9 @@ impl<'de> Deserialize<'de> for PresetForm {
     where
         D: sparksmith_generator_sdk::step::serde::Deserializer<'de>,
     {
-        use sparksmith_generator_sdk::step::serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        use sparksmith_generator_sdk::step::serde::de::{
+            IgnoredAny, MapAccess, SeqAccess, Visitor,
+        };
 
         struct PresetFormVisitor;
 
@@ -651,9 +653,7 @@ pub fn apply_gull_wing_exposed_pad(
     let stated_w = stated.get("ep_width").copied().filter(|&n| n > 0);
     let stated_l = stated.get("ep_length").copied().filter(|&n| n > 0);
     if let (Some(w), Some(l)) = (stated_w, stated_l) {
-        let missing_or_zero = |map: &BTreeMap<String, Param>, key: &str| {
-            !matches!(map.get(key), Some(Param::Whole(n)) if *n > 0)
-        };
+        let missing_or_zero = |map: &BTreeMap<String, Param>, key: &str| !matches!(map.get(key), Some(Param::Whole(n)) if *n > 0);
         if missing_or_zero(params, "ep_width") {
             params.insert("ep_width".into(), Param::Whole(w));
             changed = true;
@@ -1018,7 +1018,11 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("land_row_span".to_string(), Param::Whole(5_800_000));
         params.insert("land_offset".to_string(), Param::Whole(112_500));
-        assert!(apply_gull_wing_exposed_pad("gull-wing", &stated, &mut params));
+        assert!(apply_gull_wing_exposed_pad(
+            "gull-wing",
+            &stated,
+            &mut params
+        ));
         assert_eq!(params.get("ep_width"), Some(&Param::Whole(2_460_000)));
         assert_eq!(params.get("ep_length"), Some(&Param::Whole(3_550_000)));
         assert!(!params.contains_key("land_offset"));
@@ -1026,7 +1030,11 @@ mod tests {
         // Non-EP gull-wing: untouched
         let empty_stated = BTreeMap::new();
         let mut non_ep = BTreeMap::new();
-        assert!(!apply_gull_wing_exposed_pad("gull-wing", &empty_stated, &mut non_ep));
+        assert!(!apply_gull_wing_exposed_pad(
+            "gull-wing",
+            &empty_stated,
+            &mut non_ep
+        ));
         assert!(!non_ep.contains_key("ep_width"));
         assert!(!non_ep.contains_key("ep_length"));
     }

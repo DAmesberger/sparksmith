@@ -610,8 +610,8 @@ pub fn generate(request: &Request, args: &Args<'_>) -> Result<Generation, Vec<Pr
                  pattern."
                     .into()
             }];
-            let emitted_vias = i64::try_from(e.lands.iter().filter(|l| l.drill > 0).count())
-                .unwrap_or(0);
+            let emitted_vias =
+                i64::try_from(e.lands.iter().filter(|l| l.drill > 0).count()).unwrap_or(0);
             let missing_vias = (thermal_via_count > 0 && emitted_vias < thermal_via_count)
                 || ((thermal_via_drill > 0 || thermal_via_pitch > 0) && emitted_vias == 0);
             if missing_vias {

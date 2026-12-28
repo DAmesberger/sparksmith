@@ -221,8 +221,8 @@ mod tests {
     }
 
     #[test]
-    fn bench_snapshot_host_preserves_host_unavailable_for_window_only_commands()
-    -> crate::Result<()> {
+    fn bench_snapshot_host_preserves_host_unavailable_for_window_only_commands() -> crate::Result<()>
+    {
         let (mut session, grant) = test_session_and_grant()?;
         let mut host = BenchSnapshotHost;
 
@@ -274,8 +274,9 @@ mod tests {
     #[test]
     fn workflow_live_desk_serves_copper_xray_and_schematic_snapshots() -> crate::Result<()> {
         let (session, grant) = test_session_and_grant()?;
-        let mut desk =
-            crate::workflow_live::shared_desk_for_test(std::sync::Arc::new(std::sync::Mutex::new(session)));
+        let mut desk = crate::workflow_live::shared_desk_for_test(std::sync::Arc::new(
+            std::sync::Mutex::new(session),
+        ));
         let xray = desk.verb(
             &grant,
             None,

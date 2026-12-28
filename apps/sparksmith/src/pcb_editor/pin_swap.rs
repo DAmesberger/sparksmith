@@ -8,11 +8,11 @@
 use super::{BoardView, PcbEditor, PcbMode, Tool};
 use crate::kit::{self, ToolCard, severity::Level, toast::ToastAction};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
+use sparksmith_core::layout::WorldPad;
 use sparksmith_core::layout::connectivity::CopperGraph;
 use sparksmith_core::layout::pin_swap::{
     self, PinSwapCandidate, PinSwapPair, PinSwapRequest, PinSwapScope,
 };
-use sparksmith_core::layout::WorldPad;
 use sparksmith_core::{Id, Operation, Point, Project, TerminalId};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, type_face};
@@ -240,9 +240,7 @@ impl PcbEditor {
                     .preview_airwires
                     .as_ref()
                     .is_some_and(|(cached_t, _)| *cached_t == target_term);
-                if !already_cached
-                    && let Some(cand) = state.candidate_for(target_term).cloned()
-                {
+                if !already_cached && let Some(cand) = state.candidate_for(target_term).cloned() {
                     let req = PinSwapRequest {
                         instance: state.instance,
                         scope: cand.scope,
@@ -407,8 +405,7 @@ impl PcbEditor {
         // 1. If hovering a compatible pad, draw the untangled preview airwires first.
         if let Some((_, preview_wires)) = &state.preview_airwires {
             for (a, b) in preview_wires {
-                let touches_instance =
-                    a.instance == state.instance || b.instance == state.instance;
+                let touches_instance = a.instance == state.instance || b.instance == state.instance;
                 if touches_instance {
                     painter.line_segment(
                         [view.screen(a.position), view.screen(b.position)],
@@ -427,10 +424,8 @@ impl PcbEditor {
             }
             let center = view.screen(bp.placed.center());
             let bounds = bp.outline.bounds(0.0);
-            let half_w =
-                ((bounds.max[0] - bounds.min[0]) as f32 * view.view.scale * 0.5).max(5.0);
-            let half_h =
-                ((bounds.max[1] - bounds.min[1]) as f32 * view.view.scale * 0.5).max(5.0);
+            let half_w = ((bounds.max[0] - bounds.min[0]) as f32 * view.view.scale * 0.5).max(5.0);
+            let half_h = ((bounds.max[1] - bounds.min[1]) as f32 * view.view.scale * 0.5).max(5.0);
             let radius = half_w.max(half_h) + 3.5;
 
             let Some(term) = bp.placed.terminal.map(|ep| ep.terminal) else {
@@ -444,11 +439,7 @@ impl PcbEditor {
                 let is_hovered = state.hovered_terminal == Some(term);
                 if is_hovered {
                     hovered_pad_center = Some(center);
-                    painter.circle_filled(
-                        center,
-                        radius + 3.0,
-                        green.gamma_multiply(0.22),
-                    );
+                    painter.circle_filled(center, radius + 3.0, green.gamma_multiply(0.22));
                     painter.circle_stroke(center, radius + 2.5, Stroke::new(2.8, green_bright));
                 } else {
                     painter.circle_filled(center, radius + 1.0, green.gamma_multiply(0.12));

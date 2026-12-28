@@ -410,15 +410,9 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
                 } else {
                     PaperOrientation::Landscape
                 };
-                if let Some((deltas, density)) = pack_groups_bounded(
-                    project,
-                    sheet,
-                    paper,
-                    orient,
-                    &groups,
-                    &flow,
-                    &net_infos,
-                )? && density <= MAX_PAGE_DENSITY
+                if let Some((deltas, density)) =
+                    pack_groups_bounded(project, sheet, paper, orient, &groups, &flow, &net_infos)?
+                    && density <= MAX_PAGE_DENSITY
                 {
                     if paper != cur_page.paper || orient != cur_page.orientation {
                         sheets::set_page(project, sheet, paper, orient)?;
@@ -540,12 +534,7 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
         &mut report,
     )?;
 
-    enforce_electrical_equivalence(
-        project,
-        pre_layout_snapshot,
-        &before_sig,
-        &before_partition,
-    )?;
+    enforce_electrical_equivalence(project, pre_layout_snapshot, &before_sig, &before_partition)?;
 
     report.verification = Some(drawing_verify::verify_sheets(
         project,
@@ -7893,7 +7882,12 @@ mod tests {
         let vbus = LabelKind::Power {
             style: PowerStyle::Bar,
         };
-        label_pins(&mut engine, "GND", gnd, &[(j1, 1), (j1, 5), (r1, 2), (r2, 2)])?;
+        label_pins(
+            &mut engine,
+            "GND",
+            gnd,
+            &[(j1, 1), (j1, 5), (r1, 2), (r2, 2)],
+        )?;
         label_pins(&mut engine, "VBUS", vbus, &[(j1, 2)])?;
         // Make USB_CC1 a global net label so it stays as a NetLabel pill on J1.CC1
         // while USB_CC2 routes as a direct signal wire from J1.CC2 -> R2.1!
@@ -7905,7 +7899,12 @@ mod tests {
             },
             &[(j1, 3), (r1, 1)],
         )?;
-        label_pins(&mut engine, "USB_CC2", LabelKind::Local, &[(j1, 4), (r2, 1)])?;
+        label_pins(
+            &mut engine,
+            "USB_CC2",
+            LabelKind::Local,
+            &[(j1, 4), (r2, 1)],
+        )?;
 
         let mut proj = engine.project().clone();
         let sheet = proj.sheets.first();
@@ -8055,12 +8054,22 @@ mod tests {
 
         // Build a 25-part single-sheet board starting on an oversized A2 sheet.
         for k in 0..12 {
-            let c = place_at(&mut engine, &cap_f, &format!("C{}", k + 1), [30.0 + k as f64, -30.0])?;
+            let c = place_at(
+                &mut engine,
+                &cap_f,
+                &format!("C{}", k + 1),
+                [30.0 + k as f64, -30.0],
+            )?;
             vdd_pins.push((c, 1));
             gnd_pins.push((c, 2));
         }
         for k in 0..12 {
-            let r = place_at(&mut engine, &res_f, &format!("R{}", k + 1), [40.0 + k as f64, -40.0])?;
+            let r = place_at(
+                &mut engine,
+                &res_f,
+                &format!("R{}", k + 1),
+                [40.0 + k as f64, -40.0],
+            )?;
             gnd_pins.push((r, 2));
             let io_pin = 3 + (k % 6) as u32;
             label_pins(
@@ -8176,7 +8185,9 @@ mod tests {
         )
         .err()
         .ok_or_else(|| {
-            Error::Invalid("guard must refuse to commit when electrical connectivity changes".into())
+            Error::Invalid(
+                "guard must refuse to commit when electrical connectivity changes".into(),
+            )
         })?;
         assert!(
             matches!(err, Error::Invalid(ref msg) if msg.contains("electrical connectivity changed")),
@@ -8413,7 +8424,9 @@ mod tests {
             before_sig
                 .connected_partition
                 .iter()
-                .any(|grp| grp.contains(&r1_pin1) && grp.contains(&r2_pin1) && grp.contains(&r3_pin1)),
+                .any(|grp| grp.contains(&r1_pin1)
+                    && grp.contains(&r2_pin1)
+                    && grp.contains(&r3_pin1)),
             "precondition: R1:1, R2:1, and R3:1 must share net EN across the sheet pin"
         );
         assert!(
@@ -8459,24 +8472,25 @@ mod tests {
         )?;
         assert_eq!(ElectricalSignature::capture(&proj), before_sig);
 
-        let pin_kind = |p: &Project, sheet: SheetId, ep: Endpoint, name: &str| -> Option<LabelKind> {
-            p.labels
-                .iter()
-                .find(|l| {
-                    l.sheet == sheet
-                        && l.name.eq_ignore_ascii_case(name)
-                        && (labels::attached_pin(p, l) == Some(ep)
-                            || p.wires_at(WireEnd::label(l.id)).any(|w| {
-                                let other = if w.from == WireEnd::label(l.id) {
-                                    w.to
-                                } else {
-                                    w.from
-                                };
-                                other == WireEnd::Terminal(ep)
-                            }))
-                })
-                .map(|l| l.kind)
-        };
+        let pin_kind =
+            |p: &Project, sheet: SheetId, ep: Endpoint, name: &str| -> Option<LabelKind> {
+                p.labels
+                    .iter()
+                    .find(|l| {
+                        l.sheet == sheet
+                            && l.name.eq_ignore_ascii_case(name)
+                            && (labels::attached_pin(p, l) == Some(ep)
+                                || p.wires_at(WireEnd::label(l.id)).any(|w| {
+                                    let other = if w.from == WireEnd::label(l.id) {
+                                        w.to
+                                    } else {
+                                        w.from
+                                    };
+                                    other == WireEnd::Terminal(ep)
+                                }))
+                    })
+                    .map(|l| l.kind)
+            };
         assert_eq!(
             pin_kind(&proj, child_sheet, r2_pin2, "VIN"),
             Some(LabelKind::Hierarchical {
@@ -8584,24 +8598,25 @@ mod tests {
             return Err(Error::Invalid("expected SheetSymbolPlaced for ChB".into()));
         };
 
-        let mut add_pin = |sym: Id, name: &str, shape: PortShape, side: SheetSide, off_mm: f64| -> Result<Id> {
-            let Outcome::SheetPinsAdded { pins } = apply(
-                &mut engine,
-                Operation::Schematic(SchematicCommand::AddSheetPin {
-                    symbol: sym,
-                    name: name.into(),
-                    shape,
-                    side,
-                    offset: Nm::from_mm_f64_rounded(off_mm)?,
-                }),
-            )?
-            else {
-                return Err(Error::Invalid("expected SheetPinsAdded".into()));
+        let mut add_pin =
+            |sym: Id, name: &str, shape: PortShape, side: SheetSide, off_mm: f64| -> Result<Id> {
+                let Outcome::SheetPinsAdded { pins } = apply(
+                    &mut engine,
+                    Operation::Schematic(SchematicCommand::AddSheetPin {
+                        symbol: sym,
+                        name: name.into(),
+                        shape,
+                        side,
+                        offset: Nm::from_mm_f64_rounded(off_mm)?,
+                    }),
+                )?
+                else {
+                    return Err(Error::Invalid("expected SheetPinsAdded".into()));
+                };
+                pins.first()
+                    .copied()
+                    .ok_or_else(|| Error::Invalid("expected pin id".into()))
             };
-            pins.first()
-                .copied()
-                .ok_or_else(|| Error::Invalid("expected pin id".into()))
-        };
         let pin_a_vin = add_pin(sym_a, "VIN", PortShape::Input, SheetSide::Left, 5.08)?;
         let pin_a_out = add_pin(sym_a, "OUT", PortShape::Output, SheetSide::Right, 5.08)?;
         let pin_b_vin = add_pin(sym_b, "VIN", PortShape::Input, SheetSide::Left, 5.08)?;

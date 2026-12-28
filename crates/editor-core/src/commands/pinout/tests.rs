@@ -1259,17 +1259,17 @@ fn sn74hc595_pinout_output_enable_staging_roundtrip_and_validation() -> Fallible
                 polarity: EnablePolarity::ActiveLow,
             });
         let plan = preview(&engine, &target, &bad_ctrl)?;
-            assert!(
-                plan.findings.iter().any(|f| {
-                    f.code == FindingCode::FunctionOutputEnable && f.blocks_stage(Stage::Publish)
-                }),
-                "control '{bad_name}' should fail: {:?}",
-                plan.findings
-            );
-        }
-
-        Ok(())
+        assert!(
+            plan.findings.iter().any(|f| {
+                f.code == FindingCode::FunctionOutputEnable && f.blocks_stage(Stage::Publish)
+            }),
+            "control '{bad_name}' should fail: {:?}",
+            plan.findings
+        );
     }
+
+    Ok(())
+}
 
 #[test]
 fn pin_decorations_round_trip_and_ambiguity_review() -> Fallible<()> {
@@ -1616,7 +1616,12 @@ fn pin_decorations_round_trip_and_ambiguity_review() -> Fallible<()> {
     let comp_id = *applied.drafts.first().ok_or("component")?;
     let sym_id = *applied.drafts.get(1).ok_or("symbol")?;
     let comp = component(&engine, comp_id)?;
-    let sym = match &engine.drafts().get(sym_id).ok_or("symbol draft")?.definition {
+    let sym = match &engine
+        .drafts()
+        .get(sym_id)
+        .ok_or("symbol draft")?
+        .definition
+    {
         Definition::Symbol(s) => s,
         other => return Err(format!("expected symbol, got {other:?}").into()),
     };
@@ -1712,7 +1717,12 @@ fn pin_decorations_round_trip_and_ambiguity_review() -> Fallible<()> {
         plan2.base,
         PinoutAccept::All,
     )?;
-    let sym2 = match &engine.drafts().get(sym_id).ok_or("symbol draft 2")?.definition {
+    let sym2 = match &engine
+        .drafts()
+        .get(sym_id)
+        .ok_or("symbol draft 2")?
+        .definition
+    {
         Definition::Symbol(s) => s,
         other => return Err(format!("expected symbol, got {other:?}").into()),
     };
@@ -1850,9 +1860,15 @@ fn b3_differential_pair_suffix_b_has_no_inversion_bubble_while_active_low_still_
     };
     // Differential / channel pairs ending in _B MUST NOT get an inversion bubble!
     assert!(!dec_of("SIG_A")?.inverted, "SIG_A must not be inverted");
-    assert!(!dec_of("SIG_B")?.inverted, "SIG_B paired with SIG_A must NOT get an inversion bubble");
+    assert!(
+        !dec_of("SIG_B")?.inverted,
+        "SIG_B paired with SIG_A must NOT get an inversion bubble"
+    );
     assert!(!dec_of("RS485_A")?.inverted, "RS485_A must not be inverted");
-    assert!(!dec_of("RS485_B")?.inverted, "RS485_B paired with RS485_A must NOT get an inversion bubble");
+    assert!(
+        !dec_of("RS485_B")?.inverted,
+        "RS485_B paired with RS485_A must NOT get an inversion bubble"
+    );
     // Genuine active-low names MUST still get an inversion bubble, and ~{Q}H vs QH stay distinct!
     assert!(dec_of("/RESET")?.inverted, "/RESET must be inverted");
     assert!(dec_of("~{CS}")?.inverted, "~{{CS}} must be inverted");

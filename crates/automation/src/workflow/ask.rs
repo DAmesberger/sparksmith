@@ -464,10 +464,9 @@ mod tests {
         });
         let parsed = params(value)?;
         parsed.check()?;
-        let round_trip: AskParams = serde_json::from_str(
-            &serde_json::to_string(&parsed).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let round_trip: AskParams =
+            serde_json::from_str(&serde_json::to_string(&parsed).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
         assert_eq!(round_trip, parsed);
         let Kind::Single { options, .. } = &round_trip.questions[0].kind else {
             return Err("expected Single question".into());
@@ -536,10 +535,12 @@ mod tests {
             assert!(why.contains(expected), "{value}: {why}");
         }
         assert!(
-            params(json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
-                {"value": "a", "title": "A", "source": "unknown_origin"},
-                {"value": "b", "title": "B"}
-            ]}]}))
+            params(
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "source": "unknown_origin"},
+                    {"value": "b", "title": "B"}
+                ]}]})
+            )
             .is_err()
         );
         Ok(())

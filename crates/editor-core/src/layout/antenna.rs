@@ -126,7 +126,11 @@ pub fn footprint_antenna_zone(
 
     // Compute datum-local footprint body envelope bounds.
     let env = footprint.envelope_outline(package);
-    let env_pts: Vec<Point> = env.corners().into_iter().map(|p| to_datum.apply(p)).collect();
+    let env_pts: Vec<Point> = env
+        .corners()
+        .into_iter()
+        .map(|p| to_datum.apply(p))
+        .collect();
     let mut fp_bounds = Bounds::of(env_pts.iter().copied());
 
     // Pad centroid (and fold pad centers into fp_bounds if envelope was degenerate).
@@ -585,10 +589,9 @@ pub fn findings(project: &Project) -> Vec<Finding> {
                 }],
             );
             if recessed {
-                finding = finding.measuring([
-                    Measured::at_most(gap_mm, MAX_RECESSED_MM, Unit::Mm, EPS)
-                        .of("inside the board edge"),
-                ]);
+                finding =
+                    finding.measuring([Measured::at_most(gap_mm, MAX_RECESSED_MM, Unit::Mm, EPS)
+                        .of("inside the board edge")]);
             }
             out.push(finding);
         }
@@ -647,8 +650,11 @@ mod tests {
                 vias: Vec::new(),
             });
         }
-        fp.keepouts
-            .push(FootprintKeepout::rect("antenna", [-9.0, 6.75], [9.0, 12.75]));
+        fp.keepouts.push(FootprintKeepout::rect(
+            "antenna",
+            [-9.0, 6.75],
+            [9.0, 12.75],
+        ));
 
         let pkg = PackageDefinition {
             envelope_nm: [
@@ -695,7 +701,10 @@ mod tests {
 
         // Flush with top edge: y = 21.5 -> antenna tip = 34.25 -> gap = 0.75 mm.
         let g_flush = antenna_edge_gap_mm(&outer, &zone, [30.0, 21.5], Angle::ZERO, Layer::Top);
-        assert!(g_flush.is_some_and(|g| (g - 0.75).abs() < 1e-3), "{g_flush:?}");
+        assert!(
+            g_flush.is_some_and(|g| (g - 0.75).abs() < 1e-3),
+            "{g_flush:?}"
+        );
 
         // Recessed (like e2e-smart-v9-v2): y = 15.22 -> antenna tip = 27.97 -> gap = 7.03 mm.
         let g_rec = antenna_edge_gap_mm(&outer, &zone, [25.10, 15.22], Angle::ZERO, Layer::Top);
@@ -710,7 +719,10 @@ mod tests {
             Angle::from_degrees_f64_rounded(270.0).unwrap_or(Angle::ZERO),
             Layer::Top,
         );
-        assert!(g_right.is_some_and(|g| (g - 0.75).abs() < 1e-3), "{g_right:?}");
+        assert!(
+            g_right.is_some_and(|g| (g - 0.75).abs() < 1e-3),
+            "{g_right:?}"
+        );
         Ok(())
     }
 }

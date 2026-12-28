@@ -134,11 +134,11 @@ pub fn aliases_of(query_pkg: &str) -> Vec<String> {
 /// `PLCC-4`, `PLCC4`, `LGA-8`, `QFN-56`, `SOIC-16`, `TSSOP-24`, `SC-89`).
 fn looks_like_package_code(token: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "htssop", "tssop", "vssop", "ssop", "msop", "qsop", "tsot", "soic", "pdip", "plcc",
-        "lqfp", "tqfp", "pqfp", "hqfp", "vqfn", "wqfn", "uqfn", "hqfn", "tqfn", "vdfn", "wdfn",
-        "udfn", "fbga", "lfbga", "tfbga", "vfbga", "ufbga", "wlcsp", "dip", "dil", "sot", "sod",
-        "sop", "qfn", "dfn", "qfp", "bga", "lga", "son", "csp", "mlf", "sip", "zip", "so", "to",
-        "sc", "do",
+        "htssop", "tssop", "vssop", "ssop", "msop", "qsop", "tsot", "soic", "pdip", "plcc", "lqfp",
+        "tqfp", "pqfp", "hqfp", "vqfn", "wqfn", "uqfn", "hqfn", "tqfn", "vdfn", "wdfn", "udfn",
+        "fbga", "lfbga", "tfbga", "vfbga", "ufbga", "wlcsp", "dip", "dil", "sot", "sod", "sop",
+        "qfn", "dfn", "qfp", "bga", "lga", "son", "csp", "mlf", "sip", "zip", "so", "to", "sc",
+        "do",
     ];
     let folded = fold(token);
     for prefix in PREFIXES {
@@ -156,9 +156,7 @@ fn looks_like_package_code(token: &str) -> bool {
         if suffix_len <= 2
             && !trimmed.is_empty()
             && !trimmed.ends_with('-')
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'-')
+            && trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'-')
         {
             return true;
         }
@@ -217,8 +215,7 @@ fn looks_like_declared_vendor_code(token: &str, in_parens: bool) -> bool {
         return false;
     }
     let all_upper = token.bytes().all(|b| b.is_ascii_uppercase());
-    (all_upper && (2..=8).contains(&token.len()))
-        || (in_parens && (2..=6).contains(&token.len()))
+    (all_upper && (2..=8).contains(&token.len())) || (in_parens && (2..=6).contains(&token.len()))
 }
 
 /// Extract package family tokens and vendor drawing designators strictly from
@@ -267,16 +264,17 @@ pub(crate) fn extract_declared_package_codes(text: &str) -> Vec<String> {
 }
 
 fn push_declared_token(out: &mut Vec<String>, tok: &str, in_parens: bool) {
-    if tok.len() < 2
-        || tok.len() > 24
-        || !tok.bytes().any(|b| b.is_ascii_alphabetic())
-    {
+    if tok.len() < 2 || tok.len() > 24 || !tok.bytes().any(|b| b.is_ascii_alphabetic()) {
         return;
     }
     let recognized = is_known_package(tok)
         || looks_like_package_code(tok)
         || looks_like_declared_vendor_code(tok, in_parens);
-    if recognized && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+    if recognized
+        && !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(tok))
+    {
         out.push(tok.to_owned());
     }
 }
@@ -299,7 +297,11 @@ pub(crate) fn extract_codes(text: &str) -> Vec<String> {
             // (`SMA`, `SMB`, `SMC`, `DPAK`, `D2PAK`, etc.).
             is_known_package(tok)
         };
-        if recognized && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+        if recognized
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(tok))
+        {
             out.push(tok.to_owned());
         }
     }
@@ -552,7 +554,9 @@ mod tests {
         let extracted = extract_codes(
             "Diodes AP2112K-3.3: 3.3 V, 600 mA LDO in SOT25 (SOT-23-5); also DIP-18, QFN-56, SOT-666, PLCC-4, SO-8.",
         );
-        for want in ["SOT25", "SOT-23-5", "DIP-18", "QFN-56", "SOT-666", "PLCC-4", "SO-8"] {
+        for want in [
+            "SOT25", "SOT-23-5", "DIP-18", "QFN-56", "SOT-666", "PLCC-4", "SO-8",
+        ] {
             assert!(
                 extracted.iter().any(|c| c.eq_ignore_ascii_case(want)),
                 "missing {want} in {extracted:?}"
@@ -573,7 +577,9 @@ mod tests {
             .map(|c| c.enter());
 
         // MSOP-10 <-> VSSOP-10 <-> DGS <-> DGS10 and family MSOP <-> VSSOP <-> uMAX.
-        for q in ["DGS", "DGS10", "VSSOP", "VSSOP-10", "VSSOP10", "MSOP", "MSOP-10", "uMAX-10"] {
+        for q in [
+            "DGS", "DGS10", "VSSOP", "VSSOP-10", "VSSOP10", "MSOP", "MSOP-10", "uMAX-10",
+        ] {
             assert!(
                 match_entry(&["MSOP-10".into()], &[], q).is_some(),
                 "expected MSOP-10 to match `{q}`"
@@ -600,20 +606,27 @@ mod tests {
              Package code: TO-220 (NDE)\n\
              Package code: Plastic Small Outline 10-pin 3mm (DGS10)",
         );
-        for want in ["VSSOP", "DGS", "TSSOP", "PW", "SOT-23", "DBV", "TO-220", "NDE", "DGS10"] {
+        for want in [
+            "VSSOP", "DGS", "TSSOP", "PW", "SOT-23", "DBV", "TO-220", "NDE", "DGS10",
+        ] {
             assert!(
                 declared.iter().any(|c| c.eq_ignore_ascii_case(want)),
                 "missing {want} in {declared:?}"
             );
         }
-        for unwanted in ["OCP", "UVLO", "IC", "Plastic", "Small", "Outline", "10-pin", "3mm", "SO-10"] {
+        for unwanted in [
+            "OCP", "UVLO", "IC", "Plastic", "Small", "Outline", "10-pin", "3mm", "SO-10",
+        ] {
             assert!(
                 !declared.iter().any(|c| c.eq_ignore_ascii_case(unwanted)),
                 "unexpected {unwanted} in {declared:?}"
             );
         }
         assert!(
-            extract_declared_package_codes("High-side current monitor with I2C, UVLO, OCP and ESD.").is_empty()
+            extract_declared_package_codes(
+                "High-side current monitor with I2C, UVLO, OCP and ESD."
+            )
+            .is_empty()
         );
     }
 }

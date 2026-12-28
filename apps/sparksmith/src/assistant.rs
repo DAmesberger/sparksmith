@@ -2899,7 +2899,8 @@ impl Assistant {
                     .composer
                     .get(..pending.start)
                     .map_or(0, |b| b.chars().count());
-                self.composer.replace_range(pending.start..pending.end, &insert);
+                self.composer
+                    .replace_range(pending.start..pending.end, &insert);
                 Self::set_cursor(ctx, at + insert.chars().count());
                 self.add_file(path);
             } else {
@@ -5775,7 +5776,9 @@ mod tests {
 
         // Frame A: pointer-down on the mention row (surrenders focus from composer).
         let mut press_input = egui::RawInput::default();
-        press_input.events.push(egui::Event::PointerMoved(click_pos));
+        press_input
+            .events
+            .push(egui::Event::PointerMoved(click_pos));
         press_input.events.push(egui::Event::PointerButton {
             pos: click_pos,
             button: egui::PointerButton::Primary,
@@ -5798,7 +5801,9 @@ mod tests {
 
         // Frame B: pointer-up on the mention row (even after composer lost focus on Frame A).
         let mut release_input = egui::RawInput::default();
-        release_input.events.push(egui::Event::PointerMoved(click_pos));
+        release_input
+            .events
+            .push(egui::Event::PointerMoved(click_pos));
         release_input.events.push(egui::Event::PointerButton {
             pos: click_pos,
             button: egui::PointerButton::Primary,

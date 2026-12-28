@@ -591,8 +591,7 @@ fn collect_projects_for_spec(
                 project_path,
                 board_id,
             }) => {
-                let full =
-                    resolve_and_check_external_path(command, project_path, base_dir, grant)?;
+                let full = resolve_and_check_external_path(command, project_path, base_dir, grant)?;
                 let project = if let Some(slug) = board_id {
                     let loaded = sparksmith_io::persistence::read_multi_board_project(&full)
                         .map_err(|e| {
@@ -887,7 +886,8 @@ impl Session {
 
     /// `assembly.ports`: list all placed mating ports and compatible port pairs.
     pub(super) fn assembly_ports(&self, params: AssemblyPortsParams) -> Result<Value> {
-        let loaded = self.load_assembly_target("assembly.ports", None, params.assembly.as_deref())?;
+        let loaded =
+            self.load_assembly_target("assembly.ports", None, params.assembly.as_deref())?;
         let mechanicals = self.load_assembly_mechanicals("assembly.ports", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
@@ -1112,7 +1112,9 @@ impl Session {
             AssemblyConnectionKind::FlexInterconnect => {
                 let thickness_nm = match params.thickness_nm {
                     Some(nm) => nm,
-                    None => Nm::new(DEFAULT_FFC_THICKNESS_NM).map_err(|e| invalid(e.to_string()))?,
+                    None => {
+                        Nm::new(DEFAULT_FFC_THICKNESS_NM).map_err(|e| invalid(e.to_string()))?
+                    }
                 };
                 let min_bend_radius_nm = match params.min_bend_radius_nm {
                     Some(nm) => nm,

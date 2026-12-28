@@ -544,7 +544,10 @@ mod tests {
         let mut findings = Vec::new();
         p.findings(DefinitionId(1), &mut findings);
         assert_eq!(
-            findings.iter().map(|f| f.code.to_string()).collect::<Vec<_>>(),
+            findings
+                .iter()
+                .map(|f| f.code.to_string())
+                .collect::<Vec<_>>(),
             ["package.leads"]
         );
         assert!(findings[0].blocks.is_none());

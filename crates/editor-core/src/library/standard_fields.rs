@@ -368,7 +368,10 @@ mod tests {
                 .field_view(field_ref)
                 .ok_or_else(|| Error::NotFound(signed_field.into()))?;
             assert!(
-                matches!(view.field.definition.value_type, ValueType::Quantity { min: None, .. }),
+                matches!(
+                    view.field.definition.value_type,
+                    ValueType::Quantity { min: None, .. }
+                ),
                 "{signed_field} rev 2 should allow negative values (min: None)"
             );
         }

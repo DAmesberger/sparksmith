@@ -1481,10 +1481,12 @@ fn single_board_save_over_unrelated_project_does_not_graft_foreign_entries() -> 
     save_project(&zip_path, &proj_b, Some(id_a))?;
     let after_mismatch = zip_names(&zip_path)?;
     assert!(
-        !after_mismatch.iter().any(|n| n.starts_with("boards/sensor/")
-            || n.starts_with("assemblies/")
-            || n.starts_with("mechanical/")
-            || n.starts_with("cache/")),
+        !after_mismatch
+            .iter()
+            .any(|n| n.starts_with("boards/sensor/")
+                || n.starts_with("assemblies/")
+                || n.starts_with("mechanical/")
+                || n.starts_with("cache/")),
         "mismatched project_id save must not preserve foreign ZIP entries: {after_mismatch:?}"
     );
 

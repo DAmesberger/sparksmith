@@ -242,13 +242,15 @@ pub enum HoleFeature {
 impl HoleFeature {
     /// The exact board-space rectangle shape for a [`Self::Rect`] opening.
     pub fn rect_shape(at: Point, size: Point, rotation_deg: f64) -> Shape {
-        Shape::rect([-size[0] / 2.0, -size[1] / 2.0], [size[0] / 2.0, size[1] / 2.0]).transformed(
-            &crate::geometry::Transform2 {
-                translate: at,
-                rotation_deg,
-                mirror: false,
-            },
+        Shape::rect(
+            [-size[0] / 2.0, -size[1] / 2.0],
+            [size[0] / 2.0, size[1] / 2.0],
         )
+        .transformed(&crate::geometry::Transform2 {
+            translate: at,
+            rotation_deg,
+            mirror: false,
+        })
     }
 
     /// The four counter-clockwise board-space corners of a [`Self::Rect`] opening.

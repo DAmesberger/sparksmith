@@ -180,8 +180,7 @@ impl QuestionCard {
     /// Whether any question on this card carries rich part-comparison metadata.
     pub fn has_rich_options(&self) -> bool {
         self.questions.iter().any(|asked| {
-            options(&asked.question)
-                .is_some_and(|opts| opts.iter().any(|o| o.is_rich()))
+            options(&asked.question).is_some_and(|opts| opts.iter().any(|o| o.is_rich()))
         })
     }
 
@@ -368,7 +367,11 @@ fn field_id(card: &str, index: usize) -> egui::Id {
 
 /// Draw `card` inline in the chat sidebar; returns `(choice, expand_clicked)`.
 /// `active`: the card the turn waits on.
-pub fn show_inline(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> (Option<Choice>, bool) {
+pub fn show_inline(
+    ui: &mut egui::Ui,
+    card: &mut QuestionCard,
+    active: bool,
+) -> (Option<Choice>, bool) {
     if let Some(answer) = &card.answer {
         let (how, line) = match answer {
             Answered::Card(line) => ("Answered", line.clone()),

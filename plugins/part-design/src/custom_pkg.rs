@@ -204,8 +204,7 @@ fn validate_keepouts(keepouts: &[KeepoutInspect]) -> Result<(), String> {
             format!("keepout \"{}\"", ko.name.trim())
         };
         let scope = ko.scope.trim();
-        if !scope.is_empty()
-            && !matches!(scope, "all_copper" | "component_side" | "opposite_side")
+        if !scope.is_empty() && !matches!(scope, "all_copper" | "component_side" | "opposite_side")
         {
             return Err(format!(
                 "{label} has invalid scope \"{scope}\"; use \"all_copper\", \"component_side\", or \"opposite_side\"."
@@ -250,7 +249,9 @@ fn validate_keepouts(keepouts: &[KeepoutInspect]) -> Result<(), String> {
                 let mut pts = Vec::with_capacity(outline.len());
                 for v in outline {
                     let Some(pt) = parse_point_nm(v) else {
-                        return Err(format!("{label} `outline` vertices must each be [x_mm, y_mm]."));
+                        return Err(format!(
+                            "{label} `outline` vertices must each be [x_mm, y_mm]."
+                        ));
                     };
                     pts.push(pt);
                 }
@@ -357,7 +358,10 @@ fn create_package_params(state: &State, dry_run: bool) -> String {
         push_ref(&mut parts, "courtyard_mm", "/courtyard_mm");
     }
 
-    parts.push(format!("\"dry_run\":{}", if dry_run { "true" } else { "false" }));
+    parts.push(format!(
+        "\"dry_run\":{}",
+        if dry_run { "true" } else { "false" }
+    ));
     parts.push(format!("\"expected_revision\":{}", state.revision));
     format!("{{{}}}", parts.join(","))
 }
@@ -374,7 +378,10 @@ fn author_body_params(state: &State, dry_run: bool) -> String {
         let fallback_name = cut_to(&state.part, 128);
         parts.push(format!("\"name\":{}", json(&fallback_name)));
     }
-    parts.push(format!("\"dry_run\":{}", if dry_run { "true" } else { "false" }));
+    parts.push(format!(
+        "\"dry_run\":{}",
+        if dry_run { "true" } else { "false" }
+    ));
     if !dry_run {
         parts.push(format!("\"expected_revision\":{}", state.revision));
     }
@@ -828,7 +835,8 @@ pub fn replied(
             if reported_mounting.is_empty() && state.mounting.is_empty() {
                 return retry_pkg(
                     state,
-                    "Give `mounting` as one of \"surface_mount\", \"through_hole\", or \"mixed\".".into(),
+                    "Give `mounting` as one of \"surface_mount\", \"through_hole\", or \"mixed\"."
+                        .into(),
                 );
             }
             if !reported_mounting.is_empty()
@@ -946,13 +954,15 @@ pub fn replied(
                 let why = if seen.reason.trim().is_empty() {
                     String::from("3D body skipped; package uses envelope fallback.")
                 } else {
-                    format!("3D body skipped ({}); package uses envelope fallback.", seen.reason.trim())
+                    format!(
+                        "3D body skipped ({}); package uses envelope fallback.",
+                        seen.reason.trim()
+                    )
                 };
                 state.flag("package.body_envelope_fallback", None, why.clone());
                 return finish_package(state, false, false, why);
             }
-            if seen.title.as_deref().is_none_or(|t| t.trim().is_empty())
-                || seen.first_op.is_none()
+            if seen.title.as_deref().is_none_or(|t| t.trim().is_empty()) || seen.first_op.is_none()
             {
                 return retry_body(
                     state,
@@ -1075,8 +1085,8 @@ mod tests {
             "/pads/0/number": "1",
             "/custom_pads/0/number": "TAB"
         }"#;
-        let inspect_req = request(&st, "custom-pkg-inspect", 10)
-            .ok_or("expected custom-pkg-inspect request")?;
+        let inspect_req =
+            request(&st, "custom-pkg-inspect", 10).ok_or("expected custom-pkg-inspect request")?;
         let Request::Data { want, .. } = inspect_req else {
             return Err("expected Data request for custom-pkg-inspect".into());
         };
@@ -1089,20 +1099,50 @@ mod tests {
             "custom-pkg-inspect must inspect /keepouts: {want:?}"
         );
 
-        let dry_reqs = replied(&mut st, "custom-pkg-inspect", String::new(), inspect_view, None);
-        let Some(Request::Call { entry, params, dry_run, .. }) = dry_reqs.first() else {
+        let dry_reqs = replied(
+            &mut st,
+            "custom-pkg-inspect",
+            String::new(),
+            inspect_view,
+            None,
+        );
+        let Some(Request::Call {
+            entry,
+            params,
+            dry_run,
+            ..
+        }) = dry_reqs.first()
+        else {
             return Err(format!("expected custom-pkg-dry Call: {dry_reqs:?}"));
         };
         assert_eq!(entry, "library.create_custom_package");
         assert!(*dry_run);
-        assert!(params.contains(r#""terminals":{"$ref":"blob:custom-to252","at":"/terminals"}"#), "{params}");
-        assert!(params.contains(r#""logical_terminals":{"$ref":"blob:custom-to252","at":"/logical_terminals"}"#), "{params}");
-        assert!(params.contains(r#""pads":{"$ref":"blob:custom-to252","at":"/pads"}"#), "{params}");
-        assert!(params.contains(r#""custom_pads":{"$ref":"blob:custom-to252","at":"/custom_pads"}"#), "{params}");
+        assert!(
+            params.contains(r#""terminals":{"$ref":"blob:custom-to252","at":"/terminals"}"#),
+            "{params}"
+        );
+        assert!(
+            params.contains(
+                r#""logical_terminals":{"$ref":"blob:custom-to252","at":"/logical_terminals"}"#
+            ),
+            "{params}"
+        );
+        assert!(
+            params.contains(r#""pads":{"$ref":"blob:custom-to252","at":"/pads"}"#),
+            "{params}"
+        );
+        assert!(
+            params.contains(r#""custom_pads":{"$ref":"blob:custom-to252","at":"/custom_pads"}"#),
+            "{params}"
+        );
 
         // Verify the custom-package schema and prompt document C2, C3, E1, G1b, G6a, and G6b fields.
-        let schema = include_str!("../../../library/assist/workflows/part-design/harnesses/baseline/schemas/custom-package.json");
-        let prompt = include_str!("../../../library/assist/workflows/part-design/harnesses/baseline/prompts/custom-package.md");
+        let schema = include_str!(
+            "../../../library/assist/workflows/part-design/harnesses/baseline/schemas/custom-package.json"
+        );
+        let prompt = include_str!(
+            "../../../library/assist/workflows/part-design/harnesses/baseline/prompts/custom-package.md"
+        );
         for needle in [
             "mask_expansion_mm",
             "mask_windows",
@@ -1110,8 +1150,14 @@ mod tests {
             "keepouts",
             "mid_mount_depth_mm",
         ] {
-            assert!(schema.contains(needle), "custom-package.json schema must document {needle}");
-            assert!(prompt.contains(needle), "custom-package.md prompt must document {needle}");
+            assert!(
+                schema.contains(needle),
+                "custom-package.json schema must document {needle}"
+            );
+            assert!(
+                prompt.contains(needle),
+                "custom-package.md prompt must document {needle}"
+            );
         }
         Ok(())
     }
@@ -1136,7 +1182,8 @@ mod tests {
         let vals: BTreeMap<String, String> = crate::decoded(&values, "model values")?;
         assert!(
             vals.get("note")
-                .is_some_and(|n| n.to_lowercase().contains("keepout") || n.to_lowercase().contains("keep-out")),
+                .is_some_and(|n| n.to_lowercase().contains("keepout")
+                    || n.to_lowercase().contains("keep-out")),
             "RF module custom-pkg prompt must ask for antenna/copper keep-out zone: {vals:?}"
         );
 
@@ -1152,9 +1199,17 @@ mod tests {
                 {"name": "antenna", "rect": [["-9.0", "6.75"], ["9.0", "12.75"]], "scope": "all_copper", "forbid_pads": true}
             ]
         }"#;
-        let dry_reqs = replied(&mut st, "custom-pkg-inspect", String::new(), good_inspect, None);
+        let dry_reqs = replied(
+            &mut st,
+            "custom-pkg-inspect",
+            String::new(),
+            good_inspect,
+            None,
+        );
         let Some(Request::Call { entry, params, .. }) = dry_reqs.first() else {
-            return Err(format!("expected custom-pkg-dry Call with keepouts: {dry_reqs:?}"));
+            return Err(format!(
+                "expected custom-pkg-dry Call with keepouts: {dry_reqs:?}"
+            ));
         };
         assert_eq!(entry, "library.create_custom_package");
         assert!(
@@ -1166,21 +1221,47 @@ mod tests {
         // collinear outline, both rect+outline, neither rect nor outline, invalid scope) must
         // be refused and retry custom-pkg!
         for (label, bad_keepouts) in [
-            ("2-vertex outline", r#"[{"name":"ant","outline":[[0,0],[5,0]]}]"#),
-            ("zero-area rect", r#"[{"name":"ant","rect":[[5,5],[5,10]]}]"#),
-            ("collinear outline", r#"[{"name":"ant","outline":[[0,0],[5,0],[10,0]]}]"#),
-            ("both rect and outline", r#"[{"name":"ant","rect":[[0,0],[5,5]],"outline":[[0,0],[5,0],[5,5]]}]"#),
-            ("neither rect nor outline", r#"[{"name":"ant","scope":"all_copper"}]"#),
-            ("invalid scope", r#"[{"name":"ant","rect":[[0,0],[5,5]],"scope":"top_silk"}]"#),
+            (
+                "2-vertex outline",
+                r#"[{"name":"ant","outline":[[0,0],[5,0]]}]"#,
+            ),
+            (
+                "zero-area rect",
+                r#"[{"name":"ant","rect":[[5,5],[5,10]]}]"#,
+            ),
+            (
+                "collinear outline",
+                r#"[{"name":"ant","outline":[[0,0],[5,0],[10,0]]}]"#,
+            ),
+            (
+                "both rect and outline",
+                r#"[{"name":"ant","rect":[[0,0],[5,5]],"outline":[[0,0],[5,0],[5,5]]}]"#,
+            ),
+            (
+                "neither rect nor outline",
+                r#"[{"name":"ant","scope":"all_copper"}]"#,
+            ),
+            (
+                "invalid scope",
+                r#"[{"name":"ant","rect":[[0,0],[5,5]],"scope":"top_silk"}]"#,
+            ),
         ] {
             st.attempt = 1;
             st.note.clear();
             let bad_view = format!(
                 r#"{{"/name":"ESP32","/designator_prefix":"U","/mounting":"surface_mount","/envelope_mm/0":"18.0","/terminals/*/designation":["1"],"/pads/0/number":"1","/keepouts":{bad_keepouts}}}"#
             );
-            let bad_reqs = replied(&mut st, "custom-pkg-inspect", String::new(), &bad_view, None);
+            let bad_reqs = replied(
+                &mut st,
+                "custom-pkg-inspect",
+                String::new(),
+                &bad_view,
+                None,
+            );
             assert!(
-                bad_reqs.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "custom-package")),
+                bad_reqs.iter().any(
+                    |r| matches!(r, Request::Model { prompt, .. } if prompt == "custom-package")
+                ),
                 "negative control ({label}) must refuse and retry custom-package: {bad_reqs:?}"
             );
         }

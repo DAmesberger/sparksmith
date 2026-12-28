@@ -362,16 +362,14 @@ fn prepare_order_package(
     // profile. When `--profile` already targets `provider`, `prepare_fab_order`
     // resolves and refills it directly in one step.
     let base_snapshot = match explicit_profile {
-        Some(prof) if !explicit_matches_provider => {
-            Some(
-                ProductionSnapshot::resolve_refilled(project, Some(prof)).map_err(|err| {
-                    PrepareOrderError {
-                        gate_report: None,
-                        message: err.to_string(),
-                    }
-                })?,
-            )
-        }
+        Some(prof) if !explicit_matches_provider => Some(
+            ProductionSnapshot::resolve_refilled(project, Some(prof)).map_err(|err| {
+                PrepareOrderError {
+                    gate_report: None,
+                    message: err.to_string(),
+                }
+            })?,
+        ),
         _ => None,
     };
     let input_project = base_snapshot
@@ -401,12 +399,13 @@ fn prepare_order_package(
         });
     };
 
-    let package = build_verified_fab_zip_from_snapshot(snapshot, provider, board_name).map_err(
-        |e| PrepareOrderError {
-            gate_report: None,
-            message: e.to_string(),
-        },
-    )?;
+    let package =
+        build_verified_fab_zip_from_snapshot(snapshot, provider, board_name).map_err(|e| {
+            PrepareOrderError {
+                gate_report: None,
+                message: e.to_string(),
+            }
+        })?;
     Ok((prepared.report, package))
 }
 
@@ -779,7 +778,8 @@ mod tests {
         .err()
         .ok_or("fab --odb must be refused while ODB++ export is disabled in v0.3.5")?;
         assert!(
-            err.to_string().contains("ODB++ export is temporarily disabled"),
+            err.to_string()
+                .contains("ODB++ export is temporarily disabled"),
             "unexpected error for fab --odb: {err}"
         );
         assert!(!out.join("esp32-s31-devboard-odb.tgz").exists());
@@ -983,7 +983,9 @@ mod tests {
         .err()
         .ok_or("AISLER order package must be refused while ODB++ export is disabled")?;
         assert!(
-            aisler_err.message.contains("ODB++ export is temporarily disabled"),
+            aisler_err
+                .message
+                .contains("ODB++ export is temporarily disabled"),
             "unexpected AISLER error: {}",
             aisler_err.message
         );

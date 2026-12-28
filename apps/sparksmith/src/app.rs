@@ -831,8 +831,9 @@ impl App {
                         break;
                     }
                 }
-                let check = check
-                    .and_then(|()| fork.apply_hosted(fork.revision(), operation.clone(), evaluators));
+                let check = check.and_then(|()| {
+                    fork.apply_hosted(fork.revision(), operation.clone(), evaluators)
+                });
                 match check {
                     Err(err) => Err(sparksmith_assist::collab_client::CollabError::Core(err)),
                     Ok(_) => {
@@ -921,8 +922,7 @@ impl App {
                             },
                         );
                         let rev = self.engine.revision();
-                        if self.commit_engine_op(set_region).is_ok()
-                            && !self.is_coop_room_active()
+                        if self.commit_engine_op(set_region).is_ok() && !self.is_coop_room_active()
                         {
                             let _ = self.engine.join_last_step(rev);
                         }
@@ -1547,10 +1547,7 @@ impl App {
         self.handle_finished_routing_tool(done);
     }
 
-    fn handle_finished_routing_tool(
-        &mut self,
-        done: crate::autoroute_worker::FinishedRoutingTool,
-    ) {
+    fn handle_finished_routing_tool(&mut self, done: crate::autoroute_worker::FinishedRoutingTool) {
         use crate::autoroute_worker::RoutingToolOutcome;
         if self.engine.opening() != done.opening || !self.engine.still_at(done.base_revision) {
             self.say(
@@ -5030,10 +5027,8 @@ mod r3_assembly_wiring_tests {
 
         let showcase = Engine::showcase()?;
         let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
-        let opened = sparksmith_core::format::decode_tree(
-            &tree,
-            sparksmith_core::format::LoadMode::Full,
-        )?;
+        let opened =
+            sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)?;
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.replace(opened, None, None, false, None);
 
@@ -5072,10 +5067,8 @@ mod r3_assembly_wiring_tests {
 
         // 2. Finished routing tool (Fanout) at a pre-fill base revision must NOT be discarded!
         // Reset stale fills via a fresh showcase reopen so we can trigger a fill store again.
-        let opened2 = sparksmith_core::format::decode_tree(
-            &tree,
-            sparksmith_core::format::LoadMode::Full,
-        )?;
+        let opened2 =
+            sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)?;
         ax.app.replace(opened2, None, None, false, None);
         let opening2 = ax.app.engine.opening();
         let base_rev2 = ax.app.engine.revision();
@@ -5083,14 +5076,13 @@ mod r3_assembly_wiring_tests {
         assert!(ax.app.engine.revision() > base_rev2);
         assert!(ax.app.engine.still_at(base_rev2));
         ax.app.messages.clear();
-        ax.app.handle_finished_routing_tool(
-            crate::autoroute_worker::FinishedRoutingTool {
+        ax.app
+            .handle_finished_routing_tool(crate::autoroute_worker::FinishedRoutingTool {
                 opening: opening2,
                 base_revision: base_rev2,
                 elapsed_secs: 0.05,
                 outcome: crate::autoroute_worker::RoutingToolOutcome::Fanout(Ok(fanout_plan)),
-            },
-        );
+            });
         assert!(
             !ax.app
                 .messages
@@ -5150,7 +5142,10 @@ fn update_staged_autoroute_revision(
     };
     if let Some(obj) = input.as_object_mut() {
         update_field(obj);
-        if let Some(params) = obj.get_mut("params").and_then(serde_json::Value::as_object_mut) {
+        if let Some(params) = obj
+            .get_mut("params")
+            .and_then(serde_json::Value::as_object_mut)
+        {
             update_field(params);
         }
         if let Some(ops) = obj

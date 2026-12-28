@@ -535,7 +535,14 @@ fn is_thermal_terminal_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "ep" | "epad" | "exp" | "dap" | "thermal" | "thermal_pad" | "exposed_pad" | "tab" | "gnd_ep"
+        "ep" | "epad"
+            | "exp"
+            | "dap"
+            | "thermal"
+            | "thermal_pad"
+            | "exposed_pad"
+            | "tab"
+            | "gnd_ep"
     ) {
         return true;
     }
@@ -773,8 +780,7 @@ pub fn apply_module_keepout(
     let mut block_active = false;
     if let Some(kb) = block {
         let scope = kb.scope.trim();
-        if !scope.is_empty()
-            && !matches!(scope, "all_copper" | "component_side" | "opposite_side")
+        if !scope.is_empty() && !matches!(scope, "all_copper" | "component_side" | "opposite_side")
         {
             return Err(format!(
                 "keepout scope \"{scope}\" is invalid; use \"all_copper\", \"component_side\", or \"opposite_side\"."
@@ -785,7 +791,9 @@ pub fn apply_module_keepout(
             params.insert("keepout".into(), crate::lengths::Param::Flag(false));
             return Ok((Vec::new(), 0));
         }
-        let mut parse_side = |key: &str, raw: Option<&crate::lengths::Shown>| -> Result<bool, String> {
+        let mut parse_side = |key: &str,
+                              raw: Option<&crate::lengths::Shown>|
+         -> Result<bool, String> {
             let Some(shown) = raw else {
                 return Ok(false);
             };
@@ -882,11 +890,15 @@ mod tests {
             exact_quad.push((format!("{}", i + 43), [-3_437_500, -along]));
         }
         exact_quad.push(("EP".into(), [0, 0]));
-        let refs: Vec<(&str, [i64; 2])> = exact_quad.iter().map(|(k, p)| (k.as_str(), *p)).collect();
+        let refs: Vec<(&str, [i64; 2])> =
+            exact_quad.iter().map(|(k, p)| (k.as_str(), *p)).collect();
         assert!(validate_pad_row_centers(&refs, 6_875_000, RowAxis::Both, 0).is_empty());
 
         // Unshifted pads at ±3.300 mm (6.600 mm span) fail with -0.1375 mm drift per side.
-        let drifted = [("1", [-2_600_000, -3_300_000]), ("15", [3_300_000, -2_600_000])];
+        let drifted = [
+            ("1", [-2_600_000, -3_300_000]),
+            ("15", [3_300_000, -2_600_000]),
+        ];
         let violations = validate_pad_row_centers(&drifted, 6_875_000, RowAxis::Both, 0);
         assert_eq!(violations.len(), 2);
         assert_eq!(violations[0].drift_nm, -137_500);
@@ -942,10 +954,14 @@ mod tests {
         let violations = validate_tolerance_bounds(&bad, &bounds);
         assert_eq!(violations.len(), 2);
         assert!(violations.iter().any(|v| {
-            v.key == "standoff" && v.kind == BoundKind::BelowMin && v.message.contains("0.5 mm < 0.51 mm min")
+            v.key == "standoff"
+                && v.kind == BoundKind::BelowMin
+                && v.message.contains("0.5 mm < 0.51 mm min")
         }));
         assert!(violations.iter().any(|v| {
-            v.key == "body_height" && v.kind == BoundKind::AboveMax && v.message.contains("5.2 mm > 5.08 mm max")
+            v.key == "body_height"
+                && v.kind == BoundKind::AboveMax
+                && v.message.contains("5.2 mm > 5.08 mm max")
         }));
 
         // Compliant model passes both ends.
@@ -956,13 +972,18 @@ mod tests {
         assert!(validate_tolerance_bounds(&good, &bounds).is_empty());
 
         // Courtyard 9.80 mm < 10.16 mm max body is flagged; 10.70 mm passes.
-        let bad_cy = validate_courtyard_against_max_body([9_800_000, 9_600_000], [10_160_000, 6_600_000], 0);
+        let bad_cy =
+            validate_courtyard_against_max_body([9_800_000, 9_600_000], [10_160_000, 6_600_000], 0);
         assert_eq!(bad_cy.len(), 1);
         assert_eq!(bad_cy[0].kind, BoundKind::CourtyardUnderMaxBody);
         assert!(bad_cy[0].message.contains("9.8 mm < 10.16 mm"));
         assert!(
-            validate_courtyard_against_max_body([10_700_000, 9_600_000], [10_160_000, 6_600_000], 250_000)
-                .is_empty()
+            validate_courtyard_against_max_body(
+                [10_700_000, 9_600_000],
+                [10_160_000, 6_600_000],
+                250_000
+            )
+            .is_empty()
         );
 
         // Max height clearance envelope check: nominal-only 1.17 mm < 1.45 mm max is flagged.
@@ -990,25 +1011,45 @@ mod tests {
     }
 
     #[test]
-    fn segmented_thermal_epad_array_does_not_trigger_perimeter_pad_count_mismatch() -> Result<(), String> {
+    fn segmented_thermal_epad_array_does_not_trigger_perimeter_pad_count_mismatch()
+    -> Result<(), String> {
         // Generic fixture: 40 perimeter leads (14 left, 14 right, 12 bottom) +
         // 3x3 (9-pad) segmented interior thermal array all sharing terminal "41" = 49 total pads.
         let mut keys = Vec::new();
         let mut entries: Vec<(String, String, [i64; 2], [i64; 2])> = Vec::new();
         for i in 0..14i64 {
             let y = 5_260_000 - i * 1_270_000;
-            entries.push((format!("{}", i + 1), format!("{}", i + 1), [-8_750_000, y], [1_500_000, 900_000]));
-            entries.push((format!("{}", 40 - i), format!("{}", 40 - i), [8_750_000, y], [1_500_000, 900_000]));
+            entries.push((
+                format!("{}", i + 1),
+                format!("{}", i + 1),
+                [-8_750_000, y],
+                [1_500_000, 900_000],
+            ));
+            entries.push((
+                format!("{}", 40 - i),
+                format!("{}", 40 - i),
+                [8_750_000, y],
+                [1_500_000, 900_000],
+            ));
         }
         for i in 0..12i64 {
             let x = -6_985_000 + i * 1_270_000;
-            entries.push((format!("{}", 15 + i), format!("{}", 15 + i), [x, -12_500_000], [900_000, 1_500_000]));
+            entries.push((
+                format!("{}", 15 + i),
+                format!("{}", 15 + i),
+                [x, -12_500_000],
+                [900_000, 1_500_000],
+            ));
         }
         // 3x3 interior segmented thermal pad array sharing terminal "41".
         for row in 0..3i64 {
             for col in 0..3i64 {
                 let idx = row * 3 + col + 1;
-                let key = if idx == 1 { "41".into() } else { format!("41:{idx}") };
+                let key = if idx == 1 {
+                    "41".into()
+                } else {
+                    format!("41:{idx}")
+                };
                 entries.push((
                     key,
                     "41".into(),
@@ -1036,8 +1077,13 @@ mod tests {
         assert_eq!(classified.total_pads, 49);
 
         // Genuine mismatch is still caught cleanly.
-        let mismatch = validate_perimeter_pad_count(&pad_entries, 38).err().unwrap_or_default();
-        assert!(mismatch.contains("Expected 38 perimeter lands, found 40"), "{mismatch}");
+        let mismatch = validate_perimeter_pad_count(&pad_entries, 38)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            mismatch.contains("Expected 38 perimeter lands, found 40"),
+            "{mismatch}"
+        );
         Ok(())
     }
 
@@ -1076,7 +1122,10 @@ mod tests {
         };
         let (checks, page) = apply_module_keepout("module", &mut params, Some(&kb))?;
         assert_eq!(page, 10);
-        assert_eq!(params.get("keepout"), Some(&crate::lengths::Param::Flag(true)));
+        assert_eq!(
+            params.get("keepout"),
+            Some(&crate::lengths::Param::Flag(true))
+        );
         assert_eq!(
             checks,
             alloc::vec![
@@ -1103,7 +1152,10 @@ mod tests {
         assert!(apply_module_keepout("module", &mut bad_zero_params, Some(&bad_zero)).is_err());
 
         let mut bad_neg_params = BTreeMap::new();
-        bad_neg_params.insert("keepout_top".into(), crate::lengths::Param::Whole(-1_000_000));
+        bad_neg_params.insert(
+            "keepout_top".into(),
+            crate::lengths::Param::Whole(-1_000_000),
+        );
         assert!(apply_module_keepout("module", &mut bad_neg_params, None).is_err());
         Ok(())
     }

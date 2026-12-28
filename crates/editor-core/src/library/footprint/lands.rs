@@ -520,13 +520,7 @@ mod tests {
     use crate::ids::{PackageTerminalId, PadId};
 
     fn smd_pad(id: u32, terminal: u32, number: &str, pos: [f64; 2], size: [f64; 2]) -> Result<Pad> {
-        Pad::smd_rect_mm(
-            PadId(id),
-            PackageTerminalId(terminal),
-            number,
-            pos,
-            size,
-        )
+        Pad::smd_rect_mm(PadId(id), PackageTerminalId(terminal), number, pos, size)
     }
 
     fn mm_len(v: f64) -> Result<Length> {
@@ -613,7 +607,13 @@ mod tests {
         for i in 0..8u32 {
             let x = if i < 4 { -2.0 } else { 2.0 };
             let y = ((i % 4) as f64 - 1.5) * 0.65;
-            pads.push(smd_pad(i + 1, i + 1, &(i + 1).to_string(), [x, y], [0.8, 0.4])?);
+            pads.push(smd_pad(
+                i + 1,
+                i + 1,
+                &(i + 1).to_string(),
+                [x, y],
+                [0.8, 0.4],
+            )?);
         }
         pads.push(smd_pad(9, 9, "EP", [-0.4, 0.0], [0.6, 1.0])?);
         pads.push(smd_pad(10, 9, "ep", [0.4, 0.0], [0.6, 1.0])?);
@@ -626,7 +626,9 @@ mod tests {
         assert_eq!(found.terminals.len(), 8);
         assert_eq!(found.exposed_pads.len(), 2);
         assert_eq!(found.exposed_by, ExposedBy::LargestArea);
-        let extent = found.exposed_size().ok_or_else(|| Error::Invalid("no exposed".into()))?;
+        let extent = found
+            .exposed_size()
+            .ok_or_else(|| Error::Invalid("no exposed".into()))?;
         assert!(same(extent, [1.0, 1.4], EXACT_MM), "{extent:?}");
         Ok(())
     }
@@ -638,7 +640,13 @@ mod tests {
         for i in 0..8u32 {
             let x = if i < 4 { -1.5 } else { 1.5 };
             let y = ((i % 4) as f64 - 1.5) * 0.5;
-            qfn_pads.push(smd_pad(i + 1, i + 1, &(i + 1).to_string(), [x, y], [0.6, 0.25])?);
+            qfn_pads.push(smd_pad(
+                i + 1,
+                i + 1,
+                &(i + 1).to_string(),
+                [x, y],
+                [0.6, 0.25],
+            )?);
         }
         qfn_pads.push(smd_pad(9, 9, "9", [0.0, 0.0], [1.6, 1.6])?);
         let qfn = FootprintDefinition {
@@ -669,7 +677,13 @@ mod tests {
         for i in 0..8u32 {
             let x = if i < 4 { -2.7 } else { 2.7 };
             let y = ((i % 4) as f64 - 1.5) * 1.27;
-            soic_pads.push(smd_pad(i + 1, i + 1, &(i + 1).to_string(), [x, y], [1.5, 0.6])?);
+            soic_pads.push(smd_pad(
+                i + 1,
+                i + 1,
+                &(i + 1).to_string(),
+                [x, y],
+                [1.5, 0.6],
+            )?);
         }
         let soic = FootprintDefinition {
             pads: soic_pads,

@@ -1318,7 +1318,10 @@ fn mounting_style_guard_blocks_tht_b3f_from_matching_smt_b3s_and_reports_preset_
         .iter()
         .find(|r| r["preset"] == "tactile-b3s-1000")
         .ok_or("missing tactile-b3s-1000 row")?;
-    assert_eq!(b3s_row["fits"], false, "B3F THT must reject B3S SMD: {b3s_row}");
+    assert_eq!(
+        b3s_row["fits"], false,
+        "B3F THT must reject B3S SMD: {b3s_row}"
+    );
     assert_eq!(
         b3s_row["mounting"], "surface_mount",
         "tactile-b3s-1000 must report surface_mount: {b3s_row}"
@@ -1375,7 +1378,10 @@ fn mounting_style_guard_blocks_tht_b3f_from_matching_smt_b3s_and_reports_preset_
         .iter()
         .find(|r| r["preset"] == "tactile-b3s-1000")
         .ok_or("missing tactile-b3s-1000 row")?;
-    assert_eq!(b3s_ctrl["fits"], true, "B3S SMT control must match: {b3s_ctrl}");
+    assert_eq!(
+        b3s_ctrl["fits"], true,
+        "B3S SMT control must match: {b3s_ctrl}"
+    );
     assert_eq!(b3s_ctrl["misses"], serde_json::json!([]), "{b3s_ctrl}");
     assert_eq!(b3s_ctrl["mounting"], "surface_mount", "{b3s_ctrl}");
 
@@ -1389,7 +1395,9 @@ fn mounting_style_guard_blocks_tht_b3f_from_matching_smt_b3s_and_reports_preset_
     let dip_rows = dip["presets"].as_array().ok_or("presets")?;
     let dip8 = dip_rows
         .iter()
-        .find(|r| r["generator"] == "tht" && r["preset"].as_str().is_some_and(|p| p.contains("dip-8")))
+        .find(|r| {
+            r["generator"] == "tht" && r["preset"].as_str().is_some_and(|p| p.contains("dip-8"))
+        })
         .ok_or("missing tht dip-8 preset row")?;
     assert_eq!(
         dip8["mounting"], "through_hole",

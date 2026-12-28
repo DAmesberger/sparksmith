@@ -922,21 +922,21 @@ mod tests {
                 bend_angle_overrides_mdeg: BTreeMap::new(),
             }],
         );
-        spec.linked_mechanicals
-            .push(LinkedMechanicalRef::new("missing_case", "does-not-exist.sc"));
+        spec.linked_mechanicals.push(LinkedMechanicalRef::new(
+            "missing_case",
+            "does-not-exist.sc",
+        ));
         spec.linked_mechanicals
             .push(LinkedMechanicalRef::new("corrupt_case", "corrupt.sc"));
         spec.linked_mechanicals
-            .push(LinkedMechanicalRef::in_container("missing_embedded", "shell"));
+            .push(LinkedMechanicalRef::in_container(
+                "missing_embedded",
+                "shell",
+            ));
         spec.linked_mechanicals
             .push(LinkedMechanicalRef::new("unsupported_step", "housing.step"));
 
-        let mechanicals = AssemblyMechanicals::load(
-            &spec,
-            Some(dir.path()),
-            &BTreeMap::new(),
-            &[],
-        );
+        let mechanicals = AssemblyMechanicals::load(&spec, Some(dir.path()), &BTreeMap::new(), &[]);
         assert!(mechanicals.designs.is_empty());
         assert_eq!(mechanicals.load_failures.len(), 4);
         assert!(

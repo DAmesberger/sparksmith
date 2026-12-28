@@ -553,24 +553,25 @@ pub fn apply_command(
             let rp_a = resolved.resolve_port(&port_a, refs)?;
             let rp_b = resolved.resolve_port(&port_b, refs)?;
 
-            let resolve_conn_id =
-                |candidate: &mut AssemblySpec, explicit: Option<String>, prefix: &str| {
-                    match explicit {
-                        Some(given) => {
-                            if candidate.connection(&given).is_some() {
-                                if replace_existing {
-                                    candidate.connections.retain(|c| c.id() != given);
-                                } else {
-                                    return Err(format!(
-                                        "connection '{given}' already exists; remove it first or choose a different --id"
-                                    ));
-                                }
+            let resolve_conn_id = |candidate: &mut AssemblySpec,
+                                   explicit: Option<String>,
+                                   prefix: &str| {
+                match explicit {
+                    Some(given) => {
+                        if candidate.connection(&given).is_some() {
+                            if replace_existing {
+                                candidate.connections.retain(|c| c.id() != given);
+                            } else {
+                                return Err(format!(
+                                    "connection '{given}' already exists; remove it first or choose a different --id"
+                                ));
                             }
-                            Ok(given)
                         }
-                        None => Ok(candidate.next_connection_id(prefix)),
+                        Ok(given)
                     }
-                };
+                    None => Ok(candidate.next_connection_id(prefix)),
+                }
+            };
 
             let (connection, compat) = match build_spec {
                 ConnectionBuildSpec::DirectMate { pin_map, isolated } => {
@@ -894,8 +895,8 @@ mod tests {
             .ok_or_else(|| "demo board has no instances".to_owned())?
             .clone();
         let designator = inst.designator.clone();
-        let resolved = sparksmith_core::instances::resolve(&proj.library, &inst)
-            .map_err(|e| e.to_string())?;
+        let resolved =
+            sparksmith_core::instances::resolve(&proj.library, &inst).map_err(|e| e.to_string())?;
         let pkg_id = resolved
             .physical
             .ok_or_else(|| "missing physical package".to_owned())?
@@ -913,12 +914,7 @@ mod tests {
             .first()
             .map(|t| t.id)
             .unwrap_or(PackageTerminalId(1));
-        let t2 = pkg
-            .definition
-            .terminals
-            .get(1)
-            .map(|t| t.id)
-            .unwrap_or(t1);
+        let t2 = pkg.definition.terminals.get(1).map(|t| t.id).unwrap_or(t1);
         pkg.definition.ports.push(MatingPort {
             name: "hdr".into(),
             frame: PortFrame {
@@ -1092,7 +1088,11 @@ mod tests {
                 Nm::from_mm_f64_rounded(15.0)?,
                 Nm::from_mm_f64_rounded(5.0)?,
             ],
-            [Angle::ZERO, Angle::ZERO, Angle::from_degrees_f64_rounded(90.0)?],
+            [
+                Angle::ZERO,
+                Angle::ZERO,
+                Angle::from_degrees_f64_rounded(90.0)?,
+            ],
         );
         let moved = execute_command_with(
             &added.command.spec,
@@ -1385,60 +1385,61 @@ mod tests {
             ],
         );
 
-        let run_sequence = |start: &AssemblySpec, replace_existing: bool| -> Result<AssemblySpec, String> {
-            let s1 = execute_command_with(
-                start,
-                &projects,
-                &empty_mech,
-                &AcyclicTreeSolver,
-                AssemblyCommand::AddOrUpdateMate {
-                    id: None,
-                    replace_existing,
-                    port_a: parse_port_ref(&format!("main:{d_main}:hdr"))?,
-                    port_b: parse_port_ref(&format!("sub:{d_sub}:hdr"))?,
-                    kind: MateKind::Rigid,
-                    clocking_mdeg: Angle::ZERO,
-                    offset_nm: Nm::ZERO,
-                    suppressed: false,
-                    unground_bodies: Vec::new(),
-                    check_compatibility: true,
-                },
-            )?;
-            let s2 = execute_command_with(
-                &s1.command.spec,
-                &projects,
-                &empty_mech,
-                &AcyclicTreeSolver,
-                AssemblyCommand::ConnectPorts {
-                    id: None,
-                    replace_existing,
-                    port_a: parse_port_ref(&format!("main:{d_main}:hdr"))?,
-                    port_b: parse_port_ref(&format!("sub:{d_sub}:hdr"))?,
-                    spec: ConnectionBuildSpec::DirectMate {
-                        pin_map: PinMapMode::AutoFromGeometry,
-                        isolated: false,
+        let run_sequence =
+            |start: &AssemblySpec, replace_existing: bool| -> Result<AssemblySpec, String> {
+                let s1 = execute_command_with(
+                    start,
+                    &projects,
+                    &empty_mech,
+                    &AcyclicTreeSolver,
+                    AssemblyCommand::AddOrUpdateMate {
+                        id: None,
+                        replace_existing,
+                        port_a: parse_port_ref(&format!("main:{d_main}:hdr"))?,
+                        port_b: parse_port_ref(&format!("sub:{d_sub}:hdr"))?,
+                        kind: MateKind::Rigid,
+                        clocking_mdeg: Angle::ZERO,
+                        offset_nm: Nm::ZERO,
+                        suppressed: false,
+                        unground_bodies: Vec::new(),
+                        check_compatibility: true,
                     },
-                },
-            )?;
-            let s3 = execute_command_with(
-                &s2.command.spec,
-                &projects,
-                &empty_mech,
-                &AcyclicTreeSolver,
-                AssemblyCommand::AddOrUpdateNetBridge {
-                    id: None,
-                    replace_existing,
-                    connection_id: Some(s2.command.target_id),
-                    board_a: "main".into(),
-                    net_a: "GND".into(),
-                    board_b: "sub".into(),
-                    net_b: "DGND".into(),
-                    purpose: NetBridgePurpose::StarGround,
-                    note: None,
-                },
-            )?;
-            Ok(s3.command.spec)
-        };
+                )?;
+                let s2 = execute_command_with(
+                    &s1.command.spec,
+                    &projects,
+                    &empty_mech,
+                    &AcyclicTreeSolver,
+                    AssemblyCommand::ConnectPorts {
+                        id: None,
+                        replace_existing,
+                        port_a: parse_port_ref(&format!("main:{d_main}:hdr"))?,
+                        port_b: parse_port_ref(&format!("sub:{d_sub}:hdr"))?,
+                        spec: ConnectionBuildSpec::DirectMate {
+                            pin_map: PinMapMode::AutoFromGeometry,
+                            isolated: false,
+                        },
+                    },
+                )?;
+                let s3 = execute_command_with(
+                    &s2.command.spec,
+                    &projects,
+                    &empty_mech,
+                    &AcyclicTreeSolver,
+                    AssemblyCommand::AddOrUpdateNetBridge {
+                        id: None,
+                        replace_existing,
+                        connection_id: Some(s2.command.target_id),
+                        board_a: "main".into(),
+                        net_a: "GND".into(),
+                        board_b: "sub".into(),
+                        net_b: "DGND".into(),
+                        purpose: NetBridgePurpose::StarGround,
+                        note: None,
+                    },
+                )?;
+                Ok(s3.command.spec)
+            };
 
         let automation_spec = run_sequence(&base, true)?;
         let cli_spec = run_sequence(&base, false)?;

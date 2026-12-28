@@ -316,7 +316,8 @@ impl LivePerson {
 
     fn flush_active_stage(&mut self, completed: bool, summary: Option<String>) {
         if let Some(active) = self.active_stage.take() {
-            let wall_ms = u64::try_from(active.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let wall_ms =
+                u64::try_from(active.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.stages.push(StageMetrics {
                 step: active.step,
                 started_ms: active.started_ms,
@@ -660,10 +661,7 @@ impl GuidedResponder {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let default_said = obj
-            .get("said")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let default_said = obj.get("said").and_then(Value::as_str).map(str::to_owned);
         let mut turns = Vec::new();
         if let Some(list) = obj.get("turns").and_then(Value::as_array) {
             for item in list {
@@ -711,14 +709,21 @@ impl GuidedResponder {
         if self.persona == "hobbyist" {
             if lower.contains("power") || lower.contains("supply") || lower.contains("voltage") {
                 "USB-C 5V phone charger power, regulated to 3.3V on board".to_owned()
-            } else if lower.contains("size") || lower.contains("enclosure") || lower.contains("dimension") {
+            } else if lower.contains("size")
+                || lower.contains("enclosure")
+                || lower.contains("dimension")
+            {
                 "Compact hand-held size, around 50x40 mm with M3 corner mounting holes".to_owned()
             } else {
-                "Keep it simple, standard 2-layer FR-4, easy to order assembled with common parts".to_owned()
+                "Keep it simple, standard 2-layer FR-4, easy to order assembled with common parts"
+                    .to_owned()
             }
         } else if lower.contains("power") || lower.contains("supply") || lower.contains("voltage") {
             "USB-C 5V VBUS input with high-efficiency 3.3V buck regulator".to_owned()
-        } else if lower.contains("size") || lower.contains("enclosure") || lower.contains("dimension") {
+        } else if lower.contains("size")
+            || lower.contains("enclosure")
+            || lower.contains("dimension")
+        {
             "Compact practical PCB footprint with 4 corner M3 mounting holes".to_owned()
         } else {
             "Use recommended engineering defaults with verified in-stock parts and clean 2- or 4-layer stackup".to_owned()
@@ -771,12 +776,17 @@ impl GuidedResponder {
                         ..
                     } => {
                         let num = recommended
-                            .or_else(|| match (min.as_ref().and_then(Number::as_f64), max.as_ref().and_then(Number::as_f64)) {
-                                (Some(lo), Some(hi)) => {
-                                    let mid = f64::midpoint(lo, hi).round();
-                                    Number::from_f64(mid)
+                            .or_else(|| {
+                                match (
+                                    min.as_ref().and_then(Number::as_f64),
+                                    max.as_ref().and_then(Number::as_f64),
+                                ) {
+                                    (Some(lo), Some(hi)) => {
+                                        let mid = f64::midpoint(lo, hi).round();
+                                        Number::from_f64(mid)
+                                    }
+                                    _ => None,
                                 }
-                                _ => None,
                             })
                             .or(min)
                             .or(max)
@@ -1471,8 +1481,7 @@ fn augment_brief_with_context_dirs(
     if combined.len() <= max_brief_bytes {
         return (combined, summary);
     }
-    const SUFFIX: &str =
-        "\n... [folder manifest truncated to fit brief budget; call query assist.folder_list to inspect the full folder tree]";
+    const SUFFIX: &str = "\n... [folder manifest truncated to fit brief budget; call query assist.folder_list to inspect the full folder tree]";
     let budget = max_brief_bytes.saturating_sub(SUFFIX.len());
     let mut cut = budget.min(combined.len());
     while cut > 0 && !combined.is_char_boundary(cut) {
@@ -1523,7 +1532,9 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             }
             "--context-dir" => {
                 idx += 1;
-                let v = rest.get(idx).ok_or("--context-dir requires a directory path")?;
+                let v = rest
+                    .get(idx)
+                    .ok_or("--context-dir requires a directory path")?;
                 let abs = std::path::absolute(Path::new(v))?;
                 if !abs.exists() {
                     return Err(format!("--context-dir does not exist: {}", abs.display()).into());
@@ -1535,7 +1546,9 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             }
             "--answers-file" => {
                 idx += 1;
-                let v = rest.get(idx).ok_or("--answers-file requires a JSON file path")?;
+                let v = rest
+                    .get(idx)
+                    .ok_or("--answers-file requires a JSON file path")?;
                 answers_file = Some(std::path::absolute(Path::new(v))?);
             }
             "--sovereign-max-output-tokens" => {
@@ -1689,9 +1702,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
     } else {
         attachments::merge_grant_paths(&mut grant.folders, &context_dirs);
         // Attach an empty PageStore ready for on-demand PDF reads inside granted folders.
-        session.attach_documents(Some(Box::new(PageStore::new(
-            profile.capabilities.vision,
-        ))));
+        session.attach_documents(Some(Box::new(PageStore::new(profile.capabilities.vision))));
         let max_brief_bytes = loaded
             .workflow
             .input("brief")
@@ -1733,11 +1744,10 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             let inner =
                 model::connect_with_key(&connect_prof, &connect_ep, Some(connect_tok.clone()))?;
             Ok(match &connect_sink {
-                Some(sink) => Box::new(TranscriptRecorder::new(
-                    inner,
-                    Arc::clone(sink),
-                    "subagent",
-                )) as Box<dyn ModelBackend>,
+                Some(sink) => {
+                    Box::new(TranscriptRecorder::new(inner, Arc::clone(sink), "subagent"))
+                        as Box<dyn ModelBackend>
+                }
                 None => inner,
             })
         }),
@@ -2281,7 +2291,8 @@ mod tests {
         let empty_out = dir.path().join("empty");
         fs::create_dir_all(&empty_out)?;
         let empty_grant = full_grant(&empty_out);
-        let empty_summary = dump_end_of_run_artifacts(&mut empty_session, &empty_grant, &empty_out, None);
+        let empty_summary =
+            dump_end_of_run_artifacts(&mut empty_session, &empty_grant, &empty_out, None);
         assert!(empty_summary.paths.issues_json.is_some());
         assert!(empty_summary.paths.route_report_json.is_some());
         assert!(empty_summary.paths.preflight_json.is_some());
@@ -2330,8 +2341,12 @@ mod tests {
         assert!(summary.unrouted_nets.is_some());
         assert!(summary.preflight_ready.is_some());
 
-        let issues: Value = serde_json::from_str(&fs::read_to_string(fixture_out.join("issues.json"))?)?;
-        assert!(issues["rows"].is_array(), "issues.json missing rows: {issues}");
+        let issues: Value =
+            serde_json::from_str(&fs::read_to_string(fixture_out.join("issues.json"))?)?;
+        assert!(
+            issues["rows"].is_array(),
+            "issues.json missing rows: {issues}"
+        );
         let route_report: Value =
             serde_json::from_str(&fs::read_to_string(fixture_out.join("route_report.json"))?)?;
         assert!(
@@ -2463,7 +2478,11 @@ mod tests {
             }
         });
         let called = desk.verb(&grant, None, "show", ask_input);
-        assert_eq!(called.envelope["ok"], true, "expected auto-answered ok: {}", called.envelope);
+        assert_eq!(
+            called.envelope["ok"], true,
+            "expected auto-answered ok: {}",
+            called.envelope
+        );
         let result = &called.envelope["result"];
         assert_eq!(result["skipped"], true);
         assert_eq!(result["answers"]["power"], "usb_c");
@@ -2557,7 +2576,8 @@ mod tests {
         );
 
         let logged = fs::read_to_string(&asks_path)?;
-        let row: Value = serde_json::from_str(logged.lines().next().ok_or("missing asks.jsonl row")?)?;
+        let row: Value =
+            serde_json::from_str(logged.lines().next().ok_or("missing asks.jsonl row")?)?;
         assert_eq!(row["seq"], 1);
         assert_eq!(row["mode"], "guided");
         assert_eq!(row["card"]["title"], "Clarify sensor board requirements");
@@ -2586,9 +2606,12 @@ mod tests {
         assert!(augmented.len() <= 8_192);
 
         // Tight budget truncates safely without exceeding max_brief_bytes.
-        let (tight, _) =
-            augment_brief_with_context_dirs("Short brief.", &[ctx], true, 160);
-        assert!(tight.len() <= 160, "expected <= 160 bytes, got {}", tight.len());
+        let (tight, _) = augment_brief_with_context_dirs("Short brief.", &[ctx], true, 160);
+        assert!(
+            tight.len() <= 160,
+            "expected <= 160 bytes, got {}",
+            tight.len()
+        );
         assert!(tight.contains("assist.folder_list"));
         Ok(())
     }

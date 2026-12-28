@@ -173,7 +173,9 @@ fn build_online_source(
                 client.set_network(network);
             }
             Some(std::sync::Arc::new(client)
-                as std::sync::Arc<dyn sparksmith_automation::session::online::OnlineSource>)
+                as std::sync::Arc<
+                    dyn sparksmith_automation::session::online::OnlineSource,
+                >)
         }
         Err(error) => {
             eprintln!("online library unavailable: {error}");
@@ -213,7 +215,10 @@ fn user_session_for(
     // The engine takes the user's Settings as the app's does (a waiver's
     // required reason, the checks' settings); without them the checks
     // report each impedance target they cannot check.
-    if let Err(error) = settings.configure(&mut engine, sparksmith_io::settings::SettingsDefaults::shipped) {
+    if let Err(error) = settings.configure(
+        &mut engine,
+        sparksmith_io::settings::SettingsDefaults::shipped,
+    ) {
         eprintln!("settings unavailable: {error}");
     }
     let online = build_online_source(offline, env_offline, dirs.as_ref(), &settings);
@@ -932,29 +937,41 @@ mod mcp_option_tests {
         )?;
 
         // Default: online Hub source attached, existing default local library auto-loaded!
-        let default_sess =
-            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), false, false);
+        let default_sess = user_session_for(
+            Engine::default(),
+            Some(dirs.clone()),
+            Some(&local_lib),
+            false,
+            false,
+        );
         assert_eq!(
             default_sess.online_source().map(|o| o.name()),
             Some("hub.sparksmith.io".to_owned()),
             "default headless session should attach Sparksmith Hub online source"
         );
         assert!(
-            default_sess
-                .sources()
-                .default_local_library()
-                .is_some(),
+            default_sess.sources().default_local_library().is_some(),
             "existing default local library on disk should be auto-loaded"
         );
 
         // `--offline`: no online source attached.
-        let cli_offline =
-            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), true, false);
+        let cli_offline = user_session_for(
+            Engine::default(),
+            Some(dirs.clone()),
+            Some(&local_lib),
+            true,
+            false,
+        );
         assert!(cli_offline.online_source().is_none());
 
         // `SPARKSMITH_OFFLINE=1`: no online source attached.
-        let env_offline =
-            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), false, true);
+        let env_offline = user_session_for(
+            Engine::default(),
+            Some(dirs.clone()),
+            Some(&local_lib),
+            false,
+            true,
+        );
         assert!(env_offline.online_source().is_none());
 
         // Explicit user opt-out in settings.json (`enabled: false`): no online source attached.
@@ -966,8 +983,13 @@ mod mcp_option_tests {
             ..sparksmith_io::settings::UserSettings::default()
         };
         sparksmith_io::settings::write_settings(&dirs.settings_path(), &opted_out_settings)?;
-        let opted_out =
-            user_session_for(Engine::default(), Some(dirs), Some(&local_lib), false, false);
+        let opted_out = user_session_for(
+            Engine::default(),
+            Some(dirs),
+            Some(&local_lib),
+            false,
+            false,
+        );
         assert!(opted_out.online_source().is_none());
         Ok(())
     }

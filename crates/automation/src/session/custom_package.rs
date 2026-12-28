@@ -33,8 +33,8 @@ use sparksmith_core::library::{
     BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
     FootprintDefinition, FootprintKeepout, KeepoutScope, MAX_FOOTPRINT_KEEPOUTS, MAX_LABEL,
     MAX_NOTE, MAX_PADS, ModelPlacement, Outline, PackageDefinition, PackageLead, PackageModel,
-    PackageTerminal, Pad, PadKind, PadShape, PadSide, Terminal, TerminalClass,
-    TerminalMap, designator_prefix_valid, package_fit, symbol_blocks,
+    PackageTerminal, Pad, PadKind, PadShape, PadSide, Terminal, TerminalClass, TerminalMap,
+    designator_prefix_valid, package_fit, symbol_blocks,
 };
 use sparksmith_core::units::{Angle, Nm, PointNm};
 use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
@@ -308,11 +308,7 @@ fn resolve_terminal(
     }
 }
 
-fn build_custom_pad(
-    id: PadId,
-    row: &CustomPadRow,
-    package: &PackageDefinition,
-) -> Result<Pad> {
+fn build_custom_pad(id: PadId, row: &CustomPadRow, package: &PackageDefinition) -> Result<Pad> {
     if !is_printable_label(&row.number) {
         return Err(invalid(
             "every custom pad needs a non-empty printable number (at most 128 bytes)",
@@ -578,8 +574,14 @@ fn build_footprint_graphics(
                 || cy_bounds.min[1] > required_bounds.min[1] + TOL
                 || cy_bounds.max[1] < required_bounds.max[1] - TOL
             {
-                let min_w = 2.0 * required_bounds.min[0].abs().max(required_bounds.max[0].abs());
-                let min_h = 2.0 * required_bounds.min[1].abs().max(required_bounds.max[1].abs());
+                let min_w = 2.0
+                    * required_bounds.min[0]
+                        .abs()
+                        .max(required_bounds.max[0].abs());
+                let min_h = 2.0
+                    * required_bounds.min[1]
+                        .abs()
+                        .max(required_bounds.max[1].abs());
                 return Err(invalid(format!(
                     "courtyard_mm [{cw:.3}, {ch:.3}] does not enclose the max envelope and all pads (need at least [{min_w:.3}, {min_h:.3}] mm)"
                 )));
@@ -670,7 +672,9 @@ fn build_footprint_graphics(
                     combined.inflated(margin)
                 }
             })
-            .chain(std::iter::once(max_envelope_bounds.inflated(SILK_STROKE_MM)))
+            .chain(std::iter::once(
+                max_envelope_bounds.inflated(SILK_STROKE_MM),
+            ))
             .reduce(Bounds::union)
             .unwrap_or(max_envelope_bounds);
         let pad_margin = PIN1_DOT_RADIUS_MM + SILK_STROKE_MM;
@@ -740,7 +744,10 @@ fn build_footprint_graphics(
 
 impl Session {
     /// `library.create_custom_package`.
-    pub(super) fn create_custom_package(&mut self, params: CreateCustomPackageParams) -> Result<Value> {
+    pub(super) fn create_custom_package(
+        &mut self,
+        params: CreateCustomPackageParams,
+    ) -> Result<Value> {
         // Check revision up front so stale revisions fail before any work.
         self.engine.check_revision(params.expected_revision)?;
 
@@ -848,8 +855,8 @@ impl Session {
                     spec.designation
                 )));
             }
-            let tid = u32::try_from(idx + 1)
-                .map_err(|_| invalid("terminal local identity overflow"))?;
+            let tid =
+                u32::try_from(idx + 1).map_err(|_| invalid("terminal local identity overflow"))?;
             let pkg_tid = PackageTerminalId(tid);
             package_terminals.push(PackageTerminal {
                 id: pkg_tid,
@@ -899,9 +906,7 @@ impl Session {
         let copper_or_slot_count =
             params.pads.len() + params.custom_pads.len() + params.slots.len();
         if copper_or_slot_count == 0 {
-            return Err(invalid(
-                "at least one pad, custom_pad, or slot is required",
-            ));
+            return Err(invalid("at least one pad, custom_pad, or slot is required"));
         }
         let total_pads = copper_or_slot_count + params.holes.len();
         if total_pads > MAX_PADS {
@@ -958,32 +963,30 @@ impl Session {
             next_local: 1,
             ..FootprintDefinition::default()
         };
-        let mut footprint = if !params.pads.is_empty()
-            || !params.slots.is_empty()
-            || !params.holes.is_empty()
-        {
-            let built = pad_table::build(
-                &base_footprint,
-                &package,
-                &FootprintFromPads {
-                    draft: fp_id,
-                    pads: params.pads,
-                    slots: params.slots,
-                    holes: params.holes,
-                    assign_by_number: false,
-                    replace: true,
-                },
-                fp_id,
-                &self.engine.project().rules,
-            )?;
-            let mut fp = built.footprint;
-            // Rebuild graphics once below after custom pads, max envelope, and pin-1 dot.
-            fp.graphics.clear();
-            fp.polarity = None;
-            fp
-        } else {
-            base_footprint
-        };
+        let mut footprint =
+            if !params.pads.is_empty() || !params.slots.is_empty() || !params.holes.is_empty() {
+                let built = pad_table::build(
+                    &base_footprint,
+                    &package,
+                    &FootprintFromPads {
+                        draft: fp_id,
+                        pads: params.pads,
+                        slots: params.slots,
+                        holes: params.holes,
+                        assign_by_number: false,
+                        replace: true,
+                    },
+                    fp_id,
+                    &self.engine.project().rules,
+                )?;
+                let mut fp = built.footprint;
+                // Rebuild graphics once below after custom pads, max envelope, and pin-1 dot.
+                fp.graphics.clear();
+                fp.polarity = None;
+                fp
+            } else {
+                base_footprint
+            };
 
         for row in &params.custom_pads {
             let pad_id = PadId(footprint.next_local);
@@ -991,14 +994,15 @@ impl Session {
                 .next_local
                 .checked_add(1)
                 .ok_or_else(|| invalid("footprint local identities exhausted"))?;
-            footprint.pads.push(build_custom_pad(pad_id, row, &package)?);
+            footprint
+                .pads
+                .push(build_custom_pad(pad_id, row, &package)?);
         }
         footprint.keepouts = footprint_keepouts;
         footprint.unlanded_terminals = declared_unlanded.clone();
 
         // 5. Terminal landing & pad assignment completeness check.
-        let unlanded_set: BTreeSet<PackageTerminalId> =
-            declared_unlanded.iter().copied().collect();
+        let unlanded_set: BTreeSet<PackageTerminalId> = declared_unlanded.iter().copied().collect();
         for &tid in &declared_unlanded {
             if footprint.pads.iter().any(|p| p.terminal == Some(tid)) {
                 let desig = package
@@ -1161,123 +1165,125 @@ impl Session {
         // When `logical_terminals` is provided, validate a strict partition of
         // all physical package terminals onto logical electrical terminals so
         // permanent internal ties become first-class many-to-one bindings.
-        let (comp_terminals, mappings): (Vec<Terminal>, Vec<TerminalMap>) =
-            if params.logical_terminals.is_empty() {
-                let n_terms = u32::try_from(package.terminals.len())
-                    .map_err(|_| invalid("terminal count overflow"))?;
-                let terms: Vec<Terminal> = package
-                    .terminals
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, pt)| {
-                        let id_num = u32::try_from(idx + 1).unwrap_or(1);
-                        let fn_num = n_terms.saturating_add(id_num);
-                        Terminal {
-                            id: TerminalId(id_num),
-                            name: pt.designation.clone(),
-                            class: TerminalClass::Electrical(TerminalFunctions::fixed(
-                                FunctionId(fn_num),
-                                Direction::Passive,
-                            )),
-                            note: None,
-                        }
-                    })
-                    .collect();
-                let maps: Vec<TerminalMap> = package
-                    .terminals
-                    .iter()
-                    .zip(terms.iter())
-                    .map(|(pt, t)| TerminalMap {
-                        package_terminal: pt.id,
-                        terminal: t.id,
-                        pin_delay: None,
-                    })
-                    .collect();
-                (terms, maps)
-            } else {
-                let n_logical = u32::try_from(params.logical_terminals.len())
-                    .map_err(|_| invalid("logical_terminals count overflow"))?;
-                let mut seen_names = BTreeSet::new();
-                let mut assigned_physical = BTreeMap::<PackageTerminalId, TerminalId>::new();
-                let mut terms = Vec::with_capacity(params.logical_terminals.len());
-                for (idx, group) in params.logical_terminals.iter().enumerate() {
-                    let gname = group.name.trim();
-                    if !is_printable_label(gname) {
-                        return Err(invalid(format!(
-                            "logical_terminals[{idx}].name must be 1..={MAX_LABEL} printable characters"
-                        )));
-                    }
-                    if !seen_names.insert(gname.to_owned()) {
-                        return Err(invalid(format!(
-                            "duplicate logical_terminals name '{gname}'"
-                        )));
-                    }
-                    if group.terminals.is_empty() {
-                        return Err(invalid(format!(
-                            "logical_terminals '{gname}' must list at least one physical terminal"
-                        )));
-                    }
+        let (comp_terminals, mappings): (Vec<Terminal>, Vec<TerminalMap>) = if params
+            .logical_terminals
+            .is_empty()
+        {
+            let n_terms = u32::try_from(package.terminals.len())
+                .map_err(|_| invalid("terminal count overflow"))?;
+            let terms: Vec<Terminal> = package
+                .terminals
+                .iter()
+                .enumerate()
+                .map(|(idx, pt)| {
                     let id_num = u32::try_from(idx + 1).unwrap_or(1);
-                    let fn_num = n_logical.saturating_add(id_num);
-                    let tid = TerminalId(id_num);
-                    for raw_desig in &group.terminals {
-                        let desig = raw_desig.trim();
-                        let Some(pt_id) = package
-                            .terminals
-                            .iter()
-                            .find(|pt| pt.designation == desig)
-                            .map(|pt| pt.id)
-                        else {
-                            return Err(invalid(format!(
-                                "logical_terminals '{gname}' references unknown physical terminal '{desig}'"
-                            )));
-                        };
-                        if assigned_physical.insert(pt_id, tid).is_some() {
-                            return Err(invalid(format!(
-                                "physical terminal '{desig}' appears in more than one logical_terminals entry"
-                            )));
-                        }
-                    }
-                    terms.push(Terminal {
-                        id: tid,
-                        name: gname.to_owned(),
+                    let fn_num = n_terms.saturating_add(id_num);
+                    Terminal {
+                        id: TerminalId(id_num),
+                        name: pt.designation.clone(),
                         class: TerminalClass::Electrical(TerminalFunctions::fixed(
                             FunctionId(fn_num),
                             Direction::Passive,
                         )),
                         note: None,
-                    });
-                }
-                let unmapped: Vec<&str> = package
-                    .terminals
-                    .iter()
-                    .filter(|pt| !assigned_physical.contains_key(&pt.id))
-                    .map(|pt| pt.designation.as_str())
-                    .collect();
-                if !unmapped.is_empty() {
+                    }
+                })
+                .collect();
+            let maps: Vec<TerminalMap> = package
+                .terminals
+                .iter()
+                .zip(terms.iter())
+                .map(|(pt, t)| TerminalMap {
+                    package_terminal: pt.id,
+                    terminal: t.id,
+                    pin_delay: None,
+                })
+                .collect();
+            (terms, maps)
+        } else {
+            let n_logical = u32::try_from(params.logical_terminals.len())
+                .map_err(|_| invalid("logical_terminals count overflow"))?;
+            let mut seen_names = BTreeSet::new();
+            let mut assigned_physical = BTreeMap::<PackageTerminalId, TerminalId>::new();
+            let mut terms = Vec::with_capacity(params.logical_terminals.len());
+            for (idx, group) in params.logical_terminals.iter().enumerate() {
+                let gname = group.name.trim();
+                if !is_printable_label(gname) {
                     return Err(invalid(format!(
-                        "logical_terminals must cover every physical terminal; unmapped: {}",
-                        unmapped.join(", ")
+                        "logical_terminals[{idx}].name must be 1..={MAX_LABEL} printable characters"
                     )));
                 }
-                let mut maps = Vec::with_capacity(package.terminals.len());
-                for pt in &package.terminals {
-                    let Some(&tid) = assigned_physical.get(&pt.id) else {
+                if !seen_names.insert(gname.to_owned()) {
+                    return Err(invalid(format!(
+                        "duplicate logical_terminals name '{gname}'"
+                    )));
+                }
+                if group.terminals.is_empty() {
+                    return Err(invalid(format!(
+                        "logical_terminals '{gname}' must list at least one physical terminal"
+                    )));
+                }
+                let id_num = u32::try_from(idx + 1).unwrap_or(1);
+                let fn_num = n_logical.saturating_add(id_num);
+                let tid = TerminalId(id_num);
+                for raw_desig in &group.terminals {
+                    let desig = raw_desig.trim();
+                    let Some(pt_id) = package
+                        .terminals
+                        .iter()
+                        .find(|pt| pt.designation == desig)
+                        .map(|pt| pt.id)
+                    else {
                         return Err(invalid(format!(
-                            "physical terminal '{}' missing logical mapping",
-                            pt.designation
+                            "logical_terminals '{gname}' references unknown physical terminal '{desig}'"
                         )));
                     };
-                    maps.push(TerminalMap {
-                        package_terminal: pt.id,
-                        terminal: tid,
-                        pin_delay: None,
-                    });
+                    if assigned_physical.insert(pt_id, tid).is_some() {
+                        return Err(invalid(format!(
+                            "physical terminal '{desig}' appears in more than one logical_terminals entry"
+                        )));
+                    }
                 }
-                (terms, maps)
-            };
-        let n_terms = u32::try_from(comp_terminals.len())
-            .map_err(|_| invalid("terminal count overflow"))?;
+                terms.push(Terminal {
+                    id: tid,
+                    name: gname.to_owned(),
+                    class: TerminalClass::Electrical(TerminalFunctions::fixed(
+                        FunctionId(fn_num),
+                        Direction::Passive,
+                    )),
+                    note: None,
+                });
+            }
+            let unmapped: Vec<&str> = package
+                .terminals
+                .iter()
+                .filter(|pt| !assigned_physical.contains_key(&pt.id))
+                .map(|pt| pt.designation.as_str())
+                .collect();
+            if !unmapped.is_empty() {
+                return Err(invalid(format!(
+                    "logical_terminals must cover every physical terminal; unmapped: {}",
+                    unmapped.join(", ")
+                )));
+            }
+            let mut maps = Vec::with_capacity(package.terminals.len());
+            for pt in &package.terminals {
+                let Some(&tid) = assigned_physical.get(&pt.id) else {
+                    return Err(invalid(format!(
+                        "physical terminal '{}' missing logical mapping",
+                        pt.designation
+                    )));
+                };
+                maps.push(TerminalMap {
+                    package_terminal: pt.id,
+                    terminal: tid,
+                    pin_delay: None,
+                });
+            }
+            (terms, maps)
+        };
+        let n_terms =
+            u32::try_from(comp_terminals.len()).map_err(|_| invalid("terminal count overflow"))?;
         let terminal_ids: Vec<TerminalId> = comp_terminals.iter().map(|t| t.id).collect();
         let comp_next_local = n_terms
             .checked_mul(2)
@@ -1324,7 +1330,10 @@ impl Session {
                 };
                 (name, desc)
             }
-            _ => (bounded_label(base_name, " package"), base_description.clone()),
+            _ => (
+                bounded_label(base_name, " package"),
+                base_description.clone(),
+            ),
         };
 
         let ops = vec![
@@ -1474,8 +1483,8 @@ mod tests {
     use super::*;
     use crate::Request;
     use sparksmith_core::Engine;
-    use sparksmith_core::library::{MaskRule, PasteRule};
     use sparksmith_core::library::pad_table::RowShape;
+    use sparksmith_core::library::{MaskRule, PasteRule};
     use sparksmith_core::units::Degrees;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -1583,7 +1592,10 @@ mod tests {
         }
     }
 
-    fn rev_id(reply: &Value, index: usize) -> std::result::Result<DefinitionId, Box<dyn std::error::Error>> {
+    fn rev_id(
+        reply: &Value,
+        index: usize,
+    ) -> std::result::Result<DefinitionId, Box<dyn std::error::Error>> {
         let id = reply["outcome"]["report"]["revisions"][index]["id"]
             .as_u64()
             .ok_or("missing revision id")?;
@@ -1693,13 +1705,21 @@ mod tests {
         // Check package leads keep exact 0.975 mm contact separately from 1.025 mm pad centres.
         let pkg_id = rev_id(&made, 2)?;
         let fp_id = rev_id(&made, 3)?;
-        let pkg_draft = session.engine().drafts().get(pkg_id).ok_or("package draft")?;
+        let pkg_draft = session
+            .engine()
+            .drafts()
+            .get(pkg_id)
+            .ok_or("package draft")?;
         let Definition::Package(pkg) = &pkg_draft.definition else {
             return Err("expected package draft".into());
         };
         assert_eq!(pkg.leads.len(), 8);
         assert!((pkg.leads[0].contact.to_mm_f64()[0] - 0.975).abs() < 1e-6);
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -1772,7 +1792,11 @@ mod tests {
 
         // PackageDefinition persists both nominal envelope_nm and worst-case max_envelope_nm.
         let pkg_id = rev_id(&made, 2)?;
-        let pkg_draft = session.engine().drafts().get(pkg_id).ok_or("package draft")?;
+        let pkg_draft = session
+            .engine()
+            .drafts()
+            .get(pkg_id)
+            .ok_or("package draft")?;
         let Definition::Package(pkg) = &pkg_draft.definition else {
             return Err("expected package draft".into());
         };
@@ -1782,7 +1806,11 @@ mod tests {
 
         // Courtyard must enclose envelope_max_mm (2.35 x 2.15) and pad extents (2.53 x 1.80) + margin.
         let fp_id = rev_id(&made, 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -1875,16 +1903,40 @@ mod tests {
         let sym_id = rev_id(&made, 1)?;
         let pkg_id = rev_id(&made, 2)?;
         let bind_id = rev_id(&made, 4)?;
-        let Definition::Component(comp) = &session.engine().drafts().get(comp_id).ok_or("comp")?.definition else {
+        let Definition::Component(comp) = &session
+            .engine()
+            .drafts()
+            .get(comp_id)
+            .ok_or("comp")?
+            .definition
+        else {
             return Err("expected component".into());
         };
-        let Definition::Symbol(sym) = &session.engine().drafts().get(sym_id).ok_or("sym")?.definition else {
+        let Definition::Symbol(sym) = &session
+            .engine()
+            .drafts()
+            .get(sym_id)
+            .ok_or("sym")?
+            .definition
+        else {
             return Err("expected symbol".into());
         };
-        let Definition::Package(pkg) = &session.engine().drafts().get(pkg_id).ok_or("pkg")?.definition else {
+        let Definition::Package(pkg) = &session
+            .engine()
+            .drafts()
+            .get(pkg_id)
+            .ok_or("pkg")?
+            .definition
+        else {
             return Err("expected package".into());
         };
-        let Definition::Binding(bind) = &session.engine().drafts().get(bind_id).ok_or("bind")?.definition else {
+        let Definition::Binding(bind) = &session
+            .engine()
+            .drafts()
+            .get(bind_id)
+            .ok_or("bind")?
+            .definition
+        else {
             return Err("expected binding".into());
         };
         assert_eq!(pkg.terminals.len(), 4);
@@ -2019,10 +2071,22 @@ mod tests {
 
         let comp_id = rev_id(&made, 0)?;
         let bind_id = rev_id(&made, 4)?;
-        let Definition::Component(comp) = &session.engine().drafts().get(comp_id).ok_or("comp")?.definition else {
+        let Definition::Component(comp) = &session
+            .engine()
+            .drafts()
+            .get(comp_id)
+            .ok_or("comp")?
+            .definition
+        else {
             return Err("expected component".into());
         };
-        let Definition::Binding(bind) = &session.engine().drafts().get(bind_id).ok_or("bind")?.definition else {
+        let Definition::Binding(bind) = &session
+            .engine()
+            .drafts()
+            .get(bind_id)
+            .ok_or("bind")?
+            .definition
+        else {
             return Err("expected binding".into());
         };
         assert_eq!(comp.terminals.len(), 5);
@@ -2034,13 +2098,20 @@ mod tests {
             .ok_or("missing GND logical terminal")?
             .id;
         assert_eq!(
-            bind.mappings.iter().filter(|m| m.terminal == gnd_id).count(),
+            bind.mappings
+                .iter()
+                .filter(|m| m.terminal == gnd_id)
+                .count(),
             2,
             "pin 3 and TAB must both map to GND"
         );
 
         let fp_id = rev_id(&made, 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -2324,7 +2395,11 @@ mod tests {
         verify_all_five_drafts_pass_check_and_publish(&mut session, result)?;
 
         let fp_id = rev_id(result, 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -2380,7 +2455,10 @@ mod tests {
             }
         });
         let r_bad_neg = session.respond(Caller::Operator, bad_neg);
-        assert_eq!(r_bad_neg["ok"], false, "degenerate negative mask expansion must be refused: {r_bad_neg}");
+        assert_eq!(
+            r_bad_neg["ok"], false,
+            "degenerate negative mask expansion must be refused: {r_bad_neg}"
+        );
 
         // Negative control 2: empty mask_windows is refused.
         let bad_empty = json!({
@@ -2404,7 +2482,10 @@ mod tests {
             }
         });
         let r_bad_empty = session.respond(Caller::Operator, bad_empty);
-        assert_eq!(r_bad_empty["ok"], false, "empty mask_windows must be refused: {r_bad_empty}");
+        assert_eq!(
+            r_bad_empty["ok"], false,
+            "empty mask_windows must be refused: {r_bad_empty}"
+        );
 
         // Negative control 3: conflicting mask="tented" + mask_expansion_mm is refused.
         let bad_conflict = json!({
@@ -2422,7 +2503,10 @@ mod tests {
             }
         });
         let r_bad_conflict = session.respond(Caller::Operator, bad_conflict);
-        assert_eq!(r_bad_conflict["ok"], false, "tented + mask_expansion_mm conflict must be refused: {r_bad_conflict}");
+        assert_eq!(
+            r_bad_conflict["ok"], false,
+            "tented + mask_expansion_mm conflict must be refused: {r_bad_conflict}"
+        );
         Ok(())
     }
 
@@ -2480,7 +2564,11 @@ mod tests {
         verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
 
         let fp_id = rev_id(&applied["result"], 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -2545,7 +2633,10 @@ mod tests {
             }
         });
         let r_conflict = session.respond(Caller::Operator, both_unlanded_and_padded);
-        assert_eq!(r_conflict["ok"], false, "unlanded terminal with an assigned pad must be refused: {r_conflict}");
+        assert_eq!(
+            r_conflict["ok"], false,
+            "unlanded terminal with an assigned pad must be refused: {r_conflict}"
+        );
         Ok(())
     }
 
@@ -2600,7 +2691,11 @@ mod tests {
         verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
 
         let fp_id = rev_id(&applied["result"], 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -2633,13 +2728,16 @@ mod tests {
             }
         });
         let r_bad = session.respond(Caller::Operator, bad_keepout);
-        assert_eq!(r_bad["ok"], false, "degenerate keepout polygon must be refused: {r_bad}");
+        assert_eq!(
+            r_bad["ok"], false,
+            "degenerate keepout polygon must be refused: {r_bad}"
+        );
         Ok(())
     }
 
     #[test]
-    fn g1b_explicit_no_paste_and_empty_paste_windows_refusal_on_pads_and_custom_pads()
-    -> TestResult {
+    fn g1b_explicit_no_paste_and_empty_paste_windows_refusal_on_pads_and_custom_pads() -> TestResult
+    {
         use crate::gate::Caller;
 
         let mut session = Session::fixture(Engine::default());
@@ -2687,7 +2785,11 @@ mod tests {
         let applied = session.respond(Caller::Operator, good);
         assert_eq!(applied["ok"], true, "{applied}");
         let fp_id = rev_id(&applied["result"], 3)?;
-        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("footprint draft")?;
         let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint draft".into());
         };
@@ -2719,7 +2821,10 @@ mod tests {
             }
         });
         let r_pad = session.respond(Caller::Operator, empty_pad_pw);
-        assert_eq!(r_pad["ok"], false, "pads[].paste_windows: [] must be refused: {r_pad}");
+        assert_eq!(
+            r_pad["ok"], false,
+            "pads[].paste_windows: [] must be refused: {r_pad}"
+        );
 
         let empty_custom_pw = json!({
             "command": "library.create_custom_package",

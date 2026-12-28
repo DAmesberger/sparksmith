@@ -1212,30 +1212,43 @@ fn has_printed_marking_value(page_text: &str) -> bool {
                 continue;
             };
             let after = line[pos + prefix.len()..].trim_start();
-            let Some(rhs) = after
-                .strip_prefix(':')
-                .or_else(|| after.strip_prefix('='))
-            else {
+            let Some(rhs) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) else {
                 continue;
             };
             let rhs_tokens: Vec<&str> = rhs.split_whitespace().collect();
             let Some(&first) = rhs_tokens.first() else {
                 continue;
             };
-            let cleaned = first.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | '.' | ';'));
+            let cleaned =
+                first.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | '.' | ';'));
             let lower_first = cleaned.to_ascii_lowercase();
             // Exclude prose references like "Marking: See Figure 1" or "Marking: Top View".
             if matches!(
                 lower_first.as_str(),
-                "see" | "refer" | "figure" | "fig" | "diagram" | "top" | "bottom" | "none" | "n/a" | "standard" | "information" | "laser"
+                "see"
+                    | "refer"
+                    | "figure"
+                    | "fig"
+                    | "diagram"
+                    | "top"
+                    | "bottom"
+                    | "none"
+                    | "n/a"
+                    | "standard"
+                    | "information"
+                    | "laser"
             ) {
                 continue;
             }
             if !cleaned.is_empty()
                 && cleaned.len() <= 24
                 && rhs_tokens.len() <= 4
-                && cleaned.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
-                && cleaned.chars().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+                && cleaned
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+                && cleaned
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
             {
                 return true;
             }
@@ -1400,7 +1413,10 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
     if by == "page_image" && !none {
         made.candidates = vec![sparksmith_generator_sdk::step::wire::Candidate {
             value,
-            title: crate::pins::cut(format!("Page {} of {} (page_image)", marking.page, marking.document)),
+            title: crate::pins::cut(format!(
+                "Page {} of {} (page_image)",
+                marking.page, marking.document
+            )),
             evidence: vec![Evidence {
                 source: Source::Document,
                 reference: marking.document.clone(),
@@ -1590,7 +1606,10 @@ pub fn confirmed_by(state: &mut State, value: &str, actor: &str) -> Vec<Request>
     };
     let page = format!("page {} of {}", state.marking.page, state.marking.document);
     if value == NO_PAGE {
-        let why_finish = format!("{} said no page shows the marking.", crate::actor_phrase(actor));
+        let why_finish = format!(
+            "{} said no page shows the marking.",
+            crate::actor_phrase(actor)
+        );
         let mut requests = vec![Request::Record {
             decisions: vec![marking_decision(
                 state,
@@ -1923,10 +1942,9 @@ pub fn replied(
                     requests.extend(ask(state, "mark-set", Phase::Marking));
                     requests
                 }
-                None => clear_or_finish(
-                    state,
-                    "the package has no top face to put the artwork on.",
-                ),
+                None => {
+                    clear_or_finish(state, "the package has no top face to put the artwork on.")
+                }
             }
         }
         ("mark-surfaces", Some(refusal)) => clear_or_finish(
@@ -1945,7 +1963,10 @@ pub fn replied(
             finish(
                 state,
                 "unmarked",
-                &format!("{why} (clearing default marking failed: {})", refusal.message),
+                &format!(
+                    "{why} (clearing default marking failed: {})",
+                    refusal.message
+                ),
             )
         }
         ("mark-set", None) => finish(state, "marked", ""),
@@ -2350,7 +2371,12 @@ mod tests {
     #[test]
     fn the_lines_shape_is_held_before_the_page() {
         let part_name = "Exemplar EXR-6DBVR";
-        let line = |parts| vec![Line { parts, separator: None }];
+        let line = |parts| {
+            vec![Line {
+                parts,
+                separator: None,
+            }]
+        };
         assert_eq!(
             shape(part_name, &line(vec![part("EXR-6DBVR", "part_number", "")])),
             None
@@ -2443,7 +2469,12 @@ mod tests {
 
     #[test]
     fn a_single_marking_cell_cannot_verify_other_text_or_a_placeholder() {
-        let line = |parts| vec![Line { parts, separator: None }];
+        let line = |parts| {
+            vec![Line {
+                parts,
+                separator: None,
+            }]
+        };
         let token = part("A17", "text", "");
         assert!(missing_from_cell(&line(vec![token.clone()]), Some("A17"), "EX1").is_empty());
         assert!(
@@ -2556,10 +2587,7 @@ mod tests {
         st.marking.page = 1;
         st.marking.document = "nup2105.pdf".into();
         st.marking.lines = vec![Line {
-            parts: vec![
-                part("27E", "text", ""),
-                part("M", "placeholder", "date"),
-            ],
+            parts: vec![part("27E", "text", ""), part("M", "placeholder", "date")],
             separator: None,
         }];
         let reqs = replied(
@@ -2588,10 +2616,7 @@ mod tests {
         st_sp.marking.page = 2;
         st_sp.marking.document = "hc595.pdf".into();
         st_sp.marking.lines = vec![Line {
-            parts: vec![
-                part("HC595", "text", ""),
-                part("YM", "placeholder", "date"),
-            ],
+            parts: vec![part("HC595", "text", ""), part("YM", "placeholder", "date")],
             separator: None,
         }];
         let reqs_sp = replied(
@@ -2618,7 +2643,8 @@ mod tests {
     }
 
     #[test]
-    fn d2_marking_heading_prefers_drafted_package_and_supports_page_override() -> Result<(), String> {
+    fn d2_marking_heading_prefers_drafted_package_and_supports_page_override() -> Result<(), String>
+    {
         // 1. Multiple marking headings (e.g. 0204 Winbond p.78/79, 0286 Microchip p.25/26,
         //    1685 onsemi p.3/5, 0561 p.1/14) MUST ask `marking-page` rather than guessing!
         let mut st = crate::tests::started("onsemi MC34063ADG")?;
@@ -2661,7 +2687,10 @@ mod tests {
         let mut st_no_code = crate::tests::started("Winbond W25Q32JVSSIQ")?;
         st_no_code.code = "SOIC-8".into();
         st_no_code.terminals = 8;
-        st_no_code.sheets = vec![crate::Sheet { title: "w25q32.pdf".into(), pages: 80 }];
+        st_no_code.sheets = vec![crate::Sheet {
+            title: "w25q32.pdf".into(),
+            pages: 80,
+        }];
         st_no_code.open.clear();
         let _ = replied(
             &mut st_no_code,
@@ -2672,9 +2701,18 @@ mod tests {
             None,
         );
         assert_eq!(st_no_code.marking.page, 79);
-        let reqs_read = replied(&mut st_no_code, "mark-read", 0, "blob:p79".into(), "{}", None);
+        let reqs_read = replied(
+            &mut st_no_code,
+            "mark-read",
+            0,
+            "blob:p79".into(),
+            "{}",
+            None,
+        );
         assert!(
-            reqs_read.iter().any(|r| matches!(r, Request::Data { file, .. } if file == "blob:p79")),
+            reqs_read
+                .iter()
+                .any(|r| matches!(r, Request::Data { file, .. } if file == "blob:p79")),
             "rule:heading page must be checked via mark-held before settling: {reqs_read:?}"
         );
         let reqs_held_miss = replied(
@@ -2716,7 +2754,9 @@ mod tests {
             None,
         );
         assert!(
-            settled_ov.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
+            settled_ov
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
             "verified override page with marking evidence must proceed to mark-lines: {settled_ov:?}"
         );
 
@@ -2740,7 +2780,9 @@ mod tests {
             None,
         );
         assert!(
-            refused_ov.iter().any(|r| matches!(r, Request::Decide { decision, .. } if decision.id == "marking/page")),
+            refused_ov.iter().any(
+                |r| matches!(r, Request::Decide { decision, .. } if decision.id == "marking/page")
+            ),
             "override page without marking evidence must fail closed and re-open marking/page: {refused_ov:?}"
         );
         Ok(())
@@ -2805,13 +2847,34 @@ mod tests {
         st.marking.text = "blob:lm358_p1_text".into();
         st.marking.found_by = "rule:heading".into();
         st.marking.lines = vec![
-            Line { parts: vec![Part { text: "LM".into(), kind: "text".into(), name: String::new() }], separator: None },
-            Line { parts: vec![Part { text: "358N".into(), kind: "text".into(), name: String::new() }], separator: None },
+            Line {
+                parts: vec![Part {
+                    text: "LM".into(),
+                    kind: "text".into(),
+                    name: String::new(),
+                }],
+                separator: None,
+            },
+            Line {
+                parts: vec![Part {
+                    text: "358N".into(),
+                    kind: "text".into(),
+                    name: String::new(),
+                }],
+                separator: None,
+            },
         ];
         st.open.clear();
 
         let artwork_page_text = r#"{"/text":"=== page 1 ===\nLM358 Dual Operational Amplifier\nPackage Marking Information (PDIP-8)\nFigure 12. Top View Marking Diagram\nPin 1 indicator dot at bottom left corner. Body dimensions in millimeters.\n"}"#;
-        let reqs = replied(&mut st, "mark-cite", 0, String::new(), artwork_page_text, None);
+        let reqs = replied(
+            &mut st,
+            "mark-cite",
+            0,
+            String::new(),
+            artwork_page_text,
+            None,
+        );
         assert!(
             reqs.iter().any(|r| matches!(
                 r,
@@ -2822,7 +2885,14 @@ mod tests {
         );
 
         // Host renders page 1 image -> workflow asks mark-lines with image handle in context.
-        let reqs_img = replied(&mut st, "mark-image", 0, "blob:lm358_p1_img".into(), "{}", None);
+        let reqs_img = replied(
+            &mut st,
+            "mark-image",
+            0,
+            "blob:lm358_p1_img".into(),
+            "{}",
+            None,
+        );
         assert!(
             reqs_img.iter().any(|r| matches!(
                 r,
@@ -2840,7 +2910,14 @@ mod tests {
             &[r#"{"lines":[{"parts":[{"text":"LM","kind":"text"}]},{"parts":[{"text":"358N","kind":"text"}]}]}"#.into()],
             String::new(),
         );
-        let reqs_ok = replied(&mut st, "mark-cite", 0, String::new(), artwork_page_text, None);
+        let reqs_ok = replied(
+            &mut st,
+            "mark-cite",
+            0,
+            String::new(),
+            artwork_page_text,
+            None,
+        );
         let rec = reqs_ok
             .iter()
             .find_map(|r| match r {
@@ -2848,22 +2925,40 @@ mod tests {
                 _ => None,
             })
             .ok_or_else(|| format!("expected recorded page_image marking decision: {reqs_ok:?}"))?;
-        assert_eq!(rec.status, Status::Unverified, "page_image marking must stay Unverified");
-        let ans = rec.answer.as_ref().ok_or("expected answer on marking decision")?;
-        assert_eq!(ans.by, "page_image", "marking decision must record by: page_image (never person)");
-        assert_eq!(ans.confidence, Confidence::Low, "page_image marking must be Low confidence");
+        assert_eq!(
+            rec.status,
+            Status::Unverified,
+            "page_image marking must stay Unverified"
+        );
+        let ans = rec
+            .answer
+            .as_ref()
+            .ok_or("expected answer on marking decision")?;
+        assert_eq!(
+            ans.by, "page_image",
+            "marking decision must record by: page_image (never person)"
+        );
+        assert_eq!(
+            ans.confidence,
+            Confidence::Low,
+            "page_image marking must be Low confidence"
+        );
         assert!(
             ans.verified.iter().any(|v| v.by == "page_image" && !v.ok),
             "page_image marking check must record ok: false until confirmed: {:?}",
             ans.verified
         );
         assert!(
-            st.review_notes.iter().any(|n| n.code == "marking.page_image" && n.message.contains("page_image")),
+            st.review_notes
+                .iter()
+                .any(|n| n.code == "marking.page_image" && n.message.contains("page_image")),
             "draft review metadata must record marking.page_image flag: {:?}",
             st.review_notes
         );
         assert!(
-            reqs_ok.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")),
+            reqs_ok.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "library.set_marking")
+            ),
             "page_image marking must still store its lines on the draft while flagged unverified: {reqs_ok:?}"
         );
 
@@ -2878,7 +2973,11 @@ mod tests {
         st_neg.marking.page = 6;
         st_neg.marking.text = "blob:lm393_p6_text".into();
         st_neg.marking.lines = vec![Line {
-            parts: vec![Part { text: "ZZ9Q".into(), kind: "text".into(), name: String::new() }],
+            parts: vec![Part {
+                text: "ZZ9Q".into(),
+                kind: "text".into(),
+                name: String::new(),
+            }],
             separator: None,
         }];
         st_neg.open.clear();
@@ -2886,7 +2985,9 @@ mod tests {
         for attempt in 1..=3 {
             let reqs_neg = replied(&mut st_neg, "mark-cite", 0, String::new(), lm393_p6, None);
             assert!(
-                !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+                !reqs_neg.iter().any(
+                    |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+                ),
                 "attempt {attempt}: text-bearing marking page (2412 p. 6) must NEVER fall back to assist.document_page: {reqs_neg:?}"
             );
             assert!(
@@ -2895,7 +2996,10 @@ mod tests {
             );
         }
         assert!(
-            st_neg.marking.note.contains("Not printed on page 6 as given"),
+            st_neg
+                .marking
+                .note
+                .contains("Not printed on page 6 as given"),
             "wrong marking ZZ9Q on text page must be strictly refused: {}",
             st_neg.marking.note
         );
@@ -2920,7 +3024,14 @@ mod tests {
             &[r#"{"lines":[{"parts":[{"kind":"text","text":"X0"},{"kind":"placeholder","name":"date","text":"W"},{"kind":"placeholder","name":"assembly_location","text":"A"}]}]}"#.into()],
             String::new(),
         );
-        let reqs_auto = replied(&mut st_auto, "mark-cite", 0, String::new(), ao3400a_p1, None);
+        let reqs_auto = replied(
+            &mut st_auto,
+            "mark-cite",
+            0,
+            String::new(),
+            ao3400a_p1,
+            None,
+        );
         let rec_auto = reqs_auto
             .iter()
             .find_map(|r| match r {
@@ -2993,30 +3104,66 @@ mod tests {
         let lines = vec![
             Line {
                 parts: vec![
-                    Part { text: "A2".into(), kind: "text".into(), name: String::new() },
-                    Part { text: "YWW".into(), kind: "placeholder".into(), name: "date".into() },
-                    Part { text: "L".into(), kind: "placeholder".into(), name: "lot".into() },
+                    Part {
+                        text: "A2".into(),
+                        kind: "text".into(),
+                        name: String::new(),
+                    },
+                    Part {
+                        text: "YWW".into(),
+                        kind: "placeholder".into(),
+                        name: "date".into(),
+                    },
+                    Part {
+                        text: "L".into(),
+                        kind: "placeholder".into(),
+                        name: "lot".into(),
+                    },
                 ],
                 separator: None,
             },
             Line {
                 parts: vec![
-                    Part { text: "%%U".into(), kind: "placeholder".into(), name: "lot".into() },
-                    Part { text: "34A04B".into(), kind: "text".into(), name: String::new() },
+                    Part {
+                        text: "%%U".into(),
+                        kind: "placeholder".into(),
+                        name: "lot".into(),
+                    },
+                    Part {
+                        text: "34A04B".into(),
+                        kind: "text".into(),
+                        name: String::new(),
+                    },
                 ],
                 separator: Some("-".into()),
             },
             Line {
                 parts: vec![
-                    Part { text: "XXX".into(), kind: "text".into(), name: String::new() },
-                    Part { text: "YW".into(), kind: "placeholder".into(), name: "date".into() },
+                    Part {
+                        text: "XXX".into(),
+                        kind: "text".into(),
+                        name: String::new(),
+                    },
+                    Part {
+                        text: "YW".into(),
+                        kind: "placeholder".into(),
+                        name: "date".into(),
+                    },
                 ],
                 separator: Some("".into()),
             },
             Line {
                 parts: vec![
-                    Part { text: "A".into(), kind: "placeholder".into(), name: "date".into() },
-                    Part { text: "J".into(), kind: "text".into(), name: String::new() },
+                    Part {
+                        text: "A".into(),
+                        kind: "placeholder".into(),
+                        name: "date".into(),
+                    },
+                    Part {
+                        text: "J".into(),
+                        kind: "text".into(),
+                        name: String::new(),
+                    },
                 ],
                 separator: None,
             },
@@ -3029,8 +3176,16 @@ mod tests {
         // Negative control: fabricated joined token ZZ9Q must still fail!
         let bad_lines = vec![Line {
             parts: vec![
-                Part { text: "ZZ".into(), kind: "text".into(), name: String::new() },
-                Part { text: "9Q".into(), kind: "text".into(), name: String::new() },
+                Part {
+                    text: "ZZ".into(),
+                    kind: "text".into(),
+                    name: String::new(),
+                },
+                Part {
+                    text: "9Q".into(),
+                    kind: "text".into(),
+                    name: String::new(),
+                },
             ],
             separator: None,
         }];
@@ -3044,8 +3199,16 @@ mod tests {
         let diagram_p = "=== page 1 ===\nMARKING DIAGRAM\nA = Date code\nJ = Device code\nA J\n";
         let line_aj = Line {
             parts: vec![
-                Part { text: "A".into(), kind: "placeholder".into(), name: "date".into() },
-                Part { text: "J".into(), kind: "text".into(), name: String::new() },
+                Part {
+                    text: "A".into(),
+                    kind: "placeholder".into(),
+                    name: "date".into(),
+                },
+                Part {
+                    text: "J".into(),
+                    kind: "text".into(),
+                    name: String::new(),
+                },
             ],
             separator: None,
         };
@@ -3075,11 +3238,16 @@ mod tests {
         let reqs_bad = modelled(
             &mut st,
             "mark-lines",
-            &[r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"sparkle_paint"}"#.into()],
+            &[
+                r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"sparkle_paint"}"#
+                    .into(),
+            ],
             String::new(),
         );
         assert!(
-            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
+            reqs_bad
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "marking")),
             "unknown finish must be refused: {reqs_bad:?}"
         );
         assert!(st.marking.note.contains("printed_label"));
@@ -3088,7 +3256,10 @@ mod tests {
         let _ = modelled(
             &mut st,
             "mark-lines",
-            &[r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"printed_label"}"#.into()],
+            &[
+                r#"{"lines":[{"parts":[{"kind":"text","text":"G6K"}]}],"finish":"printed_label"}"#
+                    .into(),
+            ],
             String::new(),
         );
         assert_eq!(st.marking.finish.as_deref(), Some("printed_label"));

@@ -1119,7 +1119,10 @@ fn plan_place_refuses_zero_progress_when_board_placeable_parts_remain_unplaced()
             "relocate_unlocked": true
         }
     }));
-    assert_eq!(reply["ok"], false, "expected zero-progress refusal: {reply}");
+    assert_eq!(
+        reply["ok"], false,
+        "expected zero-progress refusal: {reply}"
+    );
     assert!(
         reply["error"]["message"]
             .as_str()

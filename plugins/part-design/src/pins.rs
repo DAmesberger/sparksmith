@@ -295,8 +295,7 @@ pub const NUMBERED: &str = "/document/variants/*/numbered";
 /// Normalize Unicode dashes (en-dash, em-dash, minus) to ASCII hyphen so
 /// typographic dash differences (`1D-` vs `1D–`) are not flagged as conflicts.
 fn normalize_dash(s: &str) -> String {
-    s.trim()
-        .replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
+    s.trim().replace(['\u{2013}', '\u{2014}', '\u{2212}'], "-")
 }
 
 /// The rows an edit's reply says it replaced under another name: each a
@@ -683,10 +682,9 @@ fn ambiguous_decorations(chunk: &Chunk) -> Vec<(String, String)> {
         let number = row.number.text();
         let name = row.name.trim();
         let non_digital_only = !row.functions.is_empty()
-            && row
-                .functions
-                .iter()
-                .all(|f| !f.signal.trim().eq_ignore_ascii_case("digital") && !f.signal.trim().is_empty());
+            && row.functions.iter().all(|f| {
+                !f.signal.trim().eq_ignore_ascii_case("digital") && !f.signal.trim().is_empty()
+            });
         let name_low = pin_name_looks_active_low(name, &all_upper_names, non_digital_only);
         let oe_low = oe_active_low.contains(&name);
         let pol = clean_polarity(row.polarity.as_deref()).ok().flatten();
@@ -1301,9 +1299,7 @@ fn strip_kicad_markup(name: &str) -> Option<(String, bool)> {
         let mut i = 0usize;
         let mut depth = 0usize;
         while i < bytes.len() {
-            if i + 1 < bytes.len()
-                && matches!(bytes[i], b'~' | b'_' | b'^')
-                && bytes[i + 1] == b'{'
+            if i + 1 < bytes.len() && matches!(bytes[i], b'~' | b'_' | b'^') && bytes[i + 1] == b'{'
             {
                 if bytes[i] == b'~' {
                     has_overbar = true;
@@ -1408,8 +1404,7 @@ fn page_has_overbar_for_token(page_text: &str, base: &str) -> bool {
         let stripped = crate::modes::strip_trailing_footnote(candidate)
             .trim_matches(crate::modes::is_edge_punct)
             .to_ascii_lowercase();
-        !stripped.is_empty()
-            && (stripped == base_low || base_parts.iter().any(|p| *p == stripped))
+        !stripped.is_empty() && (stripped == base_low || base_parts.iter().any(|p| *p == stripped))
     };
     let clean_single = |tok: &str| -> Option<char> {
         if !tok.chars().any(crate::modes::is_overbar_char) {
@@ -1417,9 +1412,8 @@ fn page_has_overbar_for_token(page_text: &str, base: &str) -> bool {
         }
         let mut iter = tok.chars().filter(|c| !crate::modes::is_overbar_char(*c));
         let ch = iter.next()?;
-        (iter.next().is_none()
-            && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')))
-        .then_some(ch)
+        (iter.next().is_none() && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')))
+            .then_some(ch)
     };
     for line in page_text.lines() {
         if !line.chars().any(crate::modes::is_overbar_char) {
@@ -1463,12 +1457,11 @@ fn page_has_overbar_for_token(page_text: &str, base: &str) -> bool {
                 }
                 // 3. Standalone overbar token directly adjacent to `base` (`¯ RESET` or `RESET ¯`).
                 if cleaned.is_empty()
-                    && (i.checked_sub(1)
+                    && (i
+                        .checked_sub(1)
                         .and_then(|p| tokens.get(p))
                         .is_some_and(|prev| matches_target(prev))
-                        || tokens
-                            .get(i + 1)
-                            .is_some_and(|next| matches_target(next)))
+                        || tokens.get(i + 1).is_some_and(|next| matches_target(next)))
                 {
                     return true;
                 }
@@ -1819,7 +1812,9 @@ impl<'a> CachedPage<'a> {
         });
         for toks in lines.iter() {
             for tok in toks {
-                for sep in ["...", "..", "~", "\u{2013}", "\u{2014}", "\u{2212}", "-", ":"] {
+                for sep in [
+                    "...", "..", "~", "\u{2013}", "\u{2014}", "\u{2212}", "-", ":",
+                ] {
                     if let Some((a, b)) = tok.split_once(sep)
                         && !a.is_empty()
                         && !b.is_empty()
@@ -1882,9 +1877,7 @@ impl<'a> CachedPage<'a> {
                 .next_back()
                 .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
             let after_paren = start + needle.len();
-            if left_ok
-                && let Some(close_rel) = low[after_paren..].find(')')
-            {
+            if left_ok && let Some(close_rel) = low[after_paren..].find(')') {
                 let inside = &low[after_paren..after_paren + close_rel];
                 if inside
                     .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1916,9 +1909,7 @@ impl<'a> CachedPage<'a> {
                 .next_back()
                 .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
             let after_paren = start + needle.len();
-            if left_ok
-                && let Some(close_rel) = low[after_paren..].find(')')
-            {
+            if left_ok && let Some(close_rel) = low[after_paren..].find(')') {
                 let inside = &low[after_paren..after_paren + close_rel];
                 if !inside.is_empty()
                     && inside.len() <= 32
@@ -1963,7 +1954,10 @@ fn page_has_sign_token(page_text: &str, sign: char) -> bool {
         let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
         match sign {
             '+' => matches!(t, "+" | "+/-" | "+/\u{2212}" | "\u{00B1}"),
-            '-' => matches!(t, "-" | "\u{2212}" | "\u{2013}" | "+/-" | "+/\u{2212}" | "\u{00B1}"),
+            '-' => matches!(
+                t,
+                "-" | "\u{2212}" | "\u{2013}" | "+/-" | "+/\u{2212}" | "\u{00B1}"
+            ),
             _ => false,
         }
     })
@@ -1971,7 +1965,8 @@ fn page_has_sign_token(page_text: &str, sign: char) -> bool {
 
 /// Split an indexed pin name like `"CB2"` or `"PA12"` into `(prefix, index)`.
 fn split_indexed_pin_name(token: &str) -> Option<(String, u32)> {
-    let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+    let cleaned =
+        token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
     let digit_start = cleaned
         .char_indices()
         .rfind(|&(_, c)| !c.is_ascii_digit())
@@ -2020,7 +2015,8 @@ fn range_contains(prefix: &str, target: u32, start_tok: &str, end_tok: &str) -> 
 /// Split an alphabetic-indexed pin name like `"SEGA"` into `("seg", b'a')`
 /// (requiring an ASCII prefix of length >= 2 plus a single trailing ASCII letter).
 fn split_alpha_pin_name(token: &str) -> Option<(String, u8)> {
-    let cleaned = token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+    let cleaned =
+        token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
     if cleaned.len() < 3 || !cleaned.is_ascii() {
         return None;
     }
@@ -2394,10 +2390,9 @@ fn evaluate_chunk_rows<'a>(
     for row in &state.chunk_rows {
         let page_text = pin_page_text_for_row(pin_pages, pages, raw_text, row);
         if row.unnamed {
-            let unnamed_named =
-                cache
-                    .page(page_text)
-                    .page_names_terminal_number(&row.number, state.terminals);
+            let unnamed_named = cache
+                .page(page_text)
+                .page_names_terminal_number(&row.number, state.terminals);
             let primary_name_ok = row_name_printed_cached(cache, state, row, page_text)
                 || two_terminal_evidence_cached(cache, state, row, page_text).is_some();
             let primary_type_ok = no_type(&row.code) || cache.printed(page_text, &row.code);
@@ -2691,8 +2686,7 @@ fn is_unit_or_heading_word(tok: &str) -> bool {
     // Common short English prose prepositions/conjunctions when NOT written as
     // ALL-CAPS pin names (so uppercase `IN` / `ON` / `OR` remain valid pin names
     // in real tables while prose `of`/`in`/`on`/`to`/`at`/`by`/`or`/`is` are rejected).
-    let is_all_caps = trimmed.len() >= 2
-        && trimmed.bytes().all(|b| b.is_ascii_uppercase());
+    let is_all_caps = trimmed.len() >= 2 && trimmed.bytes().all(|b| b.is_ascii_uppercase());
     if !is_all_caps
         && matches!(
             lower.as_str(),
@@ -2703,26 +2697,152 @@ fn is_unit_or_heading_word(tok: &str) -> bool {
     }
     matches!(
         lower.as_str(),
-        "v" | "mv" | "kv" | "a" | "ma" | "ua" | "µa" | "na" | "w" | "mw" | "uw" | "hz"
-            | "khz" | "mhz" | "ghz" | "ns" | "us" | "µs" | "ms" | "s" | "ps" | "mm" | "cm"
-            | "mil" | "°c" | "c" | "k" | "pf" | "nf" | "uf" | "µf" | "ohm" | "ω"
-            | "kω" | "mω" | "%" | "db" | "min" | "typ" | "max" | "pin" | "pins" | "figure"
-            | "fig" | "table" | "section" | "note" | "notes" | "page" | "rev" | "revision"
-            | "features" | "description" | "applications" | "package" | "ordering"
-            | "electrical" | "absolute" | "maximum" | "recommended" | "typical" | "general"
-            | "introduction" | "overview" | "history" | "mechanical" | "dimensions"
-            | "thermal" | "switching" | "timing" | "functional" | "block" | "diagram"
-            | "schematic" | "layout" | "copyright" | "specifications" | "characteristics"
-            | "configuration" | "connections" | "box" | "edition" | "version" | "chapter"
-            | "sheet" | "part" | "step" | "docid" | "top" | "bottom" | "view"
-            | "of" | "the" | "see" | "for" | "all" | "please" | "this" | "these"
-            | "are" | "with" | "and" | "from" | "halogen" | "luminous" | "mounted"
-            | "tested" | "valid" | "subject" | "unless"
-            | "amps" | "amp" | "volts" | "volt" | "ohms" | "mohm" | "mohms"
-            | "vac" | "vdc" | "watts" | "watt" | "nts" | "scale" | "dwg" | "rms"
-            | "position" | "positions" | "pos" | "plcs" | "uses" | "use" | "molded"
-            | "staked" | "each" | "qty" | "req" | "lead" | "leads" | "style" | "styles"
-            | "option" | "options" | "series" | "type" | "types" | "only" | "complementary"
+        "v" | "mv"
+            | "kv"
+            | "a"
+            | "ma"
+            | "ua"
+            | "µa"
+            | "na"
+            | "w"
+            | "mw"
+            | "uw"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "ns"
+            | "us"
+            | "µs"
+            | "ms"
+            | "s"
+            | "ps"
+            | "mm"
+            | "cm"
+            | "mil"
+            | "°c"
+            | "c"
+            | "k"
+            | "pf"
+            | "nf"
+            | "uf"
+            | "µf"
+            | "ohm"
+            | "ω"
+            | "kω"
+            | "mω"
+            | "%"
+            | "db"
+            | "min"
+            | "typ"
+            | "max"
+            | "pin"
+            | "pins"
+            | "figure"
+            | "fig"
+            | "table"
+            | "section"
+            | "note"
+            | "notes"
+            | "page"
+            | "rev"
+            | "revision"
+            | "features"
+            | "description"
+            | "applications"
+            | "package"
+            | "ordering"
+            | "electrical"
+            | "absolute"
+            | "maximum"
+            | "recommended"
+            | "typical"
+            | "general"
+            | "introduction"
+            | "overview"
+            | "history"
+            | "mechanical"
+            | "dimensions"
+            | "thermal"
+            | "switching"
+            | "timing"
+            | "functional"
+            | "block"
+            | "diagram"
+            | "schematic"
+            | "layout"
+            | "copyright"
+            | "specifications"
+            | "characteristics"
+            | "configuration"
+            | "connections"
+            | "box"
+            | "edition"
+            | "version"
+            | "chapter"
+            | "sheet"
+            | "part"
+            | "step"
+            | "docid"
+            | "top"
+            | "bottom"
+            | "view"
+            | "of"
+            | "the"
+            | "see"
+            | "for"
+            | "all"
+            | "please"
+            | "this"
+            | "these"
+            | "are"
+            | "with"
+            | "and"
+            | "from"
+            | "halogen"
+            | "luminous"
+            | "mounted"
+            | "tested"
+            | "valid"
+            | "subject"
+            | "unless"
+            | "amps"
+            | "amp"
+            | "volts"
+            | "volt"
+            | "ohms"
+            | "mohm"
+            | "mohms"
+            | "vac"
+            | "vdc"
+            | "watts"
+            | "watt"
+            | "nts"
+            | "scale"
+            | "dwg"
+            | "rms"
+            | "position"
+            | "positions"
+            | "pos"
+            | "plcs"
+            | "uses"
+            | "use"
+            | "molded"
+            | "staked"
+            | "each"
+            | "qty"
+            | "req"
+            | "lead"
+            | "leads"
+            | "style"
+            | "styles"
+            | "option"
+            | "options"
+            | "series"
+            | "type"
+            | "types"
+            | "only"
+            | "complementary"
     )
 }
 
@@ -2862,7 +2982,10 @@ fn structured_pin_table_row_numbers(page_text: &str, terminal_count: u32) -> Vec
             (0, 1)
         };
         // Reject `"N of M"` page headers (e.g. `1 of 12`, `Page 2 of 14`).
-        if toks.get(num_idx + 1).is_some_and(|w| w.eq_ignore_ascii_case("of")) {
+        if toks
+            .get(num_idx + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("of"))
+        {
             continue;
         }
         if is_prose_or_url_line(&toks, name_idx) {
@@ -2890,7 +3013,9 @@ fn structured_pin_table_row_numbers(page_text: &str, terminal_count: u32) -> Vec
             && !has_unbalanced_close_paren(line)
             && looks_like_pin_ident(toks[0])
             && let Some(num) = parse_small_pin_num(toks[1], max_pin)
-            && !toks.get(2).is_some_and(|w| *w == "&" || w.eq_ignore_ascii_case("of"))
+            && !toks
+                .get(2)
+                .is_some_and(|w| *w == "&" || w.eq_ignore_ascii_case("of"))
             && toks.get(2).is_none_or(|t| !is_unit_or_heading_word(t))
             && !ident_first.contains(&num)
         {
@@ -2921,7 +3046,9 @@ fn structured_pin_table_row_numbers(page_text: &str, terminal_count: u32) -> Vec
             }
             for i in 0..toks.len().saturating_sub(2) {
                 if toks[i].eq_ignore_ascii_case("pin")
-                    && !toks.get(i + 2).is_some_and(|w| w.eq_ignore_ascii_case("of"))
+                    && !toks
+                        .get(i + 2)
+                        .is_some_and(|w| w.eq_ignore_ascii_case("of"))
                     && let Some(num) = parse_small_pin_num(toks[i + 1], max_pin)
                     && looks_like_pin_ident(toks[i + 2])
                     && !inline_nums.contains(&num)
@@ -2992,11 +3119,17 @@ pub(crate) fn erratum_pages_to_read(state: &State) -> Vec<u32> {
     pages
 }
 
-fn validate_erratum(state: &State, erratum: &PinErratum, number: &str) -> Result<PinErratum, String> {
+fn validate_erratum(
+    state: &State,
+    erratum: &PinErratum,
+    number: &str,
+) -> Result<PinErratum, String> {
     let reason = clean_electrical_text(&erratum.reason);
     let quote = clean_electrical_text(&erratum.quote);
     if reason.is_empty() {
-        return Err(format!("Pin {number}: erratum requires a non-empty reason."));
+        return Err(format!(
+            "Pin {number}: erratum requires a non-empty reason."
+        ));
     }
     if quote.is_empty() {
         return Err(format!(
@@ -3073,15 +3206,15 @@ pub(crate) fn verify_errata_fetched(state: &State, text: &str) -> Result<(), Str
         let Some(ref erratum) = row.erratum else {
             continue;
         };
-        let page_text = if pages.is_empty() && wanted.len() == 1 && wanted[0] == erratum.support_page
-        {
-            text
-        } else {
-            pages
-                .get(&erratum.support_page)
-                .map(String::as_str)
-                .unwrap_or_default()
-        };
+        let page_text =
+            if pages.is_empty() && wanted.len() == 1 && wanted[0] == erratum.support_page {
+                text
+            } else {
+                pages
+                    .get(&erratum.support_page)
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            };
         if page_text.trim().is_empty() || !crate::written(page_text, &erratum.quote) {
             return Err(format!(
                 "Pin {} ({}) erratum quote \"{}\" is not printed on support page {}.",
@@ -3142,7 +3275,9 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
     let needed_pages = pages_to_render_for_chunk(state);
     let image_covers_chunk = state.pin_page_image_read
         && !state.pin_images.is_empty()
-        && needed_pages.iter().all(|p| state.pin_image_pages.contains(p));
+        && needed_pages
+            .iter()
+            .all(|p| state.pin_image_pages.contains(p));
     let pkg_pages: Vec<u32> = state
         .pages
         .package_page_list()
@@ -3157,7 +3292,9 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
     if image_covers_chunk || image_covers_ep {
         let ep_only_missing = missing_only_exposed_pad_from_evals(state, &evals);
         let lacks_table = if image_covers_chunk {
-            page_lacks_usable_pin_table_from_evals(&mut cache, state, &pin_pages, &pages, text, &evals)
+            page_lacks_usable_pin_table_from_evals(
+                &mut cache, state, &pin_pages, &pages, text, &evals,
+            )
         } else {
             false
         };
@@ -3166,8 +3303,7 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
         } else {
             false
         };
-        if (image_covers_chunk
-            && (lacks_table || state.pin_page_image_forced || erratum_unprinted))
+        if (image_covers_chunk && (lacks_table || state.pin_page_image_forced || erratum_unprinted))
             || ep_only_missing
         {
             if let Some(why) = footnote_refusal_cached(&mut cache, state, text) {
@@ -3298,7 +3434,11 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
                     return ask(state, "pin-page-image", Phase::PinText);
                 }
                 if !qual.has_shared_sign {
-                    return accept_unverified_visual_qualifiers_from_flags(state, text, &qual.flags);
+                    return accept_unverified_visual_qualifiers_from_flags(
+                        state,
+                        text,
+                        &qual.flags,
+                    );
                 }
             }
             let erratum_unprinted = only_erratum_unprinted_from_evals(state, &evals);
@@ -3334,19 +3474,17 @@ pub fn handle_cite(state: &mut State, text: &str, allow_ep_fallback: bool) -> Ve
             );
             if (lacks_table || (!allow_ep_fallback && ep_only_missing)) && state.host_vision {
                 state.note = why;
-                state.pin_image_pages = if !allow_ep_fallback
-                    && ep_only_missing
-                    && state.pages.drawing > 0
-                {
-                    let mut pages = needed_pages;
-                    if !pages.contains(&state.pages.drawing) {
-                        pages.push(state.pages.drawing);
-                    }
-                    pages.truncate(4);
-                    pages
-                } else {
-                    needed_pages
-                };
+                state.pin_image_pages =
+                    if !allow_ep_fallback && ep_only_missing && state.pages.drawing > 0 {
+                        let mut pages = needed_pages;
+                        if !pages.contains(&state.pages.drawing) {
+                            pages.push(state.pages.drawing);
+                        }
+                        pages.truncate(4);
+                        pages
+                    } else {
+                        needed_pages
+                    };
                 state.pin_images.clear();
                 state.pin_page_image_read = false;
                 return ask(state, "pin-page-image", Phase::PinText);
@@ -3417,7 +3555,10 @@ pub fn erratum_cite_replied(
     if let Some(refusal) = refusal {
         return refused(
             state,
-            format!("Erratum support page could not be read: {}", refusal.message),
+            format!(
+                "Erratum support page could not be read: {}",
+                refusal.message
+            ),
         );
     }
     match verify_errata_fetched(state, text) {
@@ -3691,7 +3832,8 @@ pub(crate) fn verify_exposed_pad_on_package_pages(
         if !is_exposed_pad_row(row) {
             continue;
         }
-        if let Some(ep_page) = find_exposed_pad_page_cached(&mut cache, state, row, &pages, pkg_text)
+        if let Some(ep_page) =
+            find_exposed_pad_page_cached(&mut cache, state, row, &pages, pkg_text)
         {
             ep_pages.push((idx, ep_page));
         } else {
@@ -3835,7 +3977,8 @@ fn commit_chunk_pins(state: &mut State) {
 
 fn line_has_group_pin_number(line: &str, group_nums: &[&str]) -> bool {
     line.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | '(' | ')' | '[' | ']'));
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | '(' | ')' | '[' | ']'));
         !clean.is_empty() && group_nums.iter().any(|n| n.eq_ignore_ascii_case(clean))
     })
 }
@@ -5021,7 +5164,9 @@ fn rows_from_chunk(chunk: &Chunk, wanted_numbers: &[String]) -> Vec<Seen> {
             .as_deref()
             .map(clean_electrical_text)
             .filter(|n| !n.is_empty());
-        let note_active_low = cleaned_note.as_deref().is_some_and(pin_note_hints_active_low);
+        let note_active_low = cleaned_note
+            .as_deref()
+            .is_some_and(pin_note_hints_active_low);
         let seen = Seen {
             number: number.clone(),
             name: row.name.trim().to_string(),
@@ -5404,7 +5549,8 @@ fn chunk_edit(
             pins: EditPins { upsert: pins },
         })
     };
-    let (mut fresh_peripherals, pending_peripherals) = dedup_peripherals(state, &chunk.peripherals)?;
+    let (mut fresh_peripherals, pending_peripherals) =
+        dedup_peripherals(state, &chunk.peripherals)?;
     let pin_bytes = edit_of(pins.clone(), &[]).len();
     let mut params = edit_of(pins.clone(), &fresh_peripherals);
     // Whenever `params` exceeds `EDIT_BYTES`, first split excess peripherals into
@@ -5659,10 +5805,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 .join(",");
             call(
                 "assist.document_text",
-                crate::text_map(&[
-                    ("document", state.pages.document.clone()),
-                    ("pages", pages),
-                ]),
+                crate::text_map(&[("document", state.pages.document.clone()), ("pages", pages)]),
                 &["/text"],
             )
         }
@@ -5948,10 +6091,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             };
             call(
                 "assist.document_text",
-                crate::text_map(&[
-                    ("document", state.pages.document.clone()),
-                    ("pages", pages),
-                ]),
+                crate::text_map(&[("document", state.pages.document.clone()), ("pages", pages)]),
                 &["/text"],
             )
         }
@@ -5965,10 +6105,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 .join(",");
             call(
                 "assist.document_text",
-                crate::text_map(&[
-                    ("document", state.pages.document.clone()),
-                    ("pages", pages),
-                ]),
+                crate::text_map(&[("document", state.pages.document.clone()), ("pages", pages)]),
                 &["/text"],
             )
         }
@@ -6212,10 +6349,7 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     }
     // Before exhausting into `unread`/`partial`, allow revising/widening the
     // cited pin-table page range up to twice without losing settled stages.
-    if state.page_revisions < 2
-        && state.pages.pin_table > 0
-        && !state.sheets.is_empty()
-    {
+    if state.page_revisions < 2 && state.pages.pin_table > 0 && !state.sheets.is_empty() {
         return ask(state, "pages-revise", Phase::Pins);
     }
     // The chunk's attempts, or the table's, are spent: what is written
@@ -6231,7 +6365,10 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
 /// Complete giving up on the pin step after a `pages-revise` decline.
 pub fn give_up_after_revise(state: &mut State) -> Vec<Request> {
     let (from, _) = rows_span(state);
-    state.gave_up = cut(format!("rows from {from} could not be read: {}", state.note));
+    state.gave_up = cut(format!(
+        "rows from {from} could not be read: {}",
+        state.note
+    ));
     if state.pin_doc.is_empty() {
         return recount(state, String::new());
     }
@@ -6795,9 +6932,7 @@ fn sample_row_vote(
     if present_summary.is_empty() {
         return (None, "nothing".into());
     }
-    if !conflicting
-        && let Some(dirs) = unified
-    {
+    if !conflicting && let Some(dirs) = unified {
         let label = if dirs.is_empty() {
             "nothing".to_string()
         } else {
@@ -6941,7 +7076,9 @@ pub fn voted(
     }
     // If the host omitted any sample's inline text because it exceeded
     // `EVENT_BYTES / samples`, halve the batch (or read handles one by one for 1 row).
-    let truncated = answers.iter().any(String::is_empty) && handles.len() == answers.len() && !handles.is_empty();
+    let truncated = answers.iter().any(String::is_empty)
+        && handles.len() == answers.len()
+        && !handles.is_empty();
     if truncated {
         if state.vote_rows.len() > 1 {
             state.vote_progress.add_usage(usage, samples);
@@ -7233,9 +7370,7 @@ pub fn check_vote_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Reques
         return start_check_batch(state);
     };
     let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if !cut
-        && let Ok(again) = codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES)
-    {
+    if !cut && let Ok(again) = codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES) {
         for row in &again.chunk.pins {
             let number = row.number.text();
             if loading
@@ -7413,11 +7548,7 @@ fn check_data(state: &State) -> String {
             });
         }
     }
-    let remaining: usize = state
-        .split_batches
-        .iter()
-        .map(|b| b.numbers.len())
-        .sum();
+    let remaining: usize = state.split_batches.iter().map(|b| b.numbers.len()).sum();
     let summary = if remaining == 0 {
         format!(
             "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as {} gives it, then apply the pins to the made part.",
@@ -8096,10 +8227,7 @@ mod nc_tests {
         state.peripherals_pending = e2.pending_peripherals;
         commit_peripherals(&mut state);
 
-        let track = state
-            .peripherals_sent
-            .get("UART0")
-            .ok_or("UART0 tracked")?;
+        let track = state.peripherals_sent.get("UART0").ok_or("UART0 tracked")?;
         assert_eq!(track.roles.len(), 4, "all 4 unioned roles tracked");
 
         // Chunk 3 sends conflicting role definition for UART0.RTS -> rejected!
@@ -8111,7 +8239,9 @@ mod nc_tests {
                 {"label":"U0RTS","direction":"output","signal":"digital","drive":"push_pull","peripheral":"UART0","role":"RTS"}
             ]}]
         }"#;
-        let err = edit_params(&state, chunk3).err().ok_or("expected conflict error")?;
+        let err = edit_params(&state, chunk3)
+            .err()
+            .ok_or("expected conflict error")?;
         assert!(err.contains("conflicts"), "{err}");
         Ok(())
     }
@@ -8133,8 +8263,7 @@ mod nc_tests {
             },
         ];
         // Heading-only diagram page (searchable >= 40 chars, < 320 chars, 0 matching pin names).
-        let diagram_text =
-            "=== page 3 ===\n5. Pin Configuration and Functions\nFigure 5-1. Package Top View Diagram\nSee mechanical drawing for dimensions.\n";
+        let diagram_text = "=== page 3 ===\n5. Pin Configuration and Functions\nFigure 5-1. Package Top View Diagram\nSee mechanical drawing for dimensions.\n";
         assert!(crate::searchable(diagram_text));
         assert!(is_diagram_only(&state, diagram_text));
 
@@ -8170,14 +8299,27 @@ mod nc_tests {
             ]
         }"#;
         let edited = edit_params(&state, chunk)?;
-        assert!(edited.params.contains(r#""polarity":"active_low""#), "{}", edited.params);
-        assert!(edited.params.contains(r#""clock_edge":"rising""#), "{}", edited.params);
+        assert!(
+            edited.params.contains(r#""polarity":"active_low""#),
+            "{}",
+            edited.params
+        );
+        assert!(
+            edited.params.contains(r#""clock_edge":"rising""#),
+            "{}",
+            edited.params
+        );
         let flagged_pins: Vec<&str> = edited
             .decoration_notes
             .iter()
             .map(|(p, _)| p.as_str())
             .collect();
-        assert_eq!(flagged_pins, vec!["3", "4"], "{:?}", edited.decoration_notes);
+        assert_eq!(
+            flagged_pins,
+            vec!["3", "4"],
+            "{:?}",
+            edited.decoration_notes
+        );
 
         // Invalid polarity or clock_edge is cleanly refused.
         let bad_pol = r#"{"peripherals":[],"pins":[{"number":"1","name":"CLR","type":"I","polarity":"negative","functions":[{"label":"CLR","direction":"input","signal":"digital"}]}]}"#;
@@ -8320,21 +8462,75 @@ mod nc_tests {
             ("XIN", "Analogue (XOSC)", "input", None, None),
             ("XOUT", "Analogue (XOSC)", "passive", None, None),
             ("SWCLK", "Digital In", "input", Some(("SWD", "SWCLK")), None),
-            ("SWD", "Digital IO", "bidirectional", Some(("SWD", "SWDIO")), None),
+            (
+                "SWD",
+                "Digital IO",
+                "bidirectional",
+                Some(("SWD", "SWDIO")),
+                None,
+            ),
             ("RUN", "Digital In (FT)", "input", None, Some("RUN_ALT")),
-            ("USB_DM", "USB IO", "bidirectional", Some(("USB", "DM")), None),
-            ("USB_DP", "USB IO", "bidirectional", Some(("USB", "DP")), None),
+            (
+                "USB_DM",
+                "USB IO",
+                "bidirectional",
+                Some(("USB", "DM")),
+                None,
+            ),
+            (
+                "USB_DP",
+                "USB IO",
+                "bidirectional",
+                Some(("USB", "DP")),
+                None,
+            ),
             ("USB_VDD", "", "power_input", None, None),
             ("ADC_AVDD", "", "power_input", None, None),
             ("VREG_IN", "", "power_input", None, None),
             ("VREG_VOUT", "", "power_output", None, None),
             ("TESTEN", "Digital In", "input", None, None),
-            ("QSPI_SCLK", "Digital IO", "output", Some(("XIP", "SCLK")), None),
-            ("QSPI_SS", "Digital IO", "bidirectional", Some(("XIP", "SS")), Some("BOOTSEL")),
-            ("QSPI_SD0", "Digital IO", "bidirectional", Some(("XIP", "SD0")), None),
-            ("QSPI_SD1", "Digital IO", "bidirectional", Some(("XIP", "SD1")), None),
-            ("QSPI_SD2", "Digital IO", "bidirectional", Some(("XIP", "SD2")), Some("WP_N")),
-            ("QSPI_SD3", "Digital IO", "bidirectional", Some(("XIP", "SD3")), None),
+            (
+                "QSPI_SCLK",
+                "Digital IO",
+                "output",
+                Some(("XIP", "SCLK")),
+                None,
+            ),
+            (
+                "QSPI_SS",
+                "Digital IO",
+                "bidirectional",
+                Some(("XIP", "SS")),
+                Some("BOOTSEL"),
+            ),
+            (
+                "QSPI_SD0",
+                "Digital IO",
+                "bidirectional",
+                Some(("XIP", "SD0")),
+                None,
+            ),
+            (
+                "QSPI_SD1",
+                "Digital IO",
+                "bidirectional",
+                Some(("XIP", "SD1")),
+                None,
+            ),
+            (
+                "QSPI_SD2",
+                "Digital IO",
+                "bidirectional",
+                Some(("XIP", "SD2")),
+                Some("WP_N"),
+            ),
+            (
+                "QSPI_SD3",
+                "Digital IO",
+                "bidirectional",
+                Some(("XIP", "SD3")),
+                None,
+            ),
             ("GND", "", "power_input", None, None),
         ];
         for (idx, (name, pin_type, dir, periph, extra_fn)) in dedicated.iter().enumerate() {
@@ -8543,7 +8739,8 @@ mod nc_tests {
                                                         r#""direction":"output""#,
                                                         1,
                                                     )
-                                                } else if r.contains(r#""direction":"power_input""#) {
+                                                } else if r.contains(r#""direction":"power_input""#)
+                                                {
                                                     r.replacen(
                                                         r#""direction":"power_input""#,
                                                         r#""direction":"power_output""#,
@@ -8660,11 +8857,9 @@ mod nc_tests {
                                     #[serde(default)]
                                     pins: EditPinsIn,
                                 }
-                                let parsed: EditIn = codec::read(
-                                    params.as_bytes(),
-                                    limits::TEXT_BYTES,
-                                )
-                                .map_err(|e| format!("pinout_edit parse: {e}"))?;
+                                let parsed: EditIn =
+                                    codec::read(params.as_bytes(), limits::TEXT_BYTES)
+                                        .map_err(|e| format!("pinout_edit parse: {e}"))?;
                                 for p in parsed.header.peripherals {
                                     let entry = doc_peripherals.entry(p.label).or_default();
                                     for r in p.roles {
@@ -8796,9 +8991,7 @@ mod nc_tests {
             assert!(peak_event <= limits::EVENT_BYTES);
             assert!(peak_call_params <= limits::TEXT_BYTES);
             assert!(peak_show_card <= limits::TEXT_BYTES);
-            assert!(
-                peak_envelope <= sparksmith_generator_sdk::abi::v1::limits::REQUEST_BYTES
-            );
+            assert!(peak_envelope <= sparksmith_generator_sdk::abi::v1::limits::REQUEST_BYTES);
             eprintln!(
                 "RP2040-SCALE METRICS (split_all={split_all}): peak_state={peak_state}/{} peak_event={peak_event}/{} peak_call_params={peak_call_params}/{} peak_show_card={peak_show_card}/{} peak_envelope={peak_envelope}/{} vote_batches={vote_batches_seen} pin_edits={pin_edits_seen} show_cards={show_cards_seen}",
                 limits::STATE_BYTES,
@@ -9228,7 +9421,8 @@ mod nc_tests {
     }
 
     #[test]
-    fn b5_exposed_pad_verified_against_package_page_while_regular_pins_stay_strict() -> Result<(), String> {
+    fn b5_exposed_pad_verified_against_package_page_while_regular_pins_stay_strict()
+    -> Result<(), String> {
         let mut state = crate::tests::started("Winbond W25Q128JVPIQ")?;
         state.pages.document = "w25q128.pdf".into();
         state.pages.pin_table = 6;
@@ -9288,7 +9482,8 @@ mod nc_tests {
     }
 
     #[test]
-    fn b8_two_terminal_diode_polarity_and_bidirectional_passive_with_negative_controls() -> Result<(), String> {
+    fn b8_two_terminal_diode_polarity_and_bidirectional_passive_with_negative_controls()
+    -> Result<(), String> {
         let bourns_p3 = "=== page 3 ===\nSMAJ Transient Voltage Suppressor Diode Series\nPhysical Specifications\nCase Molded plastic per UL Class 94V-0\nPolarity Cathode band indicates unidirectional device\nNo cathode band indicates bidirectional device\n";
 
         // 1. Unidirectional diode (SMAJ6.0A): Cathode / Anode accepted from explicit cathode band text.
@@ -9354,7 +9549,8 @@ mod nc_tests {
         );
 
         // 3. Negative control: 2-terminal page with NO polarity or bidirectional evidence MUST refuse.
-        let blank_p3 = "=== page 3 ===\nPackage Outline Dimensions\nA 3.99 - 4.50 mm\nB 2.54 - 2.79 mm\n";
+        let blank_p3 =
+            "=== page 3 ===\nPackage Outline Dimensions\nA 3.99 - 4.50 mm\nB 2.54 - 2.79 mm\n";
         assert!(
             not_on_page(&uni, blank_p3).is_some(),
             "2-terminal diode without polarity evidence must fail closed"
@@ -9380,60 +9576,186 @@ mod nc_tests {
         st.pages.document = "stm32.pdf".into();
         st.pages.pin_table = 28;
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "VDD".into(), page: Some(28), ..Default::default() },
-            Seen { number: "2".into(), name: "PC13-TAMPER-RTC".into(), page: Some(28), ..Default::default() },
-            Seen { number: "3".into(), name: "PC14-OSC32_IN".into(), page: Some(28), ..Default::default() },
-            Seen { number: "4".into(), name: "NC".into(), page: Some(28), ..Default::default() },
-            Seen { number: "5".into(), name: "VREF".into(), page: Some(28), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "VDD".into(),
+                page: Some(28),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "PC13-TAMPER-RTC".into(),
+                page: Some(28),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "PC14-OSC32_IN".into(),
+                page: Some(28),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "NC".into(),
+                page: Some(28),
+                ..Default::default()
+            },
+            Seen {
+                number: "5".into(),
+                name: "VREF".into(),
+                page: Some(28),
+                ..Default::default()
+            },
         ];
         let fn_page = "=== page 28 ===\n1 VDD(1) P Supply\n2 PC13-TAMPER-\nRTC(5) I/O Tamper\n3 PC14-OSC32_IN(5) I/O Osc\n4 NC(2) - Not connected\n5 VREF\u{00B9} P Ref\n6 VIN1 I Input\n7 VDDA P Analog\n";
-        assert_eq!(not_on_page(&st, fn_page), None, "footnote-stripped names must match");
+        assert_eq!(
+            not_on_page(&st, fn_page),
+            None,
+            "footnote-stripped names must match"
+        );
 
         // Strict negative controls: VIN must NEVER match VIN1, VDD must NEVER match VDDA, VDD(2) != VDD(1).
-        st.chunk_rows = vec![Seen { number: "6".into(), name: "VIN".into(), page: Some(28), ..Default::default() }];
-        assert!(not_on_page(&st, fn_page).is_some(), "VIN must NEVER match VIN1");
+        st.chunk_rows = vec![Seen {
+            number: "6".into(),
+            name: "VIN".into(),
+            page: Some(28),
+            ..Default::default()
+        }];
+        assert!(
+            not_on_page(&st, fn_page).is_some(),
+            "VIN must NEVER match VIN1"
+        );
         let vdda_only = "=== page 28 ===\n1 VDDA P Analog supply\n";
-        st.chunk_rows = vec![Seen { number: "1".into(), name: "VDD".into(), page: Some(28), ..Default::default() }];
-        assert!(not_on_page(&st, vdda_only).is_some(), "VDD must NEVER match VDDA");
+        st.chunk_rows = vec![Seen {
+            number: "1".into(),
+            name: "VDD".into(),
+            page: Some(28),
+            ..Default::default()
+        }];
+        assert!(
+            not_on_page(&st, vdda_only).is_some(),
+            "VDD must NEVER match VDDA"
+        );
 
         // 2. Overbars: A4988 spaced macron `¯R¯ ¯E¯ ¯S¯ ¯E¯ ¯T¯` & SN74HC165DR distinct ~{Q}H vs QH
         let a4988_page = "=== page 18 ===\n \u{00AF}R\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}S\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}T\u{00AF}  12 Logic input\n \u{00AF}S\u{00AF}  \u{00AF}L\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}E\u{00AF}  \u{00AF}P\u{00AF}  14 Logic input\n";
         st.pages.pin_table = 18;
         st.chunk_rows = vec![
-            Seen { number: "12".into(), name: "~{RESET}".into(), page: Some(18), ..Default::default() },
-            Seen { number: "14".into(), name: "/SLEEP".into(), page: Some(18), ..Default::default() },
+            Seen {
+                number: "12".into(),
+                name: "~{RESET}".into(),
+                page: Some(18),
+                ..Default::default()
+            },
+            Seen {
+                number: "14".into(),
+                name: "/SLEEP".into(),
+                page: Some(18),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, a4988_page), None, "overbarred A4988 RESET/SLEEP must match");
+        assert_eq!(
+            not_on_page(&st, a4988_page),
+            None,
+            "overbarred A4988 RESET/SLEEP must match"
+        );
 
         let hc165_page = "=== page 3 ===\n1 SH/LD I Shift or load\n7 QH O Complementary Serial Output\n9 QH O Serial Output\n";
         st.pages.pin_table = 3;
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "SH/~{LD}".into(), page: Some(3), ..Default::default() },
-            Seen { number: "7".into(), name: "~{Q}H".into(), polarity: Some("active_low".into()), page: Some(3), ..Default::default() },
-            Seen { number: "9".into(), name: "QH".into(), page: Some(3), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "SH/~{LD}".into(),
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "7".into(),
+                name: "~{Q}H".into(),
+                polarity: Some("active_low".into()),
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "9".into(),
+                name: "QH".into(),
+                page: Some(3),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, hc165_page), None, "SN74HC165DR ~{{Q}}H, QH, SH/~{{LD}} must all match distinctly");
-        assert_ne!(st.chunk_rows[1].name, st.chunk_rows[2].name, "pin 7 and pin 9 must keep distinct stored names");
+        assert_eq!(
+            not_on_page(&st, hc165_page),
+            None,
+            "SN74HC165DR ~{{Q}}H, QH, SH/~{{LD}} must all match distinctly"
+        );
+        assert_ne!(
+            st.chunk_rows[1].name, st.chunk_rows[2].name,
+            "pin 7 and pin 9 must keep distinct stored names"
+        );
 
         // 3. Shared-label signs: LM393 "Inputs A" with - and + marks
         let lm393_page = "=== page 1 ===\nPin 1 Output A\n2 - Inputs A\n3 + Inputs A\n4 GND\n";
         st.pages.pin_table = 1;
         st.chunk_rows = vec![
-            Seen { number: "2".into(), name: "Inputs A-".into(), page: Some(1), ..Default::default() },
-            Seen { number: "3".into(), name: "Inputs A+".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "2".into(),
+                name: "Inputs A-".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "Inputs A+".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, lm393_page), None, "shared-label signed Inputs A-/A+ must match");
+        assert_eq!(
+            not_on_page(&st, lm393_page),
+            None,
+            "shared-label signed Inputs A-/A+ must match"
+        );
         st.chunk_rows = vec![
-            Seen { number: "2".into(), name: "INA-".into(), page: Some(1), ..Default::default() },
-            Seen { number: "3".into(), name: "INA+".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "2".into(),
+                name: "INA-".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "INA+".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, lm393_page), None, "shorthand INA-/INA+ for Inputs A with -/+ must match");
+        assert_eq!(
+            not_on_page(&st, lm393_page),
+            None,
+            "shorthand INA-/INA+ for Inputs A with -/+ must match"
+        );
         // Negative controls for shared-label signs:
-        st.chunk_rows = vec![Seen { number: "2".into(), name: "Inputs C+".into(), page: Some(1), ..Default::default() }];
-        assert!(not_on_page(&st, lm393_page).is_some(), "unprinted channel Inputs C+ must be refused");
+        st.chunk_rows = vec![Seen {
+            number: "2".into(),
+            name: "Inputs C+".into(),
+            page: Some(1),
+            ..Default::default()
+        }];
+        assert!(
+            not_on_page(&st, lm393_page).is_some(),
+            "unprinted channel Inputs C+ must be refused"
+        );
         let no_sign_page = "=== page 1 ===\n2 Inputs A\n3 Inputs A\n";
-        st.chunk_rows = vec![Seen { number: "2".into(), name: "Inputs A+".into(), page: Some(1), ..Default::default() }];
-        assert!(not_on_page(&st, no_sign_page).is_some(), "signed pin without + on page must be refused");
+        st.chunk_rows = vec![Seen {
+            number: "2".into(),
+            name: "Inputs A+".into(),
+            page: Some(1),
+            ..Default::default()
+        }];
+        assert!(
+            not_on_page(&st, no_sign_page).is_some(),
+            "signed pin without + on page must be refused"
+        );
         Ok(())
     }
 
@@ -9445,9 +9767,16 @@ mod nc_tests {
         st.terminals = 8;
         st.pages.document = "lm555.pdf".into();
         st.pages.pin_table = 3;
-        st.sheets = vec![crate::Sheet { title: "lm555.pdf".into(), pages: 20 }];
-        st.type_map.insert("O".into(), vec!["output".into(), "power_output".into()]);
-        st.type_map.insert("I".into(), vec!["input".into(), "power_input".into(), "passive".into()]);
+        st.sheets = vec![crate::Sheet {
+            title: "lm555.pdf".into(),
+            pages: 20,
+        }];
+        st.type_map
+            .insert("O".into(), vec!["output".into(), "power_output".into()]);
+        st.type_map.insert(
+            "I".into(),
+            vec!["input".into(), "power_input".into(), "passive".into()],
+        );
         st.pin_doc = "pin_1".into();
 
         // Negative control 1: overriding printed O -> power_input WITHOUT erratum MUST be refused!
@@ -9494,15 +9823,17 @@ mod nc_tests {
         let erratum_call_id = reqs
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_text" && params.contains("\"pages\":\"1\"") =>
-                {
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_text" && params.contains("\"pages\":\"1\"") => {
                     Some(*id)
                 }
                 _ => None,
             })
             .ok_or_else(|| {
-                format!("erratum citing support_page 1 must fetch page 1 text to verify quote: {reqs:?}")
+                format!(
+                    "erratum citing support_page 1 must fetch page 1 text to verify quote: {reqs:?}"
+                )
             })?;
 
         // Negative control 2: fabricated quote NOT on support_page 1 MUST be refused!
@@ -9511,7 +9842,10 @@ mod nc_tests {
             sparksmith_generator_sdk::step::wire::Event::Reply {
                 id: erratum_call_id,
                 handle: String::new(),
-                view: crate::text_map(&[("/text", "=== page 1 ===\nLM555 Precision Timer Overview\n".into())]),
+                view: crate::text_map(&[(
+                    "/text",
+                    "=== page 1 ===\nLM555 Precision Timer Overview\n".into(),
+                )]),
                 cut: false,
                 refusal: None,
                 revision: None,
@@ -9532,7 +9866,8 @@ mod nc_tests {
                 handle: String::new(),
                 view: crate::text_map(&[(
                     "/text",
-                    "=== page 1 ===\nPin 1 GND: Ground reference voltage for the timer circuit.\n".into(),
+                    "=== page 1 ===\nPin 1 GND: Ground reference voltage for the timer circuit.\n"
+                        .into(),
                 )]),
                 cut: false,
                 refusal: None,
@@ -9548,7 +9883,9 @@ mod nc_tests {
             .collect();
         let has_erratum_prov = decisions.iter().any(|d| {
             d.answer.as_ref().is_some_and(|a| {
-                a.verified.iter().any(|v| v.by == "erratum_override" && v.ok)
+                a.verified
+                    .iter()
+                    .any(|v| v.by == "erratum_override" && v.ok)
                     && a.why.contains("page 1")
                     && a.why.contains("Datasheet table misprints GND as O")
             })
@@ -9561,8 +9898,7 @@ mod nc_tests {
     }
 
     #[test]
-    fn b1_per_figure_pin_page_image_fallback_and_strict_text_table_refusal()
-    -> Result<(), String> {
+    fn b1_per_figure_pin_page_image_fallback_and_strict_text_table_refusal() -> Result<(), String> {
         use sparksmith_generator_sdk::step::wire::Event;
 
         // Case A: Scanned page with text header (0077 SN74LS08DR p. 1) -> must call assist.document_page,
@@ -9574,12 +9910,47 @@ mod nc_tests {
         st.pages.document = "sn74ls08.pdf".into();
         st.pages.pin_table = 1;
         st.pin_text = "blob:p1_text".into();
-        st.sheets = vec![crate::Sheet { title: "sn74ls08.pdf".into(), pages: 12 }];
+        st.sheets = vec![crate::Sheet {
+            title: "sn74ls08.pdf".into(),
+            pages: 12,
+        }];
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "1A".into(), code: "I".into(), labels: vec!["1A".into()], directions: vec!["input".into()], page: Some(1), ..Default::default() },
-            Seen { number: "2".into(), name: "1B".into(), code: "I".into(), labels: vec!["1B".into()], directions: vec!["input".into()], page: Some(1), ..Default::default() },
-            Seen { number: "3".into(), name: "1Y".into(), code: "O".into(), labels: vec!["1Y".into()], directions: vec!["output".into()], page: Some(1), ..Default::default() },
-            Seen { number: "4".into(), name: "GND".into(), code: "P".into(), labels: vec!["GND".into()], directions: vec!["power_input".into()], page: Some(1), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "1A".into(),
+                code: "I".into(),
+                labels: vec!["1A".into()],
+                directions: vec!["input".into()],
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "1B".into(),
+                code: "I".into(),
+                labels: vec!["1B".into()],
+                directions: vec!["input".into()],
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "1Y".into(),
+                code: "O".into(),
+                labels: vec!["1Y".into()],
+                directions: vec!["output".into()],
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "GND".into(),
+                code: "P".into(),
+                labels: vec!["GND".into()],
+                directions: vec!["power_input".into()],
+                page: Some(1),
+                ..Default::default()
+            },
         ];
         st.open.clear();
         let header_only = "=== page 1 ===\nSN74LS08, SN74S08 QUADRUPLE 2-INPUT POSITIVE-AND GATES\nSDLS033 - DECEMBER 1983 - REVISED MARCH 1988\nPOST OFFICE BOX 655303 DALLAS TEXAS 75265\n";
@@ -9598,14 +9969,14 @@ mod nc_tests {
         let img_id = reqs
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_page" && params.contains("\"page\":1") =>
-                {
-                    Some(*id)
-                }
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_page" && params.contains("\"page\":1") => Some(*id),
                 _ => None,
             })
-            .ok_or_else(|| format!("scanned header page must trigger assist.document_page: {reqs:?}"))?;
+            .ok_or_else(|| {
+                format!("scanned header page must trigger assist.document_page: {reqs:?}")
+            })?;
 
         let (st, reqs) = crate::step(
             Some(st),
@@ -9621,14 +9992,21 @@ mod nc_tests {
         let model_id = reqs
             .iter()
             .find_map(|r| match r {
-                Request::Model { id, prompt, context, .. }
-                    if prompt == "pin-table" && context.iter().any(|c| c == "blob:p1_image") =>
-                {
+                Request::Model {
+                    id,
+                    prompt,
+                    context,
+                    ..
+                } if prompt == "pin-table" && context.iter().any(|c| c == "blob:p1_image") => {
                     Some(*id)
                 }
                 _ => None,
             })
-            .ok_or_else(|| format!("expected pin-table model request with rendered page image in context: {reqs:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "expected pin-table model request with rendered page image in context: {reqs:?}"
+                )
+            })?;
 
         let img_answer = r#"{
             "peripherals":[],
@@ -9669,7 +10047,9 @@ mod nc_tests {
             },
         )?;
         assert!(
-            st.review_notes.iter().any(|n| n.code == "pin.page_image" && n.message.contains("page_image")),
+            st.review_notes
+                .iter()
+                .any(|n| n.code == "pin.page_image" && n.message.contains("page_image")),
             "draft review metadata must record page_image provenance: {:?}",
             st.review_notes
         );
@@ -9693,11 +10073,14 @@ mod nc_tests {
             "page_image pin decisions must record by: page_image, status: Unverified, ok: false: {decisions:?}"
         );
         assert!(
-            decisions.iter().all(|d| d.answer.as_ref().is_none_or(|a| a.by != "person")),
+            decisions
+                .iter()
+                .all(|d| d.answer.as_ref().is_none_or(|a| a.by != "person")),
             "page_image read must NEVER claim by: person: {decisions:?}"
         );
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Record { .. }) || matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
+            reqs.iter().any(|r| matches!(r, Request::Record { .. })
+                || matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
             "image-read pins must proceed to record/edit: {reqs:?}"
         );
 
@@ -9710,9 +10093,24 @@ mod nc_tests {
         st_ld.pages.pin_table = 6;
         st_ld.pin_text = "blob:ld_p6".into();
         st_ld.chunk_rows = vec![
-            Seen { number: "1".into(), name: "ADJ/GND".into(), page: Some(6), ..Default::default() },
-            Seen { number: "2".into(), name: "VOUT".into(), page: Some(6), ..Default::default() },
-            Seen { number: "3".into(), name: "VIN".into(), page: Some(6), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "ADJ/GND".into(),
+                page: Some(6),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "VOUT".into(),
+                page: Some(6),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "VIN".into(),
+                page: Some(6),
+                ..Default::default()
+            },
         ];
         st_ld.open.clear();
         let ld_p6 = format!(
@@ -9746,10 +10144,34 @@ mod nc_tests {
         st_neg.pages.pin_table = 2;
         st_neg.pin_text = "blob:demo_p2".into();
         st_neg.chunk_rows = vec![
-            Seen { number: "1".into(), name: "VCC".into(), code: "P".into(), page: Some(2), ..Default::default() },
-            Seen { number: "2".into(), name: "GND".into(), code: "P".into(), page: Some(2), ..Default::default() },
-            Seen { number: "3".into(), name: "VOUT".into(), code: "O".into(), page: Some(2), ..Default::default() },
-            Seen { number: "4".into(), name: "IN".into(), code: "I".into(), page: Some(2), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "VCC".into(),
+                code: "P".into(),
+                page: Some(2),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "GND".into(),
+                code: "P".into(),
+                page: Some(2),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "VOUT".into(),
+                code: "O".into(),
+                page: Some(2),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "IN".into(),
+                code: "I".into(),
+                page: Some(2),
+                ..Default::default()
+            },
         ];
         st_neg.open.clear();
         let real_table = "=== page 2 ===\nPin  Name  Type  Description\n1    VCC   P     Power supply\n2    GND   P     Ground\n3    OUT   O     Output pin\n4    IN    I     Input pin\n";
@@ -9766,7 +10188,9 @@ mod nc_tests {
             },
         )?;
         assert!(
-            !reqs_neg.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            !reqs_neg.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "normal text pin table with wrong pin name VOUT must NEVER fall back to assist.document_page: {reqs_neg:?}"
         );
         assert!(
@@ -9778,14 +10202,25 @@ mod nc_tests {
     }
 
     #[test]
-    fn rc2_b2_b3_attached_separator_name_ranges_and_duplicate_shared_inputs() -> Result<(), String> {
+    fn rc2_b2_b3_attached_separator_name_ranges_and_duplicate_shared_inputs() -> Result<(), String>
+    {
         // 1. 2684 TL072CDT: `6 -Inverting input 2` (attached separator dash after pin number).
         let mut st_2684 = crate::tests::started("STMicroelectronics TL072CDT")?;
         st_2684.pages.pin_table = 1;
         let tl072_p1 = "=== page 1 ===\nPin connections (top view)\n1 - Output 1\n2 - Inverting input 1\n3 - Non-inverting input 1\n4 - VCC-\n5 - Non-inverting input 2\n6 -Inverting input 2\n7 - Output 2\n8 - VCC+\n";
         st_2684.chunk_rows = vec![
-            Seen { number: "1".into(), name: "Output 1".into(), page: Some(1), ..Default::default() },
-            Seen { number: "6".into(), name: "Inverting input 2".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "Output 1".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "6".into(),
+                name: "Inverting input 2".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
         assert_eq!(
             not_on_page(&st_2684, tl072_p1),
@@ -9817,12 +10252,22 @@ mod nc_tests {
             "CB2..CB8 from printed range `CB1 ~ CB9` must be accepted"
         );
         // Out-of-range CB10 and CB0 must be strictly refused!
-        st_2669.chunk_rows = vec![Seen { number: "16".into(), name: "CB10".into(), page: Some(3), ..Default::default() }];
+        st_2669.chunk_rows = vec![Seen {
+            number: "16".into(),
+            name: "CB10".into(),
+            page: Some(3),
+            ..Default::default()
+        }];
         assert!(
             not_on_page(&st_2669, is31_p3).is_some(),
             "out-of-range CB10 must be refused"
         );
-        st_2669.chunk_rows = vec![Seen { number: "6".into(), name: "CB0".into(), page: Some(3), ..Default::default() }];
+        st_2669.chunk_rows = vec![Seen {
+            number: "6".into(),
+            name: "CB0".into(),
+            page: Some(3),
+            ..Default::default()
+        }];
         assert!(
             not_on_page(&st_2669, is31_p3).is_some(),
             "out-of-range CB0 must be refused"
@@ -9833,9 +10278,24 @@ mod nc_tests {
         st_2468.pages.pin_table = 1;
         let fet_p1 = "=== page 1 ===\nPinout: S(1, 2, 3) G(4) D(5, 6, 7, 8)\n";
         st_2468.chunk_rows = vec![
-            Seen { number: "1".into(), name: "S".into(), page: Some(1), ..Default::default() },
-            Seen { number: "4".into(), name: "G".into(), page: Some(1), ..Default::default() },
-            Seen { number: "5".into(), name: "D".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "S".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "G".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "5".into(),
+                name: "D".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
         assert_eq!(not_on_page(&st_2468, fet_p1), None);
 
@@ -9845,12 +10305,24 @@ mod nc_tests {
         st_2412.pages.pin_table = 1;
         let lm393_p1 = "=== page 1 ===\nPIN CONNECTIONS\nGND\nInputs A\nInputs B\nOutput A\nOutput B\nVCC\n−\n−\n+\n+\n1 2 3 4 8 7 6 5\n";
         st_2412.chunk_rows = vec![
-            Seen { number: "2".into(), name: "Inputs A".into(), page: Some(1), ..Default::default() },
-            Seen { number: "3".into(), name: "Inputs A".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "2".into(),
+                name: "Inputs A".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "Inputs A".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
         let dup_err = not_on_page(&st_2412, lm393_p1);
         assert!(
-            dup_err.as_deref().is_some_and(|e| e.contains("share the group label") && e.contains("Inputs A")),
+            dup_err
+                .as_deref()
+                .is_some_and(|e| e.contains("share the group label") && e.contains("Inputs A")),
             "duplicate bare `Inputs A` on pins 2 and 3 must be refused: {dup_err:?}"
         );
         st_2412.chunk_rows[0].name = "Inputs A-".into();
@@ -9897,9 +10369,13 @@ mod nc_tests {
             err.contains("footnote") && err.contains("PC14-OSC32_IN"),
             "refusal should guide author to clean PC14-OSC32_IN: {err}"
         );
-        let chunk_err = footnote_refusal(&st, p28_only)
-            .ok_or("pin name with shared trailing footnote (5) must be refused on chunk-only p. 28")?;
-        assert!(chunk_err.contains("footnote") && chunk_err.contains("PC14-OSC32_IN"), "{chunk_err}");
+        let chunk_err = footnote_refusal(&st, p28_only).ok_or(
+            "pin name with shared trailing footnote (5) must be refused on chunk-only p. 28",
+        )?;
+        assert!(
+            chunk_err.contains("footnote") && chunk_err.contains("PC14-OSC32_IN"),
+            "{chunk_err}"
+        );
 
         // 2. Submitting footnote mark on a function label (`USART2_CTS(9)`) MUST also be refused.
         let bad_fn = r#"{
@@ -9916,7 +10392,10 @@ mod nc_tests {
         st.chunk_rows = edited_bad_fn.seen;
         let fn_err = footnote_refusal(&st, &p28_to_33)
             .ok_or("function label with trailing footnote (9) must be refused")?;
-        assert!(fn_err.contains("footnote") && fn_err.contains("USART2_CTS"), "{fn_err}");
+        assert!(
+            fn_err.contains("footnote") && fn_err.contains("USART2_CTS"),
+            "{fn_err}"
+        );
 
         // 3. Unicode superscript (`VDD¹`) and multi-number (`VDD(1,2)`) footnotes MUST be refused.
         let bad_sup = r#"{
@@ -9932,7 +10411,10 @@ mod nc_tests {
         let sup_err = edit_params(&st, bad_sup)
             .err()
             .ok_or("superscript footnote VDD¹ must be refused")?;
-        assert!(sup_err.contains("footnote") && sup_err.contains("VDD"), "{sup_err}");
+        assert!(
+            sup_err.contains("footnote") && sup_err.contains("VDD"),
+            "{sup_err}"
+        );
         let bad_multi = r#"{
             "peripherals": [],
             "pins": [{
@@ -9947,7 +10429,10 @@ mod nc_tests {
         st.chunk_rows = edited_multi.seen;
         let multi_err = footnote_refusal(&st, "=== page 28 ===\n1  VDD(1,2)  S\n")
             .ok_or("multi-number footnote VDD(1,2) must be refused")?;
-        assert!(multi_err.contains("footnote") && multi_err.contains("VDD"), "{multi_err}");
+        assert!(
+            multi_err.contains("footnote") && multi_err.contains("VDD"),
+            "{multi_err}"
+        );
 
         // 4. Clean `PC14-OSC32_IN` parses cleanly, matches printed `PC14-OSC32_IN(5)`, and has no footnote refusal.
         let ok_chunk = r#"{
@@ -9962,13 +10447,18 @@ mod nc_tests {
         }"#;
         let edited = edit_params(&st, ok_chunk)?;
         st.chunk_rows = edited.seen;
-        assert_eq!(not_on_page(&st, &p28_to_33), None, "clean PC14-OSC32_IN must match printed PC14-OSC32_IN(5)");
+        assert_eq!(
+            not_on_page(&st, &p28_to_33),
+            None,
+            "clean PC14-OSC32_IN must match printed PC14-OSC32_IN(5)"
+        );
         assert_eq!(footnote_refusal(&st, &p28_to_33), None);
         Ok(())
     }
 
     #[test]
-    fn rc4_real_pin_names_json_never_refused_and_indexed_d1_preserved() -> Result<(), Box<dyn std::error::Error>> {
+    fn rc4_real_pin_names_json_never_refused_and_indexed_d1_preserved()
+    -> Result<(), Box<dyn std::error::Error>> {
         const REAL_PIN_NAMES_JSON: &str = include_str!("fixtures/real-pin-names.json");
         let real_names: BTreeMap<String, String> =
             codec::read(REAL_PIN_NAMES_JSON.as_bytes(), 128 * 1024)
@@ -10009,7 +10499,8 @@ mod nc_tests {
         st.pages.document = "test.pdf".into();
         st.pages.pin_table = 2;
         st.pages.pin_table_last = 2;
-        st.type_map.insert("I/O".into(), vec!["bidirectional".into()]);
+        st.type_map
+            .insert("I/O".into(), vec!["bidirectional".into()]);
 
         // Every real punctuated pin name / function label in real-pin-names.json
         // (plus the 10 rc3-reported examples and true-overbar names) MUST NOT be flagged as a footnote.
@@ -10072,15 +10563,25 @@ mod nc_tests {
         let edited_d1 = edit_params(&st, d1_chunk)?;
         st.chunk_rows = edited_d1.seen;
         let bus_page = "=== page 2 ===\n1  D(0)  I/O\n2  D(1)  I/O\n3  D(2)  I/O\n1. Pull unused inputs low.\n";
-        assert_eq!(footnote_refusal(&st, bus_page), None, "indexed bus D(0)/D(1)/D(2) must not be refused");
+        assert_eq!(
+            footnote_refusal(&st, bus_page),
+            None,
+            "indexed bus D(0)/D(1)/D(2) must not be refused"
+        );
         let solo_d1_page = "=== page 2 ===\n2  D(1)  I/O\n";
-        assert_eq!(footnote_refusal(&st, solo_d1_page), None, "unconfirmed D(1) without footnote or bare D must not be refused");
-        let fn_d1_page = "=== page 2 ===\n2  D(1)  I/O\n1. Connect through external pull-up resistor.\n";
+        assert_eq!(
+            footnote_refusal(&st, solo_d1_page),
+            None,
+            "unconfirmed D(1) without footnote or bare D must not be refused"
+        );
+        let fn_d1_page =
+            "=== page 2 ===\n2  D(1)  I/O\n1. Connect through external pull-up resistor.\n";
         assert!(
             footnote_refusal(&st, fn_d1_page).is_some(),
             "D(1) on a page with footnote 1. and no D(0)/D(2) sibling must be refused"
         );
-        let clean_d_page = "=== page 2 ===\n2  D(1)  I/O\nDescription: D is the serial data line.\n";
+        let clean_d_page =
+            "=== page 2 ===\n2  D(1)  I/O\nDescription: D is the serial data line.\n";
         assert!(
             footnote_refusal(&st, clean_d_page).is_some(),
             "D(1) on a page that also prints bare D must be refused"
@@ -10089,7 +10590,8 @@ mod nc_tests {
     }
 
     #[test]
-    fn rc5_multibyte_trailing_chars_never_panic_matched_or_unmatched() -> Result<(), Box<dyn std::error::Error>> {
+    fn rc5_multibyte_trailing_chars_never_panic_matched_or_unmatched()
+    -> Result<(), Box<dyn std::error::Error>> {
         // 1. Direct split_indexed_pin_name with en dash, em dash, U+2212 minus, and ohm signs
         //    (both trailing and followed by digits) must return None without panicking.
         for tok in [
@@ -10178,15 +10680,13 @@ mod nc_tests {
             page: Some(3),
             ..Seen::default()
         }];
-        let range_noise_page =
-            "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9\n1-9  CB1 ~ CB9  I/O\n";
+        let range_noise_page = "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9\n1-9  CB1 ~ CB9  I/O\n";
         assert_eq!(
             not_on_page(&st, range_noise_page),
             None,
             "multi-byte range tokens must not panic and valid CB1 ~ CB9 must still match"
         );
-        let range_no_match =
-            "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9  I/O\n";
+        let range_no_match = "=== page 3 ===\nD\u{2013} ~ R\u{03A9}  V\u{2212}-D\u{2014}  CB1 ~ R\u{03A9}  R\u{2126} ~ CB9  I/O\n";
         assert!(
             not_on_page(&st, range_no_match).is_some(),
             "unmatched CB2 on page with multi-byte range tokens must refuse normally without panicking"
@@ -10205,16 +10705,60 @@ mod nc_tests {
         st.pages.pin_table = 12;
         let f3_page = "=== page 12 ===\n1  PH1-OSC_OUT(PH1)  I/O\n2  PC15- OSC32_OUT  I/O\n3  TIM2_ CH1  I/O\n4  UART1 _CK  I/O\n5  O utput2  O\n6  V BUSON  O\n7  OSC32_O UT  I/O\n8  OSC32_\nOUT  I/O\n9  NC\u{F02A}  -\n10  NC\u{2217}  -\n";
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "PH1-OSC_OUT".into(), page: Some(12), ..Default::default() },
-            Seen { number: "2".into(), name: "PC15-OSC32_OUT".into(), page: Some(12), ..Default::default() },
-            Seen { number: "3".into(), name: "TIM2_CH1".into(), page: Some(12), ..Default::default() },
-            Seen { number: "4".into(), name: "UART1_CK".into(), page: Some(12), ..Default::default() },
-            Seen { number: "5".into(), name: "Output2".into(), page: Some(12), ..Default::default() },
-            Seen { number: "6".into(), name: "VBUSON".into(), page: Some(12), ..Default::default() },
-            Seen { number: "7".into(), name: "OSC32_OUT".into(), page: Some(12), ..Default::default() },
-            Seen { number: "9".into(), name: "NC".into(), page: Some(12), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "PH1-OSC_OUT".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "PC15-OSC32_OUT".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "TIM2_CH1".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "UART1_CK".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "5".into(),
+                name: "Output2".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "6".into(),
+                name: "VBUSON".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "7".into(),
+                name: "OSC32_OUT".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "9".into(),
+                name: "NC".into(),
+                page: Some(12),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, f3_page), None, "F3 stray spaces, glued (ALT), and footnote stars must pass");
+        assert_eq!(
+            not_on_page(&st, f3_page),
+            None,
+            "F3 stray spaces, glued (ALT), and footnote stars must pass"
+        );
 
         // Strict negative controls for stray spaces & glued parens:
         // - Double spaces (`V  BUSON`) and blank lines (`PC15-\n\nOSC32_OUT`) must NOT match.
@@ -10222,7 +10766,12 @@ mod nc_tests {
         // - `VDD` must NOT match `VDDA` or `VDD1(2)`.
         let bad_ws_page = "=== page 12 ===\n1  V  BUSON  O\n2  PC15-\n\nOSC32_OUT  I/O\n3  OUT  O\n4  VDDA  P\n5  VDD1(2)  P\n";
         for bad_name in ["VBUSON", "PC15-OSC32_OUT", "VOUT", "OUTO", "3OUT", "VDD"] {
-            st.chunk_rows = vec![Seen { number: "1".into(), name: bad_name.into(), page: Some(12), ..Default::default() }];
+            st.chunk_rows = vec![Seen {
+                number: "1".into(),
+                name: bad_name.into(),
+                page: Some(12),
+                ..Default::default()
+            }];
             assert!(
                 not_on_page(&st, bad_ws_page).is_some(),
                 "stray-space/boundary negative control `{bad_name}` must be strictly refused"
@@ -10230,19 +10779,62 @@ mod nc_tests {
         }
 
         // 2. F9: colon & alphabetic ranges (`2956` `DIG0:DIG7`, `SEGA:SEGG`).
-        let range_page = "=== page 12 ===\nDIG0:DIG7  Digit drive lines\nSEGA:SEGG  Segment drive lines\n";
+        let range_page =
+            "=== page 12 ===\nDIG0:DIG7  Digit drive lines\nSEGA:SEGG  Segment drive lines\n";
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "DIG0".into(), page: Some(12), ..Default::default() },
-            Seen { number: "2".into(), name: "DIG5".into(), page: Some(12), ..Default::default() },
-            Seen { number: "3".into(), name: "DIG7".into(), page: Some(12), ..Default::default() },
-            Seen { number: "4".into(), name: "SEGA".into(), page: Some(12), ..Default::default() },
-            Seen { number: "5".into(), name: "SEGD".into(), page: Some(12), ..Default::default() },
-            Seen { number: "6".into(), name: "SEGG".into(), page: Some(12), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "DIG0".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "DIG5".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "DIG7".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "SEGA".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "5".into(),
+                name: "SEGD".into(),
+                page: Some(12),
+                ..Default::default()
+            },
+            Seen {
+                number: "6".into(),
+                name: "SEGG".into(),
+                page: Some(12),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st, range_page), None, "DIG0:DIG7 and SEGA:SEGG must match");
+        assert_eq!(
+            not_on_page(&st, range_page),
+            None,
+            "DIG0:DIG7 and SEGA:SEGG must match"
+        );
         for oob in ["DIG8", "SEGH"] {
-            st.chunk_rows = vec![Seen { number: "9".into(), name: oob.into(), page: Some(12), ..Default::default() }];
-            assert!(not_on_page(&st, range_page).is_some(), "out-of-range {oob} must be refused");
+            st.chunk_rows = vec![Seen {
+                number: "9".into(),
+                name: oob.into(),
+                page: Some(12),
+                ..Default::default()
+            }];
+            assert!(
+                not_on_page(&st, range_page).is_some(),
+                "out-of-range {oob} must be refused"
+            );
         }
 
         // 3. F9: prose lines (`1. See ...`, `2. The ...`, `1 of 12`, URLs, sentence runs)
@@ -10270,8 +10862,18 @@ Cathode
         st_hybrid.pin_images = vec!["blob:img1".into()];
         st_hybrid.pin_page_image_read = true;
         st_hybrid.chunk_rows = vec![
-            Seen { number: "1".into(), name: "Cathode".into(), page: Some(1), ..Default::default() },
-            Seen { number: "2".into(), name: "Anode".into(), page: Some(1), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "Cathode".into(),
+                page: Some(1),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "Anode".into(),
+                page: Some(1),
+                ..Default::default()
+            },
         ];
         assert!(
             page_lacks_usable_pin_table(&st_hybrid, prose_page),
@@ -10293,10 +10895,24 @@ Cathode
             .iter()
             .find(|d| d.id == "pin/2")
             .ok_or("expected recorded decision for pin/2 (Anode)")?;
-        assert_eq!(d_cathode.status, Status::Settled, "text-verified Cathode must stay Settled: {d_cathode:?}");
-        assert_eq!(d_cathode.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
-        assert_eq!(d_anode.status, Status::Unverified, "image-only Anode must stay Unverified: {d_anode:?}");
-        assert_eq!(d_anode.answer.as_ref().map(|a| a.by.as_str()), Some("page_image"));
+        assert_eq!(
+            d_cathode.status,
+            Status::Settled,
+            "text-verified Cathode must stay Settled: {d_cathode:?}"
+        );
+        assert_eq!(
+            d_cathode.answer.as_ref().map(|a| a.by.as_str()),
+            Some("model")
+        );
+        assert_eq!(
+            d_anode.status,
+            Status::Unverified,
+            "image-only Anode must stay Unverified: {d_anode:?}"
+        );
+        assert_eq!(
+            d_anode.answer.as_ref().map(|a| a.by.as_str()),
+            Some("page_image")
+        );
         assert!(
             d_anode
                 .answer
@@ -10306,7 +10922,9 @@ Cathode
         );
 
         // 4. F9: diode_polarity_evidence accepts "cathode identification" & companion words.
-        assert!(diode_polarity_evidence("Marking: Cathode identification notch on lead 1").is_some());
+        assert!(
+            diode_polarity_evidence("Marking: Cathode identification notch on lead 1").is_some()
+        );
         assert!(diode_polarity_evidence("Pin 1 is the cathode side of the diode").is_some());
         assert!(diode_polarity_evidence("Package outline dimensions 3.0 x 2.0 mm").is_none());
 
@@ -10317,12 +10935,19 @@ Cathode
         st_un.pages.document = "un.pdf".into();
         st_un.pages.pin_table = 1;
         let bad_un = r#"{"peripherals":[],"pins":[{"number":"3","name":"","unnamed":true,"type":"","functions":[]}]}"#;
-        assert!(edit_params(&st_un, bad_un).is_err(), "unnamed terminal without factual note must fail");
+        assert!(
+            edit_params(&st_un, bad_un).is_err(),
+            "unnamed terminal without factual note must fail"
+        );
         let ok_un = r#"{"peripherals":[],"pins":[{"number":"3","name":"","unnamed":true,"type":"","note":"Terminal 3 has no name or function printed in the datasheet.","functions":[]}]}"#;
         let edited_un = edit_params(&st_un, ok_un)?;
         st_un.chunk_rows = edited_un.seen;
-        assert_eq!(not_on_page(&st_un, "=== page 1 ===\nMechanical outline only\n"), None);
-        let named_table = "=== page 1 ===\n1  VDD  P  Supply\n2  GND  P  Ground\n3  OUT  O  Output\n";
+        assert_eq!(
+            not_on_page(&st_un, "=== page 1 ===\nMechanical outline only\n"),
+            None
+        );
+        let named_table =
+            "=== page 1 ===\n1  VDD  P  Supply\n2  GND  P  Ground\n3  OUT  O  Output\n";
         assert!(
             not_on_page(&st_un, named_table).is_some(),
             "unnamed terminal must be refused when page has structured pin-table row naming terminal 3"
@@ -10330,12 +10955,18 @@ Cathode
         let d_un = pin_decision(&st_un, &st_un.chunk_rows[0]);
         assert_eq!(d_un.status, Status::Unverified);
         assert!(
-            d_un.answer.as_ref().is_some_and(|a| a.verified.iter().any(|v| v.by == "unnamed-terminal" && !v.ok)),
+            d_un.answer.as_ref().is_some_and(|a| a
+                .verified
+                .iter()
+                .any(|v| v.by == "unnamed-terminal" && !v.ok)),
             "unnamed terminal decision must carry unnamed-terminal unverified check: {d_un:?}"
         );
         let _ = check_errata_and_advance(&mut st_un, "=== page 1 ===\nMechanical outline only\n");
         assert!(
-            st_un.review_notes.iter().any(|n| n.code == "pin.unnamed_terminal"),
+            st_un
+                .review_notes
+                .iter()
+                .any(|n| n.code == "pin.unnamed_terminal"),
             "unnamed terminal must emit pin.unnamed_terminal flag: {:?}",
             st_un.review_notes
         );
@@ -10344,7 +10975,11 @@ Cathode
         assert_eq!(strip_kicad_markup("~{Q}_{H}"), Some(("QH".into(), true)));
         assert_eq!(strip_kicad_markup("V_{CC}"), Some(("VCC".into(), false)));
         assert_eq!(strip_kicad_markup("I^{2}C"), Some(("I2C".into(), false)));
-        assert_eq!(strip_kicad_markup("~{ENABLE"), None, "unbalanced ~{{ENABLE must be rejected");
+        assert_eq!(
+            strip_kicad_markup("~{ENABLE"),
+            None,
+            "unbalanced ~{{ENABLE must be rejected"
+        );
         assert!(looks_like_pin_ident("I^{2}C"));
 
         let mut st_k = crate::tests::started("TI SN74HC595DR")?;
@@ -10352,11 +10987,35 @@ Cathode
         // `V_{CC}` (non-overbar subscript) passes when `VCC` is printed; `~{GND}` is REFUSED!
         let hc595_page = "=== page 3 ===\n8  GND  P  Ground\n16  VCC  P  Supply\n10  SRCLR  I  Direct overriding clear, active low\n13  OE  I  Output enable, active low\n15  QA  O  Parallel output A\n";
         st_k.chunk_rows = vec![
-            Seen { number: "16".into(), name: "V_{CC}".into(), directions: vec!["power_input".into()], page: Some(3), ..Default::default() },
-            Seen { number: "10".into(), name: "~{SRCLR}".into(), polarity: Some("active_low".into()), directions: vec!["input".into()], page: Some(3), ..Default::default() },
-            Seen { number: "13".into(), name: "~{OE}".into(), polarity: Some("active_low".into()), directions: vec!["input".into()], page: Some(3), ..Default::default() },
+            Seen {
+                number: "16".into(),
+                name: "V_{CC}".into(),
+                directions: vec!["power_input".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "10".into(),
+                name: "~{SRCLR}".into(),
+                polarity: Some("active_low".into()),
+                directions: vec!["input".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "13".into(),
+                name: "~{OE}".into(),
+                polarity: Some("active_low".into()),
+                directions: vec!["input".into()],
+                page: Some(3),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st_k, hc595_page), None, "V_{{CC}}, ~{{SRCLR}}, ~{{OE}} must pass");
+        assert_eq!(
+            not_on_page(&st_k, hc595_page),
+            None,
+            "V_{{CC}}, ~{{SRCLR}}, ~{{OE}} must pass"
+        );
 
         // Power/ground pin `~{GND}` must be refused unless raw page has overbar on GND.
         st_k.chunk_rows = vec![Seen {
@@ -10367,7 +11026,10 @@ Cathode
             page: Some(3),
             ..Default::default()
         }];
-        assert!(not_on_page(&st_k, hc595_page).is_some(), "~{{GND}} must be strictly refused");
+        assert!(
+            not_on_page(&st_k, hc595_page).is_some(),
+            "~{{GND}} must be strictly refused"
+        );
 
         // Gratuitous overbar on non-active-low signal `~{QA}` must be refused!
         st_k.chunk_rows = vec![Seen {
@@ -10377,14 +11039,30 @@ Cathode
             page: Some(3),
             ..Default::default()
         }];
-        assert!(not_on_page(&st_k, hc595_page).is_some(), "gratuitous ~{{QA}} without active-low evidence must be refused");
+        assert!(
+            not_on_page(&st_k, hc595_page).is_some(),
+            "gratuitous ~{{QA}} without active-low evidence must be refused"
+        );
 
         // Duplicate complementary signal `QH` on 0123 SN74HC165DR MUST be refused,
         // while paralleled MOSFET `S(1,2,3)` and tied `VDD` remain allowed!
-        let hc165_p = "=== page 3 ===\n7  QH  O  Complementary Serial Output\n9  QH  O  Serial Output\n";
+        let hc165_p =
+            "=== page 3 ===\n7  QH  O  Complementary Serial Output\n9  QH  O  Serial Output\n";
         st_k.chunk_rows = vec![
-            Seen { number: "7".into(), name: "QH".into(), directions: vec!["output".into()], page: Some(3), ..Default::default() },
-            Seen { number: "9".into(), name: "QH".into(), directions: vec!["output".into()], page: Some(3), ..Default::default() },
+            Seen {
+                number: "7".into(),
+                name: "QH".into(),
+                directions: vec!["output".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "9".into(),
+                name: "QH".into(),
+                directions: vec!["output".into()],
+                page: Some(3),
+                ..Default::default()
+            },
         ];
         assert!(
             not_on_page(&st_k, hc165_p).is_some(),
@@ -10392,11 +11070,36 @@ Cathode
         );
         let fet_p = "=== page 3 ===\n1  S  P  Source\n2  S  P  Source\n3  S  P  Source\n";
         st_k.chunk_rows = vec![
-            Seen { number: "1".into(), name: "S".into(), labels: vec!["S".into()], directions: vec!["passive".into()], page: Some(3), ..Default::default() },
-            Seen { number: "2".into(), name: "S".into(), labels: vec!["S".into()], directions: vec!["passive".into()], page: Some(3), ..Default::default() },
-            Seen { number: "3".into(), name: "S".into(), labels: vec!["S".into()], directions: vec!["passive".into()], page: Some(3), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "S".into(),
+                labels: vec!["S".into()],
+                directions: vec!["passive".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "S".into(),
+                labels: vec!["S".into()],
+                directions: vec!["passive".into()],
+                page: Some(3),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "S".into(),
+                labels: vec!["S".into()],
+                directions: vec!["passive".into()],
+                page: Some(3),
+                ..Default::default()
+            },
         ];
-        assert_eq!(not_on_page(&st_k, fet_p), None, "identical paralleled MOSFET S(1,2,3) must stay allowed");
+        assert_eq!(
+            not_on_page(&st_k, fet_p),
+            None,
+            "identical paralleled MOSFET S(1,2,3) must stay allowed"
+        );
         Ok(())
     }
 
@@ -10538,20 +11241,47 @@ Cathode
         st_vis.pages.document = "m24c64.pdf".into();
         st_vis.pages.pin_table = 4;
         st_vis.chunk_rows = vec![
-            Seen { number: "1".into(), name: "VDD".into(), code: "P".into(), directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
-            Seen { number: "3".into(), name: "~{WC}".into(), code: "I".into(), directions: vec!["input".into()], page: Some(4), ..Default::default() },
-            Seen { number: "4".into(), name: "~{RESET}".into(), code: "I".into(), directions: vec!["input".into()], page: Some(4), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "VDD".into(),
+                code: "P".into(),
+                directions: vec!["power_input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "~{WC}".into(),
+                code: "I".into(),
+                directions: vec!["input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "~{RESET}".into(),
+                code: "I".into(),
+                directions: vec!["input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
         ];
         let reqs1 = handle_cite(&mut st_vis, eeprom_page, true);
         assert!(
-            reqs1.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            reqs1.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "vision host must request pin-page-image for unverified overbar rows: {reqs1:?}"
         );
         assert_eq!(st_vis.pin_image_pages, vec![4]);
         assert!(st_vis.note.to_ascii_lowercase().contains("overbar"));
 
         let reqs2 = page_image_replied(&mut st_vis, "blob:img4".into(), None);
-        assert!(reqs2.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")));
+        assert!(
+            reqs2
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table"))
+        );
         assert!(
             st_vis.note.to_ascii_lowercase().contains("overbar"),
             "page_image_replied must preserve overbar-confirmation note: {}",
@@ -10567,18 +11297,32 @@ Cathode
                 _ => [].iter(),
             })
             .collect();
-        let d_vdd = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
-        let d_wc = decs.iter().find(|d| d.id == "pin/3").ok_or("missing pin/3")?;
+        let d_vdd = decs
+            .iter()
+            .find(|d| d.id == "pin/1")
+            .ok_or("missing pin/1")?;
+        let d_wc = decs
+            .iter()
+            .find(|d| d.id == "pin/3")
+            .ok_or("missing pin/3")?;
         assert_eq!(d_vdd.status, Status::Settled);
         assert_eq!(d_vdd.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
         assert_eq!(d_wc.status, Status::Unverified);
-        assert_eq!(d_wc.answer.as_ref().map(|a| a.by.as_str()), Some("page_image"));
+        assert_eq!(
+            d_wc.answer.as_ref().map(|a| a.by.as_str()),
+            Some("page_image")
+        );
         assert!(d_wc.answer.as_ref().is_some_and(|a| {
             a.confidence == Confidence::Low
-                && a.verified.iter().any(|v| v.by == "overbar-on-page" && !v.ok)
+                && a.verified
+                    .iter()
+                    .any(|v| v.by == "overbar-on-page" && !v.ok)
         }));
         assert!(
-            st_vis.review_notes.iter().any(|n| n.code == "pin.overbar_unverified"),
+            st_vis
+                .review_notes
+                .iter()
+                .any(|n| n.code == "pin.overbar_unverified"),
             "must flag pin.overbar_unverified: {:?}",
             st_vis.review_notes
         );
@@ -10590,8 +11334,22 @@ Cathode
         st_novis.pages.document = "m24c64.pdf".into();
         st_novis.pages.pin_table = 4;
         st_novis.chunk_rows = vec![
-            Seen { number: "1".into(), name: "VDD".into(), code: "P".into(), directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
-            Seen { number: "3".into(), name: "~{WC}".into(), code: "I".into(), directions: vec!["input".into()], page: Some(4), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "VDD".into(),
+                code: "P".into(),
+                directions: vec!["power_input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "~{WC}".into(),
+                code: "I".into(),
+                directions: vec!["input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
         ];
         let reqs_nv = handle_cite(&mut st_novis, eeprom_page, true);
         let decs_nv: Vec<_> = reqs_nv
@@ -10601,11 +11359,19 @@ Cathode
                 _ => [].iter(),
             })
             .collect();
-        let d_wc_nv = decs_nv.iter().find(|d| d.id == "pin/3").ok_or("missing pin/3 (no vision)")?;
+        let d_wc_nv = decs_nv
+            .iter()
+            .find(|d| d.id == "pin/3")
+            .ok_or("missing pin/3 (no vision)")?;
         assert_eq!(d_wc_nv.status, Status::Unverified);
-        assert_eq!(d_wc_nv.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
+        assert_eq!(
+            d_wc_nv.answer.as_ref().map(|a| a.by.as_str()),
+            Some("model")
+        );
         assert!(d_wc_nv.answer.as_ref().is_some_and(|a| {
-            a.verified.iter().any(|v| v.by == "overbar-on-page" && !v.ok)
+            a.verified
+                .iter()
+                .any(|v| v.by == "overbar-on-page" && !v.ok)
         }));
 
         // 3. Power/ground overbars (`~{GND}`, `~{VCC}`), malformed `~{ENABLE`, and `active_high`
@@ -10631,7 +11397,9 @@ Cathode
             }];
             let reqs_bad = handle_cite(&mut st_bad, eeprom_page, true);
             assert!(
-                reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+                reqs_bad
+                    .iter()
+                    .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
                 "invalid overbar {bad_name} (pol={pol:?}) must be strictly refused: {reqs_bad:?}"
             );
         }
@@ -10657,14 +11425,35 @@ Cathode
             ]
         }"#;
         let edited = edit_params(&st, chunk_json)?;
-        assert!(edited.params.contains(r#""name":"2""#), "EditPin.name must use terminal number: {}", edited.params);
-        assert!(edited.params.contains(r#""class":"electrical""#), "unnamed default class must be electrical: {}", edited.params);
-        assert!(edited.params.contains(r#""direction":"passive""#), "unnamed electrical must synthesize passive fn: {}", edited.params);
-        assert!(edited.params.contains(r#""name":"3""#) && edited.params.contains(r#""class":"device_nc""#));
-        assert!(edited.params.contains(r#""name":"4""#) && edited.params.contains(r#""class":"reserved""#));
+        assert!(
+            edited.params.contains(r#""name":"2""#),
+            "EditPin.name must use terminal number: {}",
+            edited.params
+        );
+        assert!(
+            edited.params.contains(r#""class":"electrical""#),
+            "unnamed default class must be electrical: {}",
+            edited.params
+        );
+        assert!(
+            edited.params.contains(r#""direction":"passive""#),
+            "unnamed electrical must synthesize passive fn: {}",
+            edited.params
+        );
+        assert!(
+            edited.params.contains(r#""name":"3""#)
+                && edited.params.contains(r#""class":"device_nc""#)
+        );
+        assert!(
+            edited.params.contains(r#""name":"4""#)
+                && edited.params.contains(r#""class":"reserved""#)
+        );
         assert_eq!(edited.seen[0].name, "");
         assert!(edited.seen[0].unnamed);
-        assert!(type_check(&st, &edited.seen[0]).0, "unnamed terminal must skip pin-vote");
+        assert!(
+            type_check(&st, &edited.seen[0]).0,
+            "unnamed terminal must skip pin-vote"
+        );
         st.chunk_rows = edited.seen;
         let _ = check_errata_and_advance(&mut st, "=== page 1 ===\nMechanical drawing only\n");
         let unnamed_flags: Vec<_> = st
@@ -10712,8 +11501,8 @@ DWG 2
     }
 
     #[test]
-    fn rc2_misc_1525_0404_f3_newline_and_f9_drawing_only()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn rc2_misc_1525_0404_f3_newline_and_f9_drawing_only() -> Result<(), Box<dyn std::error::Error>>
+    {
         // 1. `1525` `-In`: accepted on `−In` / `–In` / `- In` pages!
         let mut st_1525 = crate::tests::started("OpAmp1525")?;
         st_1525.pages.pin_table = 2;
@@ -10723,7 +11512,10 @@ DWG 2
             page: Some(2),
             ..Default::default()
         }];
-        assert_eq!(not_on_page(&st_1525, "=== page 2 ===\n2  \u{2212}In  I\n"), None);
+        assert_eq!(
+            not_on_page(&st_1525, "=== page 2 ===\n2  \u{2212}In  I\n"),
+            None
+        );
         assert_eq!(not_on_page(&st_1525, "=== page 2 ===\n2  -  In  I\n"), None);
 
         // 2. F3 mid-word newline wraps (`PC14-\nOSC32_I\nN`) accepted; `IN1\nIN2` and sibling
@@ -10752,9 +11544,24 @@ DWG 2
             "non-compound IN1\\nIN2 join must be rejected"
         );
         st_f3.chunk_rows = vec![
-            Seen { number: "1".into(), name: "IN1_A".into(), page: Some(5), ..Default::default() },
-            Seen { number: "2".into(), name: "IN2_B".into(), page: Some(5), ..Default::default() },
-            Seen { number: "3".into(), name: "IN1_AIN2_B".into(), page: Some(5), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "IN1_A".into(),
+                page: Some(5),
+                ..Default::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "IN2_B".into(),
+                page: Some(5),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "IN1_AIN2_B".into(),
+                page: Some(5),
+                ..Default::default()
+            },
         ];
         assert!(
             not_on_page(&st_f3, "=== page 5 ===\nIN1_A\nIN2_B\n").is_some(),
@@ -10869,10 +11676,38 @@ DWG 2
         let big_chunk = crate::json(&BigChunk {
             peripherals,
             pins: vec![
-                BigPin { number: "62", name: "PB10", kind: "I/O", page: 10, note: long_note.clone(), functions: make_fns("PB10") },
-                BigPin { number: "63", name: "PB11", kind: "I/O", page: 10, note: long_note.clone(), functions: make_fns("PB11") },
-                BigPin { number: "64", name: "PB12", kind: "I/O", page: 10, note: long_note.clone(), functions: make_fns("PB12") },
-                BigPin { number: "65", name: "PB13", kind: "I/O", page: 10, note: long_note, functions: make_fns("PB13") },
+                BigPin {
+                    number: "62",
+                    name: "PB10",
+                    kind: "I/O",
+                    page: 10,
+                    note: long_note.clone(),
+                    functions: make_fns("PB10"),
+                },
+                BigPin {
+                    number: "63",
+                    name: "PB11",
+                    kind: "I/O",
+                    page: 10,
+                    note: long_note.clone(),
+                    functions: make_fns("PB11"),
+                },
+                BigPin {
+                    number: "64",
+                    name: "PB12",
+                    kind: "I/O",
+                    page: 10,
+                    note: long_note.clone(),
+                    functions: make_fns("PB12"),
+                },
+                BigPin {
+                    number: "65",
+                    name: "PB13",
+                    kind: "I/O",
+                    page: 10,
+                    note: long_note,
+                    functions: make_fns("PB13"),
+                },
             ],
         });
         let edited_big = edit_params(&st_0404, &big_chunk)?;
@@ -10881,7 +11716,11 @@ DWG 2
             "oversized 1-row-span multi-pin edit must split below EDIT_BYTES ({} > {EDIT_BYTES})",
             edited_big.params.len()
         );
-        assert!(edited_big.more >= 2, "must emit follow-up Peripherals/Upsert edits: more={}", edited_big.more);
+        assert!(
+            edited_big.more >= 2,
+            "must emit follow-up Peripherals/Upsert edits: more={}",
+            edited_big.more
+        );
 
         // Replay every follow-up edit through `more_params` and verify Upsert payload is emitted.
         st_0404.pin_kept = edited_big.kept;
@@ -10900,7 +11739,10 @@ DWG 2
                 saw_upsert = true;
             }
         }
-        assert!(saw_upsert, "follow-up edits must include MoreEdit::Upsert for split pins");
+        assert!(
+            saw_upsert,
+            "follow-up edits must include MoreEdit::Upsert for split pins"
+        );
         Ok(())
     }
 
@@ -10921,14 +11763,27 @@ DWG 2
         };
         let dec = pin_decision(&st_un, &row_un);
         assert_eq!(dec.status, Status::Unverified);
-        let ans = dec.answer.as_ref().ok_or("missing answer on unnamed pin_decision")?;
+        let ans = dec
+            .answer
+            .as_ref()
+            .ok_or("missing answer on unnamed pin_decision")?;
         assert_eq!(ans.value, "3");
         assert_eq!(ans.by, "model");
         assert_eq!(ans.confidence, Confidence::Low);
-        assert!(ans.verified.iter().any(|v| v.by == "unnamed-terminal" && !v.ok));
-        let cand = dec.candidates.first().ok_or("missing candidate on unnamed pin_decision")?;
+        assert!(
+            ans.verified
+                .iter()
+                .any(|v| v.by == "unnamed-terminal" && !v.ok)
+        );
+        let cand = dec
+            .candidates
+            .first()
+            .ok_or("missing candidate on unnamed pin_decision")?;
         assert_eq!(cand.value, "3");
-        let ev = cand.evidence.first().ok_or("missing evidence on unnamed pin_decision")?;
+        let ev = cand
+            .evidence
+            .first()
+            .ok_or("missing evidence on unnamed pin_decision")?;
         assert_eq!(ev.quote, "terminal 3 unnamed in datasheet");
 
         // 2. Must Fix #4a: `note_renamed` ignores Unicode dash differences (`1D-` vs `1D–`)
@@ -10979,7 +11834,8 @@ DWG 2
         );
         let mut st_0022 = crate::tests::started("TI SN74HC165DR")?;
         st_0022.pages.pin_table = 3;
-        let hc165_page = "=== page 3 ===\n7  QH  O  Complementary Serial Output\n9  QH  O  Serial Output\n";
+        let hc165_page =
+            "=== page 3 ===\n7  QH  O  Complementary Serial Output\n9  QH  O  Serial Output\n";
         st_0022.chunk_rows = vec![
             Seen {
                 number: "7".into(),
@@ -11003,9 +11859,18 @@ DWG 2
 
         // 4. Should Fix #3: `matches_name_before_paren` accepts single wrapped newline
         //    `PB3(JTDO/TRACES\nWO)` (`0404`) and rejects `\n\n` or multi-line spans.
-        assert!(matches_name_before_paren("55  PB3(JTDO/TRACES\nWO)  I/O", "PB3"));
-        assert!(!matches_name_before_paren("55  PB3(JTDO/TRACES\n\nWO)  I/O", "PB3"));
-        assert!(!matches_name_before_paren("55  PB3(JTDO\nTRACE\nSWO)  I/O", "PB3"));
+        assert!(matches_name_before_paren(
+            "55  PB3(JTDO/TRACES\nWO)  I/O",
+            "PB3"
+        ));
+        assert!(!matches_name_before_paren(
+            "55  PB3(JTDO/TRACES\n\nWO)  I/O",
+            "PB3"
+        ));
+        assert!(!matches_name_before_paren(
+            "55  PB3(JTDO\nTRACE\nSWO)  I/O",
+            "PB3"
+        ));
         Ok(())
     }
 
@@ -11101,7 +11966,10 @@ Features
         );
 
         // Existing positive pin-table layouts must stay intact.
-        assert_eq!(structured_pin_table_row_numbers("1 SIGA\n2 SIGB\n", 4), vec!["1", "2"]);
+        assert_eq!(
+            structured_pin_table_row_numbers("1 SIGA\n2 SIGB\n", 4),
+            vec!["1", "2"]
+        );
         assert_eq!(
             structured_pin_table_row_numbers("1 VDD P Supply\n2 GND P Ground\n", 4),
             vec!["1", "2"]
@@ -11124,14 +11992,62 @@ Features
         let lm833_page = "=== page 2 ===\nPin Connections\n1 Output 1\n2 Inputs 1\n3 Inputs 1\n4 VEE\n5 Inputs 2\n6 Inputs 2\n7 Output 2\n8 VCC\n";
         let make_rows = || {
             vec![
-                Seen { number: "1".into(), name: "Output 1".into(), directions: vec!["output".into()], page: Some(2), ..Default::default() },
-                Seen { number: "2".into(), name: "Inputs 1 -".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
-                Seen { number: "3".into(), name: "Inputs 1 +".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
-                Seen { number: "4".into(), name: "VEE".into(), directions: vec!["power_input".into()], page: Some(2), ..Default::default() },
-                Seen { number: "5".into(), name: "Inputs 2 +".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
-                Seen { number: "6".into(), name: "Inputs 2 -".into(), directions: vec!["input".into()], page: Some(2), ..Default::default() },
-                Seen { number: "7".into(), name: "Output 2".into(), directions: vec!["output".into()], page: Some(2), ..Default::default() },
-                Seen { number: "8".into(), name: "VCC".into(), directions: vec!["power_input".into()], page: Some(2), ..Default::default() },
+                Seen {
+                    number: "1".into(),
+                    name: "Output 1".into(),
+                    directions: vec!["output".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "2".into(),
+                    name: "Inputs 1 -".into(),
+                    directions: vec!["input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "3".into(),
+                    name: "Inputs 1 +".into(),
+                    directions: vec!["input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "4".into(),
+                    name: "VEE".into(),
+                    directions: vec!["power_input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "5".into(),
+                    name: "Inputs 2 +".into(),
+                    directions: vec!["input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "6".into(),
+                    name: "Inputs 2 -".into(),
+                    directions: vec!["input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "7".into(),
+                    name: "Output 2".into(),
+                    directions: vec!["output".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
+                Seen {
+                    number: "8".into(),
+                    name: "VCC".into(),
+                    directions: vec!["power_input".into()],
+                    page: Some(2),
+                    ..Default::default()
+                },
             ]
         };
 
@@ -11156,7 +12072,11 @@ Features
         assert_eq!(st.pin_image_pages, vec![2]);
 
         let reqs2 = page_image_replied(&mut st, "blob:lm833_p2".into(), None);
-        assert!(reqs2.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")));
+        assert!(
+            reqs2
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table"))
+        );
         assert!(
             st.note.to_ascii_lowercase().contains("sign qualifier"),
             "page_image_replied must preserve sign-qualifier note: {}",
@@ -11178,8 +12098,15 @@ Features
             assert_eq!(d.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
         }
         for unverified_id in ["pin/2", "pin/3", "pin/5", "pin/6"] {
-            let d = decs.iter().find(|d| d.id == unverified_id).ok_or(unverified_id)?;
-            assert_eq!(d.status, Status::Unverified, "{unverified_id} must be Unverified");
+            let d = decs
+                .iter()
+                .find(|d| d.id == unverified_id)
+                .ok_or(unverified_id)?;
+            assert_eq!(
+                d.status,
+                Status::Unverified,
+                "{unverified_id} must be Unverified"
+            );
             assert!(d.answer.as_ref().is_some_and(|a| {
                 a.by == "page_image"
                     && a.confidence == Confidence::Low
@@ -11198,7 +12125,9 @@ Features
         st_nv.chunk_rows = make_rows();
         let reqs_nv = handle_cite(&mut st_nv, lm833_page, true);
         assert!(
-            reqs_nv.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            reqs_nv
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
             "non-vision host must refuse unverified +/- signs: {reqs_nv:?}"
         );
 
@@ -11210,12 +12139,24 @@ Features
         st_bad.terminals = 8;
         st_bad.pages.pin_table = 2;
         st_bad.chunk_rows = vec![
-            Seen { number: "1".into(), name: "Output 1".into(), page: Some(2), ..Default::default() },
-            Seen { number: "3".into(), name: "Inputs 3 +".into(), page: Some(2), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "Output 1".into(),
+                page: Some(2),
+                ..Default::default()
+            },
+            Seen {
+                number: "3".into(),
+                name: "Inputs 3 +".into(),
+                page: Some(2),
+                ..Default::default()
+            },
         ];
         let reqs_bad = handle_cite(&mut st_bad, lm833_page, true);
         assert!(
-            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            reqs_bad
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
             "unprinted base channel Inputs 3 + must be strictly refused: {reqs_bad:?}"
         );
         Ok(())
@@ -11235,9 +12176,20 @@ Features
         st.pages.document = "sn74hct574.pdf".into();
         st.pages.pin_table = 4;
         st.pin_text = "blob:p4_text".into();
-        st.sheets = vec![crate::Sheet { title: "sn74hct574.pdf".into(), pages: 24 }];
+        st.sheets = vec![crate::Sheet {
+            title: "sn74hct574.pdf".into(),
+            pages: 24,
+        }];
         st.chunk_rows = vec![
-            Seen { number: "1".into(), name: "OE".into(), code: "I".into(), labels: vec!["OE".into()], directions: vec!["input".into()], page: Some(4), ..Default::default() },
+            Seen {
+                number: "1".into(),
+                name: "OE".into(),
+                code: "I".into(),
+                labels: vec!["OE".into()],
+                directions: vec!["input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
             Seen {
                 number: "2".into(),
                 name: "1D".into(),
@@ -11246,14 +12198,31 @@ Features
                 directions: vec!["input".into()],
                 page: Some(4),
                 erratum: Some(PinErratum {
-                    reason: "Page 4 table garbles 1D; page 3 pinout diagram labels pin 2 as 1D".into(),
+                    reason: "Page 4 table garbles 1D; page 3 pinout diagram labels pin 2 as 1D"
+                        .into(),
                     support_page: 3,
                     quote: "1D data input".into(),
                 }),
                 ..Default::default()
             },
-            Seen { number: "3".into(), name: "GND".into(), code: "P".into(), labels: vec!["GND".into()], directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
-            Seen { number: "4".into(), name: "VCC".into(), code: "P".into(), labels: vec!["VCC".into()], directions: vec!["power_input".into()], page: Some(4), ..Default::default() },
+            Seen {
+                number: "3".into(),
+                name: "GND".into(),
+                code: "P".into(),
+                labels: vec!["GND".into()],
+                directions: vec!["power_input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
+            Seen {
+                number: "4".into(),
+                name: "VCC".into(),
+                code: "P".into(),
+                labels: vec!["VCC".into()],
+                directions: vec!["power_input".into()],
+                page: Some(4),
+                ..Default::default()
+            },
         ];
         st.open.clear();
 
@@ -11274,9 +12243,9 @@ Features
         let err_cite_id = reqs
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") =>
-                {
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") => {
                     Some(*id)
                 }
                 _ => None,
@@ -11289,18 +12258,25 @@ Features
             Event::Reply {
                 id: err_cite_id,
                 handle: String::new(),
-                view: crate::text_map(&[("/text", "=== page 3 ===\nPackage overview only\n".into())]),
+                view: crate::text_map(&[(
+                    "/text",
+                    "=== page 3 ===\nPackage overview only\n".into(),
+                )]),
                 cut: false,
                 refusal: None,
                 revision: None,
             },
         )?;
         assert!(
-            !reqs_bad.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            !reqs_bad.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "fabricated erratum quote must NEVER trigger assist.document_page: {reqs_bad:?}"
         );
         assert!(
-            reqs_bad.iter().any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
+            reqs_bad
+                .iter()
+                .any(|r| matches!(r, Request::Model { prompt, .. } if prompt == "pin-table")),
             "fabricated erratum quote must be refused back to pin-table: {reqs_bad:?}"
         );
 
@@ -11310,7 +12286,10 @@ Features
             Event::Reply {
                 id: err_cite_id,
                 handle: String::new(),
-                view: crate::text_map(&[("/text", "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into())]),
+                view: crate::text_map(&[(
+                    "/text",
+                    "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into(),
+                )]),
                 cut: false,
                 refusal: None,
                 revision: None,
@@ -11364,20 +12343,27 @@ Features
         let err_cite2 = reqs_cite2
             .iter()
             .find_map(|r| match r {
-                Request::Call { id, entry, params, .. }
-                    if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") =>
-                {
+                Request::Call {
+                    id, entry, params, ..
+                } if entry == "assist.document_text" && params.contains("\"pages\":\"3\"") => {
                     Some(*id)
                 }
                 _ => None,
             })
-            .ok_or_else(|| format!("expected erratum support page verification before advancing: {reqs_cite2:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "expected erratum support page verification before advancing: {reqs_cite2:?}"
+                )
+            })?;
         let (_st_done, reqs_done) = crate::step(
             Some(st_cite2),
             Event::Reply {
                 id: err_cite2,
                 handle: String::new(),
-                view: crate::text_map(&[("/text", "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into())]),
+                view: crate::text_map(&[(
+                    "/text",
+                    "=== page 3 ===\nPin 2: 1D data input for flip-flop 1.\n".into(),
+                )]),
                 cut: false,
                 refusal: None,
                 revision: None,
@@ -11390,8 +12376,14 @@ Features
                 _ => [].iter(),
             })
             .collect();
-        let d_oe = decs.iter().find(|d| d.id == "pin/1").ok_or("missing pin/1")?;
-        let d_1d = decs.iter().find(|d| d.id == "pin/2").ok_or("missing pin/2")?;
+        let d_oe = decs
+            .iter()
+            .find(|d| d.id == "pin/1")
+            .ok_or("missing pin/1")?;
+        let d_1d = decs
+            .iter()
+            .find(|d| d.id == "pin/2")
+            .ok_or("missing pin/2")?;
         assert_eq!(d_oe.status, Status::Settled);
         assert_eq!(d_oe.answer.as_ref().map(|a| a.by.as_str()), Some("model"));
         assert_eq!(d_1d.status, Status::Unverified);
@@ -11399,7 +12391,9 @@ Features
             a.by == "page_image"
                 && a.confidence == Confidence::Low
                 && a.verified.iter().any(|v| v.by == "page_image" && !v.ok)
-                && a.verified.iter().any(|v| v.by == "erratum_override" && v.ok)
+                && a.verified
+                    .iter()
+                    .any(|v| v.by == "erratum_override" && v.ok)
         }));
         Ok(())
     }
@@ -11502,9 +12496,9 @@ Features
         let ad_page = "=== page 8 ===\n1 HPDRIVE Amplifier output\n13 SDN Shutdown control\n14 AC/DC Lead-off mode\n16 GND Ground\n";
         let reqs1 = handle_cite(&mut st_ad, ad_page, true);
         assert!(
-            reqs1
-                .iter()
-                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")),
+            reqs1.iter().any(
+                |r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_page")
+            ),
             "unverified overbars must escalate to page image: {reqs1:?}"
         );
         st_ad.pin_page_image_read = true;

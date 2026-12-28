@@ -107,7 +107,9 @@ impl PcbEditor {
                 Target::Part(instance)
             }
             Hit::Pad(instance, terminal, net) => {
-                if self.instance != Some(instance) || self.selected_pad != terminal.map(|t| (instance, t)) {
+                if self.instance != Some(instance)
+                    || self.selected_pad != terminal.map(|t| (instance, t))
+                {
                     self.select_hit(hit);
                 }
                 Target::Pad(instance, terminal, net)

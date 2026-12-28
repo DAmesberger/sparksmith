@@ -423,7 +423,13 @@ fn normalized_spec_conditions(conditions: &[String]) -> Vec<String> {
                 .trim()
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
-                .map(|ch| if matches!(ch, '\u{2212}' | '\u{2013}') { '-' } else { ch })
+                .map(|ch| {
+                    if matches!(ch, '\u{2212}' | '\u{2013}') {
+                        '-'
+                    } else {
+                        ch
+                    }
+                })
                 .collect::<String>()
                 .to_ascii_lowercase()
         })

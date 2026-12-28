@@ -1008,15 +1008,42 @@ fn max_body_and_height_envelopes_size_courtyard_and_clearance() -> Result<(), Ve
             kv("body_height_max", 1_450_000),
         ],
     ))?;
-    let min_x = g.footprint.courtyard.iter().map(|p| p[0]).min().unwrap_or(0);
-    let max_x = g.footprint.courtyard.iter().map(|p| p[0]).max().unwrap_or(0);
-    let min_y = g.footprint.courtyard.iter().map(|p| p[1]).min().unwrap_or(0);
-    let max_y = g.footprint.courtyard.iter().map(|p| p[1]).max().unwrap_or(0);
+    let min_x = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[0])
+        .min()
+        .unwrap_or(0);
+    let max_x = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[0])
+        .max()
+        .unwrap_or(0);
+    let min_y = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[1])
+        .min()
+        .unwrap_or(0);
+    let max_y = g
+        .footprint
+        .courtyard
+        .iter()
+        .map(|p| p[1])
+        .max()
+        .unwrap_or(0);
     // Courtyard strictly exceeds max body 3.60 mm + 2 * 0.25 mm clearance = 4.10 mm.
     assert!(max_x - min_x >= 4_100_000, "courtyard x {}", max_x - min_x);
     assert!(max_y - min_y >= 4_100_000, "courtyard y {}", max_y - min_y);
     // Nominal envelope matches 3D model height while max_envelope_nm preserves worst-case clearance.
-    assert_eq!(g.package.geometry.envelope_nm, [3_000_000, 3_000_000, 1_170_000]);
+    assert_eq!(
+        g.package.geometry.envelope_nm,
+        [3_000_000, 3_000_000, 1_170_000]
+    );
     assert_eq!(
         g.package.geometry.max_envelope_nm,
         Some([3_600_000, 3_600_000, 1_450_000])
@@ -1134,7 +1161,10 @@ fn pin1_dot_diameter_overrides_model_and_silk_while_zero_matches_default()
     let mut zero_params = base_params.clone();
     zero_params.push(kv("pin1_dot_diameter", 0));
     let zero_gen = sdk::generate::<NoLead>(&request(Scope::Package, &zero_params))?;
-    assert_eq!(default_gen, zero_gen, "pin1_dot_diameter = 0 must match default");
+    assert_eq!(
+        default_gen, zero_gen,
+        "pin1_dot_diameter = 0 must match default"
+    );
 
     // Explicit 0.6 mm diameter -> 0.3 mm radius (within 3.0 mm / 6 = 0.5 mm clamp).
     let mut custom_params = base_params.clone();
@@ -1145,11 +1175,14 @@ fn pin1_dot_diameter_overrides_model_and_silk_while_zero_matches_default()
     };
     assert_eq!(values.get("mark_radius"), Some(&ParamValue::Int(300_000)));
     assert!(
-        custom_gen
-            .footprint
-            .silk
-            .iter()
-            .any(|g| g.key == "pin1" && matches!(g.shape, Primitive::Circle { radius_nm: 300_000, .. })),
+        custom_gen.footprint.silk.iter().any(|g| g.key == "pin1"
+            && matches!(
+                g.shape,
+                Primitive::Circle {
+                    radius_nm: 300_000,
+                    ..
+                }
+            )),
         "silk pin1 dot should use overridden radius 0.3 mm"
     );
 
@@ -1157,9 +1190,15 @@ fn pin1_dot_diameter_overrides_model_and_silk_while_zero_matches_default()
     let mut huge_params = base_params;
     huge_params.push(kv("pin1_dot_diameter", 4_000_000));
     let huge_gen = sdk::generate::<NoLead>(&request(Scope::Package, &huge_params))?;
-    let Some(v1::Model::PartFile { values: huge_vals, .. }) = &huge_gen.model else {
+    let Some(v1::Model::PartFile {
+        values: huge_vals, ..
+    }) = &huge_gen.model
+    else {
         return Err(Vec::new());
     };
-    assert_eq!(huge_vals.get("mark_radius"), Some(&ParamValue::Int(500_000)));
+    assert_eq!(
+        huge_vals.get("mark_radius"),
+        Some(&ParamValue::Int(500_000))
+    );
     Ok(())
 }

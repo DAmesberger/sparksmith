@@ -1789,8 +1789,7 @@ mod tests {
     #[test]
     fn bottom_viewed_from_top_with_rotation_offset_passes_readback() -> Result<()> {
         use sparksmith_core::fabrication::{
-            BottomRotation, Outputs, PlacementConvention, PlacementOrigin, RotationOffset,
-            assembly,
+            BottomRotation, Outputs, PlacementConvention, PlacementOrigin, RotationOffset, assembly,
         };
         let project = sparksmith_core::Engine::showcase()?.project().clone();
         let base_rows = assembly::rows(
@@ -3091,7 +3090,8 @@ mod tests {
             .err()
             .ok_or_else(|| Error::Invalid("expected ODB++ refusal in v0.3.5".into()))?;
             assert!(
-                err.to_string().contains("ODB++") && err.to_string().contains("temporarily disabled"),
+                err.to_string().contains("ODB++")
+                    && err.to_string().contains("temporarily disabled"),
                 "unexpected ODB++ error: {err}"
             );
             assert_nothing(dir.path(), "refused mixed-panel ODB++")?;

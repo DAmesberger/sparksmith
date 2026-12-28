@@ -573,7 +573,10 @@ mod tests {
         assert_eq!(by_idx["ok"], true, "sheet by index failed: {by_idx}");
         assert_eq!(by_idx["result"]["sheet_name"], "Power");
         assert_eq!(by_idx["result"]["sheet_index"], 2);
-        assert_eq!(by_idx["result"]["png_base64"], by_name["result"]["png_base64"]);
+        assert_eq!(
+            by_idx["result"]["png_base64"],
+            by_name["result"]["png_base64"]
+        );
 
         let bad = session.respond_with_window(
             Caller::Operator,

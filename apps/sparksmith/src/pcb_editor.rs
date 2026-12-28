@@ -3488,7 +3488,12 @@ impl PcbEditor {
             self.paint_tune_preview(&painter, view, project, engine.revision(), pointer);
         }
         if self.tool == Tool::PinSwap {
-            self.paint_pin_swap(&painter, view, project, pointer.filter(|_| response.hovered()));
+            self.paint_pin_swap(
+                &painter,
+                view,
+                project,
+                pointer.filter(|_| response.hovered()),
+            );
         }
         if self.tool == Tool::Via
             && let Some(at) = cursor
@@ -7557,10 +7562,8 @@ mod tests {
     fn pin_swap_mode_survives_background_fill_store() -> Result<(), Box<dyn std::error::Error>> {
         let showcase = Engine::showcase()?;
         let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
-        let opened = sparksmith_core::format::decode_tree(
-            &tree,
-            sparksmith_core::format::LoadMode::Full,
-        )?;
+        let opened =
+            sparksmith_core::format::decode_tree(&tree, sparksmith_core::format::LoadMode::Full)?;
         let mut engine = Engine::from_file(opened)?;
         let mut editor = PcbEditor::default();
         editor.sync(&engine);

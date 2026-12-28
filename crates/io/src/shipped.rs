@@ -283,7 +283,8 @@ static ROUTING_STRATEGY_CACHE: std::sync::Mutex<
 /// Returns `Ok(None)` cleanly when `dir/manifest.json` does not exist.
 pub fn load_routing_strategy_from_dir(
     dir: &Path,
-) -> sparksmith_core::Result<Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy>> {
+) -> sparksmith_core::Result<Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy>>
+{
     use sparksmith_core::layout::autoroute::strategy::{MAX_MODEL_FILE_BYTES, RoutingStrategy};
 
     let manifest_path = dir.join("manifest.json");
@@ -454,7 +455,10 @@ mod tests {
         };
 
         let temp = tempfile::tempdir()?;
-        assert!(matches!(load_routing_strategy_from_dir(temp.path()), Ok(None)));
+        assert!(matches!(
+            load_routing_strategy_from_dir(temp.path()),
+            Ok(None)
+        ));
 
         let policy = CostSchedulePolicy {
             version: 1,

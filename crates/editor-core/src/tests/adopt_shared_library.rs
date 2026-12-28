@@ -130,11 +130,9 @@ fn search_draft_names(engine: &Engine, query: &str) -> Result<Vec<String>> {
         filters: Vec::new(),
         natural_language: false,
     })? {
-        QueryResult::Search(report) => Ok(report
-            .results
-            .into_iter()
-            .map(|r| r.entry.name)
-            .collect()),
+        QueryResult::Search(report) => {
+            Ok(report.results.into_iter().map(|r| r.entry.name).collect())
+        }
         other => Err(crate::Error::Invalid(format!(
             "unexpected query result: {other:?}"
         ))),

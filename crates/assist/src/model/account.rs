@@ -799,7 +799,10 @@ mod tests {
 
         let empty_402 = explain_ai_error(402, Some(codes::AI_NO_CREDIT), "");
         let empty_msg = empty_402.unwrap_or_default();
-        assert!(empty_msg.contains("Not enough Sparksmith AI credit"), "got {empty_msg:?}");
+        assert!(
+            empty_msg.contains("Not enough Sparksmith AI credit"),
+            "got {empty_msg:?}"
+        );
         assert!(!empty_msg.contains("€0.00"), "got {empty_msg:?}");
     }
 

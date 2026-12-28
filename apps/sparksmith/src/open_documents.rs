@@ -264,7 +264,10 @@ mod tests {
         assert!(!arrive_url("https://example.com/w.sparksmith"));
         assert!(!arrive_url("file:///tmp/board.sparksmith"));
 
-        assert!(take().is_empty(), "deep links must not enter the file queue");
+        assert!(
+            take().is_empty(),
+            "deep links must not enter the file queue"
+        );
         assert_eq!(
             crate::app::deep_link::take(),
             vec![
@@ -283,10 +286,9 @@ mod tests {
             .join("..")
             .join("packaging")
             .join("linux");
-        let desktop = std::fs::read_to_string(root.join("io.sparksmith.app.desktop"))
-            .unwrap_or_default();
-        let install =
-            std::fs::read_to_string(root.join("install.sh")).unwrap_or_default();
+        let desktop =
+            std::fs::read_to_string(root.join("io.sparksmith.app.desktop")).unwrap_or_default();
+        let install = std::fs::read_to_string(root.join("install.sh")).unwrap_or_default();
 
         assert!(
             desktop.contains("Exec=sparksmith-desktop %u"),

@@ -297,13 +297,8 @@ fn detects_natural_language_continuation_intents_without_false_positives() {
 }
 
 enum ScriptedAction {
-    Apply {
-        operations: Value,
-    },
-    StepResult {
-        step: String,
-        result: Value,
-    },
+    Apply { operations: Value },
+    StepResult { step: String, result: Value },
 }
 
 /// Scripted backend that records the initial user prompt of each model step and

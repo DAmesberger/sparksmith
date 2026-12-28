@@ -755,9 +755,7 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
                 findings.push(finding(
                     "part_file.seating",
                     true,
-                    format!(
-                        "mid_mount_depth must be finite and within 0..=25 mm (got {d:.3} mm)"
-                    ),
+                    format!("mid_mount_depth must be finite and within 0..=25 mm (got {d:.3} mm)"),
                 ));
                 0.0
             } else {
@@ -794,8 +792,8 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
             format!("the part file has {count} bodies; at most {MAX_PART_BODIES}"),
         ));
     } else {
-        let (low, offenders) = seated_bottom_with_name(&bodies)
-            .unwrap_or_else(|| (bounds_mm[0][2], Vec::new()));
+        let (low, offenders) =
+            seated_bottom_with_name(&bodies).unwrap_or_else(|| (bounds_mm[0][2], Vec::new()));
         let expected_low = -mid_mount_depth;
         if (low - expected_low).abs() > SEATING_TOLERANCE_MM {
             let who = if offenders.is_empty() {

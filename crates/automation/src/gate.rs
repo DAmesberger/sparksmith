@@ -533,7 +533,11 @@ pub(crate) fn check_path_in_grant(
     grant: &Grant,
 ) -> std::result::Result<(), Box<Error>> {
     if !path.is_absolute() {
-        return Err(Box::new(outside(command, &path.display().to_string(), grant)));
+        return Err(Box::new(outside(
+            command,
+            &path.display().to_string(),
+            grant,
+        )));
     }
     let folders: Vec<PathBuf> = grant
         .folders
@@ -548,11 +552,16 @@ pub(crate) fn check_path_in_grant(
                 .any(|component| matches!(component, Component::ParentDir))
         }),
     };
-    let allowed = resolved.is_some_and(|real| folders.iter().any(|folder| real.starts_with(folder)));
+    let allowed =
+        resolved.is_some_and(|real| folders.iter().any(|folder| real.starts_with(folder)));
     if allowed {
         Ok(())
     } else {
-        Err(Box::new(outside(command, &path.display().to_string(), grant)))
+        Err(Box::new(outside(
+            command,
+            &path.display().to_string(),
+            grant,
+        )))
     }
 }
 

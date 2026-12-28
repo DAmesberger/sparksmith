@@ -839,12 +839,7 @@ mod tests {
             .collect();
 
         assert!(!routing.is_empty());
-        for code in routing
-            .iter()
-            .chain(&polish)
-            .chain(&tune)
-            .chain(&impact)
-        {
+        for code in routing.iter().chain(&polish).chain(&tune).chain(&impact) {
             assert!(
                 KNOWN_CODES.contains(&code.as_str()),
                 "gate code {} missing from KNOWN_CODES",
@@ -870,7 +865,10 @@ mod tests {
             FindingCode::BoardViaClass,
             FindingCode::BoardClassLayer,
         ] {
-            assert!(required.is_routing_gate(), "{required} must be routing gate");
+            assert!(
+                required.is_routing_gate(),
+                "{required} must be routing gate"
+            );
             assert!(required.is_polish_gate(), "{required} must be polish gate");
             assert!(required.is_tune_gate(), "{required} must be tune gate");
             assert!(

@@ -1308,9 +1308,7 @@ fn preset_geometry_overridden(
         }
         let geometric = matches!(
             param.ty,
-            v1::ParamType::Length { .. }
-                | v1::ParamType::Count { .. }
-                | v1::ParamType::Enum { .. }
+            v1::ParamType::Length { .. } | v1::ParamType::Count { .. } | v1::ParamType::Enum { .. }
         );
         if !geometric {
             return false;
@@ -1386,7 +1384,9 @@ fn effective_part_description(
                 | v1::PadShape::Oval { size } => {
                     Some(format!("{} × {} mm", fmt_mm(size[0]), fmt_mm(size[1])))
                 }
-                v1::PadShape::Circle { diameter_nm } => Some(format!("Ø {} mm", fmt_mm(*diameter_nm))),
+                v1::PadShape::Circle { diameter_nm } => {
+                    Some(format!("Ø {} mm", fmt_mm(*diameter_nm)))
+                }
                 v1::PadShape::Polygon { .. } | v1::PadShape::Outline { .. } => None,
             }
         });
@@ -1495,7 +1495,8 @@ mod tests {
         assert!(!got.contains("22.86") && !got.contains("6.35"), "{got}");
 
         // Without a preset, synthesise description from the generator's component headline.
-        let custom_qfn = sample_generation("QFN-56 7×7 0.4 EP 3.2", [7_000_000, 7_000_000, 900_000]);
+        let custom_qfn =
+            sample_generation("QFN-56 7×7 0.4 EP 3.2", [7_000_000, 7_000_000, 900_000]);
         let got_custom = effective_part_description(&desc, None, &wire, &custom_qfn);
         assert!(got_custom.contains("QFN-56"), "{got_custom}");
         assert!(got_custom.contains("7.0 × 7.0 × 0.9 mm"), "{got_custom}");

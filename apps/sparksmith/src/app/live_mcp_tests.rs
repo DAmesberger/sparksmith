@@ -862,7 +862,10 @@ fn live_mcp_refuses_mutations_for_coop_viewer_and_allows_reads() -> Fallible {
 
     // Mutating live MCP ops MUST be refused with `collab.read_only` and leave document untouched.
     let refused = h.call(live::CALL, h.add_via(revision))?;
-    assert_eq!(refused["ok"], false, "viewer edit must be refused: {refused}");
+    assert_eq!(
+        refused["ok"], false,
+        "viewer edit must be refused: {refused}"
+    );
     assert_eq!(
         code(&refused),
         "collab.read_only",
@@ -884,9 +887,7 @@ fn live_mcp_refuses_mutations_for_coop_viewer_and_allows_reads() -> Fallible {
 
 #[test]
 fn live_mcp_forwards_editor_mutations_through_coop_reconciler() -> Fallible {
-    use sparksmith_assist::collab_client::{
-        CollabIncomingOp, CollabSessionHandle, CollabWsFrame,
-    };
+    use sparksmith_assist::collab_client::{CollabIncomingOp, CollabSessionHandle, CollabWsFrame};
     use sparksmith_assist::project_sync::LocalSyncRecord;
     use sparksmith_core::collab::CollabRole;
     use sparksmith_hub_contract::ids::{BoardSlug as SyncBoardSlug, ContentHash as SyncHash};

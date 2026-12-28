@@ -239,8 +239,7 @@ pub fn compatible_swap_targets(
             }
             PinSwapScope::DeclaredGroup(_) => source_active.clone(),
         };
-        let crossing_delta =
-            outcome.crossings_after as i32 - outcome.crossings_before as i32;
+        let crossing_delta = outcome.crossings_after as i32 - outcome.crossings_before as i32;
         let hpwl_delta_mm = round3(outcome.hpwl_after_mm - outcome.hpwl_before_mm);
         out.push(PinSwapCandidate {
             target_terminal,
@@ -672,13 +671,8 @@ pub fn optimize_board_pin_swaps(
             let Some((best_req, best_outcome, next_proj, cr_delta, hpwl_delta)) = best else {
                 break;
             };
-            let summary = build_swap_summary(
-                project,
-                &next_proj,
-                &best_req,
-                cr_delta,
-                round3(hpwl_delta),
-            );
+            let summary =
+                build_swap_summary(project, &next_proj, &best_req, cr_delta, round3(hpwl_delta));
             let _ = best_outcome;
             *project = next_proj;
             out_requests.push(best_req);
@@ -946,22 +940,16 @@ fn validate_function_compatible_swap(
                 ))
             })?;
 
-            let matched = match_compatible_function(
-                comp,
-                src_fn,
-                dst,
-                dst_tf,
-                &unavailable,
-            )
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "pin_swap: terminal {} on {} does not support function ‘{}’ from {}",
-                    dst_term.name,
-                    inst.designator,
-                    src_fn.label,
-                    terminal_name(comp, src)
-                ))
-            })?;
+            let matched = match_compatible_function(comp, src_fn, dst, dst_tf, &unavailable)
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "pin_swap: terminal {} on {} does not support function ‘{}’ from {}",
+                        dst_term.name,
+                        inst.designator,
+                        src_fn.label,
+                        terminal_name(comp, src)
+                    ))
+                })?;
 
             next_functions.insert(dst, matched.id);
         }
@@ -1127,7 +1115,15 @@ fn is_protected_resource(res: &crate::functions::Resource) -> bool {
         let low = s.to_ascii_lowercase();
         matches!(
             low.as_str(),
-            "usb" | "usb2" | "usb_otg" | "clock" | "osc" | "xtal" | "reset" | "power" | "swd"
+            "usb"
+                | "usb2"
+                | "usb_otg"
+                | "clock"
+                | "osc"
+                | "xtal"
+                | "reset"
+                | "power"
+                | "swd"
                 | "jtag"
         )
     };
@@ -1184,10 +1180,10 @@ fn match_compatible_function<'a>(
     // Case 1: Source function takes a peripheral ResourceRole.
     if let Some(src_rr) = src_fn.resource_role {
         // 1a: Exact same peripheral & role (e.g. STM32 AF remap or ESP32 GPIO matrix).
-        if let Some(f) = avail.iter().find(|f| {
-            f.resource_role == Some(src_rr)
-                && electrical_compatible(src_fn, f)
-        }) {
+        if let Some(f) = avail
+            .iter()
+            .find(|f| f.resource_role == Some(src_rr) && electrical_compatible(src_fn, f))
+        {
             return Some(*f);
         }
 
@@ -1295,10 +1291,7 @@ fn electrical_compatible(src: &Function, dst: &Function) -> bool {
     }
 }
 
-fn same_resource_family(
-    a: &crate::functions::Resource,
-    b: &crate::functions::Resource,
-) -> bool {
+fn same_resource_family(a: &crate::functions::Resource, b: &crate::functions::Resource) -> bool {
     if let (Some(ia), Some(ib)) = (&a.interface, &b.interface) {
         return ia.eq_ignore_ascii_case(ib);
     }
@@ -1493,7 +1486,12 @@ fn backpropagate_schematic_geometry(
         };
 
         // Case 1: Net-label stub wire (`Terminal <-> degree-1 Label`).
-        let single_label_stub = match (from_swapped, to_swapped, wire_snapshot.from, wire_snapshot.to) {
+        let single_label_stub = match (
+            from_swapped,
+            to_swapped,
+            wire_snapshot.from,
+            wire_snapshot.to,
+        ) {
             (Some((old_t, new_t)), None, _, WireEnd::Label(lref))
                 if label_degree.get(&lref.label).copied().unwrap_or(0) == 1 =>
             {
@@ -1606,11 +1604,12 @@ fn backpropagate_schematic_geometry(
         };
 
         let same_sheet = ng.sheet == wire_snapshot.sheet;
-        let can_reanchor_cleanly = same_sheet
-            && can_route_orthogonally_clear(&ng, far_pt, stub_mm_default);
+        let can_reanchor_cleanly =
+            same_sheet && can_route_orthogonally_clear(&ng, far_pt, stub_mm_default);
 
         if can_reanchor_cleanly {
-            let dogleg = build_clean_orthogonal_corners(ng.end, ng.outward, far_pt, stub_mm_default)?;
+            let dogleg =
+                build_clean_orthogonal_corners(ng.end, ng.outward, far_pt, stub_mm_default)?;
             if let Some(w) = project.wires.iter_mut().find(|w| w.id == wid) {
                 let new_ep = WireEnd::Terminal(Endpoint {
                     instance,
@@ -1682,8 +1681,12 @@ fn backpropagate_schematic_geometry(
                 WireEnd::Terminal(far_ep) => {
                     // Place a clean stub label on `far_ep` and remove the old cross-body wire.
                     wires_to_remove.insert(wid);
-                    let far_geom =
-                        placed_pin_geom(project, far_ep.instance, far_ep.terminal, Some(wire_snapshot.sheet));
+                    let far_geom = placed_pin_geom(
+                        project,
+                        far_ep.instance,
+                        far_ep.terminal,
+                        Some(wire_snapshot.sheet),
+                    );
                     let (far_pos, far_dir) = far_geom
                         .map(|g| (g.end, g.outward))
                         .unwrap_or((far_pt, [1.0, 0.0]));
@@ -1792,7 +1795,10 @@ fn build_clean_orthogonal_corners(
         return Ok(Vec::new());
     }
     let mut pts = Vec::new();
-    let elbow = [start[0] + outward[0] * stub_mm, start[1] + outward[1] * stub_mm];
+    let elbow = [
+        start[0] + outward[0] * stub_mm,
+        start[1] + outward[1] * stub_mm,
+    ];
     let mid = if outward[0].abs() > 0.5 {
         [elbow[0], end[1]]
     } else {
@@ -1881,4 +1887,3 @@ fn segs_cross_strict(a: Point, b: Point, c: Point, d: Point) -> bool {
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
-

@@ -545,8 +545,18 @@ fn c4_retention_features_below_seating_plane_pass_while_unseated_bodies_fail() -
     // locating peg to z = -1.5 mm, mounting boss to z = -2.0 mm, and alignment post / pin_loc.
     let tcrt = named_part(&[
         ("body", [-5.1, -2.9, 0.0], [10.2, 5.8, 7.0], "epoxy-mould"),
-        ("clip_left", [-0.5, -2.2, -3.0], [1.0, 0.8, 3.5], "epoxy-mould"),
-        ("clip_right", [-0.5, 1.4, -3.0], [1.0, 0.8, 3.5], "epoxy-mould"),
+        (
+            "clip_left",
+            [-0.5, -2.2, -3.0],
+            [1.0, 0.8, 3.5],
+            "epoxy-mould",
+        ),
+        (
+            "clip_right",
+            [-0.5, 1.4, -3.0],
+            [1.0, 0.8, 3.5],
+            "epoxy-mould",
+        ),
         ("locating_peg", [-4.9, -2.7, -1.5], [0.9, 0.9, 2.0], "pa9t"),
         ("mounting_boss", [3.0, -0.5, -2.0], [1.0, 1.0, 2.5], "pa9t"),
         ("alignment_post", [-3.0, 1.0, -1.2], [0.8, 0.8, 1.5], "pa9t"),
@@ -600,7 +610,8 @@ fn c4_retention_features_below_seating_plane_pass_while_unseated_bodies_fail() -
 #[ignore]
 fn generate_gull_wing_ep_part_files() -> Fallible {
     crate::ensure_engine_commands();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generators/gull-wing/parts");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generators/gull-wing/parts");
     for (base, out_name) in [
         ("gull-wing-two-sided", "gull-wing-two-sided-ep"),
         ("gull-wing-two-sided-bevel", "gull-wing-two-sided-bevel-ep"),
@@ -665,7 +676,11 @@ fn generate_gull_wing_ep_part_files() -> Fallible {
             .find(|b| b.name == "exposed pad")
             .ok_or("missing exposed pad body")?;
         assert_eq!(ep.material, Some(MaterialId::TinBright));
-        assert!(ep.bounds_mm[0][2].abs() <= 1e-6, "EP must sit on z = 0: {:?}", ep.bounds_mm);
+        assert!(
+            ep.bounds_mm[0][2].abs() <= 1e-6,
+            "EP must sit on z = 0: {:?}",
+            ep.bounds_mm
+        );
         if out_name == "gull-wing-two-sided-ep" {
             let mut drv = PartValues::new();
             for (k, nm) in [
@@ -716,8 +731,8 @@ fn generate_gull_wing_ep_part_files() -> Fallible {
 /// DRV8874PWPR dimensions, with the underside metal plate on z = 0 bound to terminal 17.
 #[test]
 fn c1_gull_wing_ep_part_files_evaluate_cleanly_at_defaults_and_drv8874pwpr() -> Fallible {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../generators/gull-wing/parts");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generators/gull-wing/parts");
     for stem in [
         "gull-wing-two-sided-ep",
         "gull-wing-two-sided-bevel-ep",
@@ -778,9 +793,20 @@ fn c1_gull_wing_ep_part_files_evaluate_cleanly_at_defaults_and_drv8874pwpr() -> 
 }
 
 #[test]
-fn bushing_and_stake_retention_bodies_pass_seating_while_sunken_housing_names_offender() -> Fallible {
-    for kw in ["bushing", "bushing_1", "bushings", "stake", "shell_stake_1", "stakes"] {
-        assert!(is_retention_feature_name(kw), "expected retention keyword: {kw}");
+fn bushing_and_stake_retention_bodies_pass_seating_while_sunken_housing_names_offender() -> Fallible
+{
+    for kw in [
+        "bushing",
+        "bushing_1",
+        "bushings",
+        "stake",
+        "shell_stake_1",
+        "stakes",
+    ] {
+        assert!(
+            is_retention_feature_name(kw),
+            "expected retention keyword: {kw}"
+        );
     }
     assert!(!is_retention_feature_name("housing"));
 

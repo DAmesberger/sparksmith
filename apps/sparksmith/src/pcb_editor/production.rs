@@ -2855,9 +2855,7 @@ impl OrderPcbDialog {
                             .violations
                             .first()
                             .map(|v| v.message.clone())
-                            .unwrap_or_else(|| {
-                                format!("Board is not compatible with {}", cfg.name)
-                            })
+                            .unwrap_or_else(|| format!("Board is not compatible with {}", cfg.name))
                     })?;
                     let package =
                         build_verified_fab_zip_from_snapshot(snapshot, cfg.id, &board_name)

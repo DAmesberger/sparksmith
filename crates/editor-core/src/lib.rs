@@ -115,7 +115,9 @@ impl layout::autoroute::AutoroutePlan {
     ) -> (Vec<Operation>, layout::autoroute::AutorouteReport) {
         let mut ops: Vec<Operation> = Vec::new();
         for request in self.pin_swaps {
-            ops.push(Operation::Layout(layout::LayoutCommand::PinSwap { request }));
+            ops.push(Operation::Layout(layout::LayoutCommand::PinSwap {
+                request,
+            }));
         }
         if !self.removed_vias.vias.is_empty() || !self.removed_vias.tracks.is_empty() {
             ops.push(Operation::Layout(layout::LayoutCommand::DeleteObjects {
@@ -2270,7 +2272,10 @@ impl Engine {
         // geometry its references own.
         let assembly_command = matches!(operation, Operation::Assembly(_));
         let sheet_move = matches!(&operation, Operation::Schematic(c) if c.is_move());
-        let pin_swap = matches!(&operation, Operation::Layout(layout::LayoutCommand::PinSwap { .. }));
+        let pin_swap = matches!(
+            &operation,
+            Operation::Layout(layout::LayoutCommand::PinSwap { .. })
+        );
         let preserve_copper = matches!(operation, Operation::Board(_) | Operation::Dimension(_));
         // Recording a publish is no undo step, like a save: the files it
         // records stay written (docs/architecture/board-interface.md).

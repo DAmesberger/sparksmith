@@ -1189,7 +1189,10 @@ fn draft_part_id(
     };
     let exact_part = |existing: &library::PartDefinition| {
         existing.component.id == component
-            && existing.manufacturer.trim().eq_ignore_ascii_case(manufacturer)
+            && existing
+                .manufacturer
+                .trim()
+                .eq_ignore_ascii_case(manufacturer)
             && existing.mpn.trim().eq_ignore_ascii_case(mpn)
     };
     let compatible_part = |existing: &library::PartDefinition| {
@@ -1266,7 +1269,14 @@ fn draft_part_id(
     library::check_bounds(&meta, &definition)?;
     if let Some((id, _, _)) = existing_draft {
         let drafts = Arc::make_mut(&mut document.drafts);
-        drafts::edit(drafts, vec![DraftEdit { id, meta, definition }])?;
+        drafts::edit(
+            drafts,
+            vec![DraftEdit {
+                id,
+                meta,
+                definition,
+            }],
+        )?;
         return Ok(id);
     }
     if let Some((id, base, _, _)) = existing_published {
@@ -1861,8 +1871,7 @@ pub(crate) fn compact_with_siblings(
     );
     for (sibling_id, mut sibling) in sibling_boards {
         sibling.library = candidate.library.clone();
-        sibling.next_definition_id =
-            sibling.next_definition_id.max(candidate.next_definition_id);
+        sibling.next_definition_id = sibling.next_definition_id.max(candidate.next_definition_id);
         crate::validate::document(&sibling, &document.drafts).map_err(|e| {
             Error::Invalid(format!(
                 "library.compact refused on multi-board project: sibling board '{sibling_id}' failed validation after compact: {e}"
@@ -1885,7 +1894,10 @@ mod manufacturer_tests {
             "Espressif"
         ));
         assert!(manufacturers_compatible("Diodes Incorporated", "Diodes"));
-        assert!(manufacturers_compatible("Diodes Inc.", "Diodes Incorporated"));
+        assert!(manufacturers_compatible(
+            "Diodes Inc.",
+            "Diodes Incorporated"
+        ));
         assert!(manufacturers_compatible("Winbond Electronics", "Winbond"));
         assert!(manufacturers_compatible(
             "Microchip Technology Inc.",
@@ -1895,10 +1907,7 @@ mod manufacturer_tests {
             "Texas Instruments",
             "Texas Instruments Incorporated"
         ));
-        assert!(manufacturers_compatible(
-            "Raspberry Pi Ltd",
-            "Raspberry Pi"
-        ));
+        assert!(manufacturers_compatible("Raspberry Pi Ltd", "Raspberry Pi"));
         assert!(manufacturers_compatible("Systems Inc.", "Systems"));
     }
 
@@ -1928,7 +1937,10 @@ mod compact_tests {
     use crate::{Engine, Operation};
     use std::collections::BTreeMap;
 
-    fn add_unused_quantity_kind(engine: &mut Engine, name: &str) -> Result<crate::ids::DefinitionId> {
+    fn add_unused_quantity_kind(
+        engine: &mut Engine,
+        name: &str,
+    ) -> Result<crate::ids::DefinitionId> {
         let draft_ids: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
         for id in draft_ids {
             engine.apply(
@@ -2053,12 +2065,12 @@ mod compact_tests {
     #[test]
     fn library_compact_multiboard_prunes_unused_and_preserves_sibling_only_definitions()
     -> Result<()> {
+        use crate::NewBoard;
         use crate::format::{
             EditorFile, FILE_VERSION, LoadMode, MultiBoardFile, decode_multi_board_tree,
             encode_tree,
         };
         use crate::model::Project;
-        use crate::NewBoard;
         use std::collections::BTreeSet;
 
         // Board B (`sensor`) holds demo instances; also publish one truly unused definition.

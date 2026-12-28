@@ -604,7 +604,8 @@ impl App {
             return;
         };
         let Some(org_slug) = OrgSlug::parse(&org_slug_raw) else {
-            self.team_files.state.error = Some(format!("Invalid organization slug: {org_slug_raw}"));
+            self.team_files.state.error =
+                Some(format!("Invalid organization slug: {org_slug_raw}"));
             return;
         };
         let registry_url = self.sources.registry_setting().url;
@@ -618,13 +619,11 @@ impl App {
             let outcome = OrgFilesClient::from_keychain(&registry_url)
                 .and_then(|client| match TeamFilesCache::default_cache() {
                     Some(cache) => cache.sync_manifest(&client, &org_slug),
-                    None => client
-                        .list_files(&org_slug, None)?
-                        .ok_or_else(|| {
-                            sparksmith_assist::hub_review::HubError::Http(
-                                "unexpected 304 without cached manifest".into(),
-                            )
-                        }),
+                    None => client.list_files(&org_slug, None)?.ok_or_else(|| {
+                        sparksmith_assist::hub_review::HubError::Http(
+                            "unexpected 304 without cached manifest".into(),
+                        )
+                    }),
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(TeamFilesJobDone::Synced(outcome));
@@ -650,7 +649,8 @@ impl App {
             return;
         };
         let Some(org_slug) = OrgSlug::parse(&org_slug_raw) else {
-            self.team_files.state.error = Some(format!("Invalid organization slug: {org_slug_raw}"));
+            self.team_files.state.error =
+                Some(format!("Invalid organization slug: {org_slug_raw}"));
             return;
         };
         let Some(local_path) = self.team_files.state.staged_local_path.clone() else {
@@ -816,7 +816,12 @@ impl App {
         });
     }
 
-    fn start_team_files_delete(&mut self, ctx: &egui::Context, path_raw: String, expected_rev: u32) {
+    fn start_team_files_delete(
+        &mut self,
+        ctx: &egui::Context,
+        path_raw: String,
+        expected_rev: u32,
+    ) {
         let Some(org_slug_raw) = self.team_files.state.org_slug.clone() else {
             return;
         };
@@ -884,8 +889,8 @@ impl App {
             let result = TeamFilesCache::default_cache()
                 .ok_or_else(|| "Could not determine local cache directory.".to_owned())
                 .and_then(|cache| {
-                    let client = OrgFilesClient::from_keychain(&registry_url)
-                        .map_err(|e| e.to_string())?;
+                    let client =
+                        OrgFilesClient::from_keychain(&registry_url).map_err(|e| e.to_string())?;
                     cache
                         .materialize_file(&client, &org_slug, &entry)
                         .map_err(|e| e.to_string())
@@ -935,10 +940,7 @@ impl App {
                         self.team_files.state.staged_local_path = None;
                         self.team_files.state.staged_file_size = None;
                         self.team_files.state.upload_message.clear();
-                        let note = format!(
-                            "Uploaded {} (r{}).",
-                            entry.path, entry.latest_rev
-                        );
+                        let note = format!("Uploaded {} (r{}).", entry.path, entry.latest_rev);
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);
@@ -966,8 +968,7 @@ impl App {
                         self.team_files.state.manifest = Some(manifest);
                         self.team_files.state.history_path = Some(path);
                         self.team_files.state.history = Some(history);
-                        let note =
-                            format!("Reverted {} to new r{}.", entry.path, entry.latest_rev);
+                        let note = format!("Reverted {} to new r{}.", entry.path, entry.latest_rev);
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);

@@ -35,8 +35,8 @@ use sparksmith_assembly::{
     NetBridgePurpose, NetDomain, PinMapMode, PortRef, PreparedSolidMesh, ResolvedAssembly,
     ResolvedFfc, ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec,
     UnifiedAssemblyBom, apply_command, bom, build_unified_bom_with_resolved,
-    check_placed_port_compatibility, classify_net_name,
-    collect_assembly_mesh_parts, derive_mating_plug_envelope, is_external_mating_port,
+    check_placed_port_compatibility, classify_net_name, collect_assembly_mesh_parts,
+    derive_mating_plug_envelope, is_external_mating_port,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -1659,7 +1659,8 @@ impl AssemblyInspectorState {
                 substrate: BoardSubstrate::Rigid,
                 bend_angle_overrides_mdeg: BTreeMap::new(),
             };
-            let cmd_result = apply_command(&loaded.spec, AssemblyCommand::AddBoard { entry }, None)?;
+            let cmd_result =
+                apply_command(&loaded.spec, AssemblyCommand::AddBoard { entry }, None)?;
             let mut candidate_projects = loaded.projects.clone();
             candidate_projects.insert(id.clone(), editor_file.project.clone());
             let base_dir = loaded
@@ -1733,7 +1734,12 @@ impl AssemblyInspectorState {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf);
-            (loaded.spec.clone(), cmd_result, candidate_projects, base_dir)
+            (
+                loaded.spec.clone(),
+                cmd_result,
+                candidate_projects,
+                base_dir,
+            )
         };
         let (resolved, report, unified_bom) = self.solve_spec_with_projects(
             &cmd_result.spec,
@@ -2081,9 +2087,10 @@ impl AssemblyInspectorState {
         };
 
         let next_id = |prefix: &str| {
-            self.loaded
-                .as_ref()
-                .map_or_else(|| format!("{prefix}1"), |l| l.spec.next_connection_id(prefix))
+            self.loaded.as_ref().map_or_else(
+                || format!("{prefix}1"),
+                |l| l.spec.next_connection_id(prefix),
+            )
         };
 
         let conn = match iface_a {
@@ -9858,7 +9865,12 @@ mod tests {
                 .contains("incompatible mate ports")
         );
         assert_eq!(state.undo_stack.len(), undo_before);
-        assert!(state.loaded.as_ref().is_some_and(|l| l.spec.mates.is_empty()));
+        assert!(
+            state
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.spec.mates.is_empty())
+        );
         Ok(())
     }
 }

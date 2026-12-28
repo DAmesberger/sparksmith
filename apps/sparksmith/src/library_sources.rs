@@ -3000,14 +3000,20 @@ mod tests {
             config: dir.path().join("config"),
             cache: dir.path().join("cache"),
         };
-        let local_dir = dir.path().join("data").join(settings::DEFAULT_LOCAL_LIBRARY_DIR);
+        let local_dir = dir
+            .path()
+            .join("data")
+            .join(settings::DEFAULT_LOCAL_LIBRARY_DIR);
 
         let mut sources = LibrarySources::new(Some(dirs.clone()));
         sources.ensure_default_local_library_at(local_dir.clone());
         sources.wait()?;
 
         assert_eq!(sources.sources().len(), 1);
-        assert_eq!(sources.sources()[0].name, settings::DEFAULT_LOCAL_LIBRARY_NAME);
+        assert_eq!(
+            sources.sources()[0].name,
+            settings::DEFAULT_LOCAL_LIBRARY_NAME
+        );
         assert!(sources.sources()[0].setting.writable);
         assert!(sources.sources()[0].ready());
         assert!(local_dir.join(folder::MANIFEST_FILE).is_file());

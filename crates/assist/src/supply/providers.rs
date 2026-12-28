@@ -1375,7 +1375,10 @@ mod security_tests {
         assert_eq!(parse_price_to_micros("0.10"), Some(100_000));
         assert_eq!(parse_price_to_micros("$0.0045"), Some(4_500));
         assert_eq!(parse_price_to_micros("1,234.56"), Some(1_234_560_000));
-        assert_eq!(parse_price_to_micros("$1,234,567.89"), Some(1_234_567_890_000));
+        assert_eq!(
+            parse_price_to_micros("$1,234,567.89"),
+            Some(1_234_567_890_000)
+        );
         assert_eq!(parse_price_to_micros("€1,234.5678"), Some(1_234_567_800));
         assert_eq!(parse_price_to_micros(".50"), Some(500_000));
         assert_eq!(parse_price_to_micros("$.50"), Some(500_000));
@@ -1386,9 +1389,15 @@ mod security_tests {
         assert_eq!(parse_price_to_micros("0,0045 €"), Some(4_500));
         assert_eq!(parse_price_to_micros("0,125 €"), Some(125_000));
         assert_eq!(parse_price_to_micros("1.234,50 €"), Some(1_234_500_000));
-        assert_eq!(parse_price_to_micros("1.234.567,89 €"), Some(1_234_567_890_000));
+        assert_eq!(
+            parse_price_to_micros("1.234.567,89 €"),
+            Some(1_234_567_890_000)
+        );
         assert_eq!(parse_price_to_micros("1 234,50 €"), Some(1_234_500_000));
-        assert_eq!(parse_price_to_micros("1\u{00A0}234,50 €"), Some(1_234_500_000));
+        assert_eq!(
+            parse_price_to_micros("1\u{00A0}234,50 €"),
+            Some(1_234_500_000)
+        );
         assert_eq!(parse_price_to_micros(",45 €"), Some(450_000));
         assert_eq!(parse_price_to_micros("kr. 6,85"), Some(6_850_000));
         assert_eq!(parse_price_to_micros("1'234.50 CHF"), Some(1_234_500_000));

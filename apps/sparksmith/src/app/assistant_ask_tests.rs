@@ -401,7 +401,10 @@ fn rich_part_ask() -> ModelReply {
 fn rich_part_selection_card_inline_shows_badges_and_submits_choice() -> Fallible {
     let (mut ax, sent) = chat(
         LARGE,
-        vec![rich_part_ask(), text("Using AP63203WU-7 and STM32G431CBU6.")],
+        vec![
+            rich_part_ask(),
+            text("Using AP63203WU-7 and STM32G431CBU6."),
+        ],
     )?;
     send(&mut ax, "Build a compact 5V-to-3.3V USB-C sensor board");
     ax.until("the rich part card", asking)?;
@@ -438,7 +441,10 @@ fn rich_part_selection_card_inline_shows_badges_and_submits_choice() -> Fallible
 fn expanding_part_selection_card_opens_window_and_submits_cleanly() -> Fallible {
     let (mut ax, sent) = chat(
         LARGE,
-        vec![rich_part_ask(), text("Using AP63203WU-7 and ESP32-S3-WROOM-1.")],
+        vec![
+            rich_part_ask(),
+            text("Using AP63203WU-7 and ESP32-S3-WROOM-1."),
+        ],
     )?;
     send(&mut ax, "Build a compact 5V-to-3.3V USB-C sensor board");
     ax.until("the rich part card", asking)?;

@@ -499,8 +499,7 @@ pub(crate) fn split_range_bounds(text: &str) -> Option<(&str, &str)> {
     }
     for sep in [" - ", " \u{2212} "] {
         if let Some((a, b)) = trimmed.split_once(sep) {
-            return (!a.trim().is_empty() && !b.trim().is_empty())
-                .then_some((a.trim(), b.trim()));
+            return (!a.trim().is_empty() && !b.trim().is_empty()).then_some((a.trim(), b.trim()));
         }
     }
     // Unspaced hyphen after at least one digit (and not an exponent sign like 1e-3):

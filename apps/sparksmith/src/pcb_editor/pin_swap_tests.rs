@@ -9,8 +9,8 @@ use sparksmith_core::ids::{
 };
 use sparksmith_core::library::graphics::{self, Rotation};
 use sparksmith_core::library::{
-    BindingDefinition, ComponentDefinition, DefinitionMeta, FootprintDefinition, MaskRule, Pad,
-    PadKind, PadShape, PadSide, PackageDefinition, PackageTerminal, PasteRule, Published,
+    BindingDefinition, ComponentDefinition, DefinitionMeta, FootprintDefinition, MaskRule,
+    PackageDefinition, PackageTerminal, Pad, PadKind, PadShape, PadSide, PasteRule, Published,
     SymbolDefinition, Terminal, TerminalClass, TerminalMap, Unit,
 };
 use sparksmith_core::model::{
@@ -553,7 +553,10 @@ fn interactive_pin_swap_highlights_candidates_applies_and_undoes() -> TestResult
     engine.apply(rev, op)?;
     let (cr_after, _) =
         sparksmith_core::layout::pin_swap::measure_instance_airwire_metrics(engine.project(), u1);
-    assert_eq!(cr_after, 0, "interactive pin swap must untangle the crossing");
+    assert_eq!(
+        cr_after, 0,
+        "interactive pin swap must untangle the crossing"
+    );
     assert!(
         sparksmith_core::erc::checks(engine.project()).is_empty(),
         "live schematic backpropagation must preserve 0 ERC"
@@ -625,7 +628,11 @@ fn pin_swap_shift_s_picker_mode_and_card_hint_copy() -> TestResult {
     let io1_center = editor
         .board_pads
         .iter()
-        .find(|bp| bp.placed.terminal.is_some_and(|ep| ep.terminal == TerminalId(1)))
+        .find(|bp| {
+            bp.placed
+                .terminal
+                .is_some_and(|ep| ep.terminal == TerminalId(1))
+        })
         .ok_or("expected U1:IO1 pad")?
         .placed
         .center();
@@ -651,7 +658,9 @@ fn pin_swap_shift_s_picker_mode_and_card_hint_copy() -> TestResult {
         "expected pin-swap card hint to say 'choose a target above', got: {painted_texts:?}"
     );
     assert!(
-        !painted_texts.iter().any(|t| t.contains("choose a target below")),
+        !painted_texts
+            .iter()
+            .any(|t| t.contains("choose a target below")),
         "pin-swap card hint must not say 'choose a target below'"
     );
 

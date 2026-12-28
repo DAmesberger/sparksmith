@@ -676,7 +676,10 @@ fn auto_generated_assembly_ids_never_overwrite_existing_items_after_deletion() -
         }),
     );
     assert!(!failed, "auto-id assembly.mate failed: {m_auto}");
-    assert_eq!(m_auto["mate_count"], 2, "must not overwrite mate_2: {m_auto}");
+    assert_eq!(
+        m_auto["mate_count"], 2,
+        "must not overwrite mate_2: {m_auto}"
+    );
     assert_eq!(m_auto["mate"]["id"], "mate_1");
 
     let (failed, c_auto) = tools.call(
@@ -878,7 +881,10 @@ fn assembly_external_board_ref_enforces_folder_grant() -> Fallible {
             }),
         );
         assert!(!failed, "project.open failed: {opened}");
-        let project = opened["project"].as_str().ok_or("project handle")?.to_owned();
+        let project = opened["project"]
+            .as_str()
+            .ok_or("project handle")?
+            .to_owned();
         let (ports_failed, ports_reply) = tools.call(
             QUERY,
             json!({"project": project, "name": "assembly.ports", "params": {}}),
@@ -891,7 +897,10 @@ fn assembly_external_board_ref_enforces_folder_grant() -> Fallible {
     };
 
     // 1. Absolute path outside grant must be refused with gate.path_outside.
-    let abs_host = write_host("abs-escape.sparksmith", outside_board_path.display().to_string())?;
+    let abs_host = write_host(
+        "abs-escape.sparksmith",
+        outside_board_path.display().to_string(),
+    )?;
     let (pf, pr, cf, cr) = open_and_query(&abs_host)?;
     assert!(pf, "absolute external board outside grant must fail: {pr}");
     assert_eq!(pr["code"], "gate.path_outside", "{pr}");
@@ -926,7 +935,10 @@ fn assembly_external_board_ref_enforces_folder_grant() -> Fallible {
     let ok_host = write_host("in-root.sparksmith", "child-board.sparksmith".into())?;
     let (pf, pr, cf, cr) = open_and_query(&ok_host)?;
     assert!(!pf, "in-root granted external board must succeed: {pr}");
-    assert!(!cf, "assembly.check in-root granted external board must succeed: {cr}");
+    assert!(
+        !cf,
+        "assembly.check in-root granted external board must succeed: {cr}"
+    );
     let ports = pr["ports"].as_array().ok_or("ports array")?;
     assert!(
         ports.iter().any(|p| p["board"] == "ext"),
@@ -948,6 +960,9 @@ fn assembly_external_board_ref_enforces_folder_grant() -> Fallible {
         crate::gate::Caller::Operator,
         json!({"command": "assembly.ports", "params": {}}),
     );
-    assert_eq!(op_ports["ok"], true, "operator assembly.ports failed: {op_ports}");
+    assert_eq!(
+        op_ports["ok"], true,
+        "operator assembly.ports failed: {op_ports}"
+    );
     Ok(())
 }

@@ -554,13 +554,15 @@ fn keep_multi_board_copy(
                 path: copy.path.clone(),
                 identity,
             }),
-        None => container::stage_multi_board(&in_use.path, multi, None).and_then(|mut temporary| {
-            let identity = identity_of(temporary.as_file_mut())?;
-            Ok(UnsavedCopy {
-                path: beside(temporary.into_temp_path(), &in_use.path, "unsaved")?,
-                identity,
+        None => {
+            container::stage_multi_board(&in_use.path, multi, None).and_then(|mut temporary| {
+                let identity = identity_of(temporary.as_file_mut())?;
+                Ok(UnsavedCopy {
+                    path: beside(temporary.into_temp_path(), &in_use.path, "unsaved")?,
+                    identity,
+                })
             })
-        }),
+        }
     };
     match written {
         Ok(copy) => in_use.copy = Some(copy),

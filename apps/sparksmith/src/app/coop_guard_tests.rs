@@ -81,14 +81,13 @@ fn coop_room_refuses_catalog_place_project_without_mutating_engine() -> Fallible
 
     let rev_before = ax.app.engine.revision();
     let instances_before = ax.app.engine.project().instances.len();
-    ax.app
-        .catalog_action(browser_catalog::Action::Place(
-            browser_catalog::Item::Project {
-                lineage,
-                component: Some(comp_ref),
-                key,
-            },
-        ));
+    ax.app.catalog_action(browser_catalog::Action::Place(
+        browser_catalog::Item::Project {
+            lineage,
+            component: Some(comp_ref),
+            key,
+        },
+    ));
     assert_eq!(
         ax.app.engine.revision(),
         rev_before,
@@ -190,10 +189,7 @@ fn coop_room_routes_floorplan_batch_and_reference_block_through_reconciler() -> 
     assert!(
         matches!(
             ax.app.project_sync.coop.status,
-            LiveSessionStatus::Connected {
-                pending_ops: 1,
-                ..
-            }
+            LiveSessionStatus::Connected { pending_ops: 1, .. }
         ),
         "expected 1 pending Co-op op after floorplan batch, got {:?}",
         ax.app.project_sync.coop.status
@@ -233,10 +229,7 @@ fn coop_room_routes_floorplan_batch_and_reference_block_through_reconciler() -> 
     assert!(
         matches!(
             ax.app.project_sync.coop.status,
-            LiveSessionStatus::Connected {
-                pending_ops: 2,
-                ..
-            }
+            LiveSessionStatus::Connected { pending_ops: 2, .. }
         ),
         "expected 2 pending Co-op ops after InstantiateSnapshot, got {:?}",
         ax.app.project_sync.coop.status

@@ -118,10 +118,7 @@ impl Candidate {
         let mut has_pth = false;
         for (idx, pad) in self.shape.pads.iter().enumerate() {
             let is_electrical = if has_declared_terminals {
-                self.shape
-                    .terminals
-                    .get(idx)
-                    .is_some_and(|t| !t.is_empty())
+                self.shape.terminals.get(idx).is_some_and(|t| !t.is_empty())
             } else {
                 !matches!(pad.kind, PadKind::NonPlatedHole | PadKind::Fiducial)
             };
@@ -961,10 +958,7 @@ impl Presets {
                     Some(actual) => {
                         format!("{} preset, not {}", actual.label(), asked_mount.label())
                     }
-                    None => format!(
-                        "preset has no electrical pads, not {}",
-                        asked_mount.label()
-                    ),
+                    None => format!("preset has no electrical pads, not {}", asked_mount.label()),
                 };
                 why.push(explanation);
             }
@@ -2951,10 +2945,7 @@ mod code_name_tests {
         );
 
         // Mechanical-only / fiducial-only yields None.
-        let fid_only = make_candidate(
-            vec![make_pad(1, PadKind::Fiducial, None, None)],
-            Vec::new(),
-        );
+        let fid_only = make_candidate(vec![make_pad(1, PadKind::Fiducial, None, None)], Vec::new());
         assert_eq!(fid_only.mounting_style(), None);
         Ok(())
     }

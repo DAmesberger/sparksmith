@@ -410,10 +410,7 @@ pub fn already_in_library(
     {
         let gen_id = gen_part.from.generator.as_str();
         let has_recipe_candidate = catalog.entries.iter().any(|e| {
-            e.generated
-                .as_ref()
-                .is_some_and(|g| g.generator == gen_id)
-                || e.recipe.is_some()
+            e.generated.as_ref().is_some_and(|g| g.generator == gen_id) || e.recipe.is_some()
         });
         if has_recipe_candidate && let Ok(records) = library_folder::read_records(folder) {
             let target_kind = if root.kind == DefinitionKind::Part {
@@ -561,7 +558,8 @@ impl Session {
     /// Trigger best-effort auto-promotion for any published custom/device-specific
     /// Parts or Components produced by `outcome`.
     pub(super) fn auto_promote_from_outcome(&mut self, outcome: &Outcome) {
-        if !self.sources.auto_save_designed_parts() || self.sources.default_local_library().is_none()
+        if !self.sources.auto_save_designed_parts()
+            || self.sources.default_local_library().is_none()
         {
             return;
         }

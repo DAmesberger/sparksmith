@@ -1929,10 +1929,14 @@ fn shipped_prompts_and_subagent_guidance_resolve_against_live_catalog() -> Falli
         .collect();
 
     // Negative self-check: prove the gate catches the exact AUT-09 drift patterns.
-    let drift_sample = "Use `act library.place_from_folder` or `rules.edit` or `schematic.place_symbol`.";
-    let drift_hits = check_prompt_catalog_references("negative-check", drift_sample, &known_domains);
+    let drift_sample =
+        "Use `act library.place_from_folder` or `rules.edit` or `schematic.place_symbol`.";
+    let drift_hits =
+        check_prompt_catalog_references("negative-check", drift_sample, &known_domains);
     assert!(
-        drift_hits.iter().any(|e| e.contains("act library.place_from_folder")),
+        drift_hits
+            .iter()
+            .any(|e| e.contains("act library.place_from_folder")),
         "gate must catch wrong MCP verb: {drift_hits:?}"
     );
     assert!(
@@ -1940,7 +1944,9 @@ fn shipped_prompts_and_subagent_guidance_resolve_against_live_catalog() -> Falli
         "gate must catch non-existent rules.edit: {drift_hits:?}"
     );
     assert!(
-        drift_hits.iter().any(|e| e.contains("schematic.place_symbol")),
+        drift_hits
+            .iter()
+            .any(|e| e.contains("schematic.place_symbol")),
         "gate must catch non-existent schematic.place_symbol: {drift_hits:?}"
     );
 
@@ -1951,7 +1957,11 @@ fn shipped_prompts_and_subagent_guidance_resolve_against_live_catalog() -> Falli
     let assist_dir = shipped.shelf(sparksmith_io::shipped::Shelf::Assist);
     let mut md_files = Vec::new();
     collect_markdown_files(&assist_dir, &mut md_files)?;
-    assert!(!md_files.is_empty(), "expected shipped markdown files in {}", assist_dir.display());
+    assert!(
+        !md_files.is_empty(),
+        "expected shipped markdown files in {}",
+        assist_dir.display()
+    );
     for path in md_files {
         let text = std::fs::read_to_string(&path)?;
         let label = path
@@ -1959,7 +1969,11 @@ fn shipped_prompts_and_subagent_guidance_resolve_against_live_catalog() -> Falli
             .unwrap_or(&path)
             .display()
             .to_string();
-        errors.extend(check_prompt_catalog_references(&label, &text, &known_domains));
+        errors.extend(check_prompt_catalog_references(
+            &label,
+            &text,
+            &known_domains,
+        ));
     }
 
     // Check shipped Rust subagent system & per-role user prompt strings.

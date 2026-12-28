@@ -15,9 +15,7 @@ use crate::limits::{
     MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
 use crate::org::OrgSlug;
-use crate::org_files::{
-    OrgFileDeleteQuery, OrgFileDownloadQuery, OrgFilePath, OrgFileUploadQuery,
-};
+use crate::org_files::{OrgFileDeleteQuery, OrgFileDownloadQuery, OrgFilePath, OrgFileUploadQuery};
 use crate::project::{
     BoardDiffQuery, BomFormat, ProjectBomQuery, ProjectRef, ProjectSort, PublicProjectsQuery,
     ShareFile,

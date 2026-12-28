@@ -563,11 +563,7 @@ fn a_boot_table_gives_levels_and_a_dont_care_and_adds_no_function() -> Fallible 
             .decisions()
             .iter()
             .filter(|d| d.id.starts_with("rules/"))
-            .filter(|d| {
-                d.answer
-                    .as_ref()
-                    .is_some_and(|a| a.why.contains(mode))
-            })
+            .filter(|d| d.answer.as_ref().is_some_and(|a| a.why.contains(mode)))
             .count()
     };
     assert_eq!(citing("pin/IO60/mode/spi_boot"), 0, "{}", ran.record);

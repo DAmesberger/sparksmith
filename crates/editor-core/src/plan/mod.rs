@@ -739,9 +739,7 @@ fn area_add(
         }
 
         let cid = project.allocate()?;
-        let position = pos_opt
-            .clone()
-            .unwrap_or_else(|| snap_point(*resolved).0);
+        let position = pos_opt.clone().unwrap_or_else(|| snap_point(*resolved).0);
         project
             .floorplan
             .layer_mut(layer)

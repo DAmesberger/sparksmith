@@ -1144,8 +1144,9 @@ pub(crate) fn normalize_page_for_pin_match(text: &str) -> String {
                 }
                 let mut iter = tok.chars().filter(|c| !is_overbar_char(*c));
                 let ch = iter.next()?;
-                (iter.next().is_none() && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')))
-                    .then_some(ch)
+                (iter.next().is_none()
+                    && (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')))
+                .then_some(ch)
             };
             if let Some(ch0) = clean_single(tokens[i]) {
                 let mut run = String::new();
@@ -1246,7 +1247,9 @@ impl<'a> PageWords<'a> {
         let stripped = self
             .stripped
             .get_or_insert_with(|| words_footnote_stripped(self.raw));
-        stripped.windows(phrase_words.len()).any(|w| w == phrase_words)
+        stripped
+            .windows(phrase_words.len())
+            .any(|w| w == phrase_words)
     }
 
     pub(crate) fn contains_phrase(&mut self, phrase: &str) -> bool {
@@ -1282,7 +1285,11 @@ impl<'a> PageWordsIndex<'a> {
             return None;
         }
         for (page, pw) in &self.entries {
-            if pw.exact.windows(phrase_words.len()).any(|w| w == phrase_words) {
+            if pw
+                .exact
+                .windows(phrase_words.len())
+                .any(|w| w == phrase_words)
+            {
                 return Some(*page);
             }
         }
@@ -1484,13 +1491,11 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
 fn settled(state: &mut State) -> Vec<Request> {
     let closed = close_item(state);
     let mut made = decisions(state, &state.modes.rows, true, "");
-    let left_why = format!("{} left it without a choice.", crate::actor_phrase(&state.modes.actor));
-    made.extend(decisions(
-        state,
-        &state.modes.left,
-        false,
-        &left_why,
-    ));
+    let left_why = format!(
+        "{} left it without a choice.",
+        crate::actor_phrase(&state.modes.actor)
+    );
+    made.extend(decisions(state, &state.modes.left, false, &left_why));
     let mut requests = closed;
     requests.extend(crate::pins::records(made));
     let set = state
@@ -1569,13 +1574,11 @@ fn unsettled(state: &mut State) -> Vec<Request> {
     } else {
         decisions(state, &state.modes.rows, false, &why)
     };
-    let left_why = format!("{} left it without a choice.", crate::actor_phrase(&state.modes.actor));
-    open.extend(decisions(
-        state,
-        &state.modes.left,
-        false,
-        &left_why,
-    ));
+    let left_why = format!(
+        "{} left it without a choice.",
+        crate::actor_phrase(&state.modes.actor)
+    );
+    open.extend(decisions(state, &state.modes.left, false, &left_why));
     let mut requests = close_item(state);
     requests.extend(crate::pins::records(open));
     let work = &mut state.modes;
@@ -2072,7 +2075,8 @@ mod tests {
     #[test]
     fn words_split_cjk_boundaries_and_unicode_quotes_while_keeping_ascii_whole_tokens() {
         // Job 127 (Aosong DHT11 p.2): ASCII pin names adjacent to CJK punctuation & text.
-        let dht11 = "1、VDD供电3.3～5.5VDC\n2、DATA串行数据，单总线\n3、NC空脚\n4、GND接地，电源负极";
+        let dht11 =
+            "1、VDD供电3.3～5.5VDC\n2、DATA串行数据，单总线\n3、NC空脚\n4、GND接地，电源负极";
         assert!(stated(dht11, "VDD"));
         assert!(stated(dht11, "DATA"));
         assert!(stated(dht11, "NC"));
@@ -2141,7 +2145,8 @@ mod tests {
             .collect();
         let reqs = super::judged(&mut st, &big_text);
         assert!(
-            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
+            reqs.iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.pinout_edit")),
             "32 valid defaults across 13 pages must judge cleanly and advance to mode-edit: {reqs:?}"
         );
         assert_eq!(st.modes.rows.len(), 32);
@@ -2163,11 +2168,15 @@ mod tests {
         assert!(stated(page, "PC13_TAMPER"));
 
         // split_trailing_footnote splits unambiguous symbols as superscript, but leaves ASCII `*` alone.
-        for sym in ['\u{2217}', '\u{204E}', '\u{2731}', '\u{F02A}', '\u{2020}', '\u{2021}'] {
+        for sym in [
+            '\u{2217}', '\u{204E}', '\u{2731}', '\u{F02A}', '\u{2020}', '\u{2021}',
+        ] {
             let tok = format!("NC{sym}");
             let split = split_trailing_footnote(&tok);
             assert!(
-                split.as_ref().is_some_and(|f| f.clean == "NC" && f.is_superscript),
+                split
+                    .as_ref()
+                    .is_some_and(|f| f.clean == "NC" && f.is_superscript),
                 "symbol {sym:?} must split as superscript footnote: {split:?}"
             );
         }

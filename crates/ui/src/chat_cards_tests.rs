@@ -459,7 +459,13 @@ fn the_slash_menu_lists_workflows_and_skips_those_that_cannot_run() {
 fn question_options_are_radios_with_their_explanations() {
     let options = [
         QuestionOption { value: "usb", title: "USB", about: "plugs into a phone charger", recommended: true, ..Default::default() },
-        QuestionOption { value: "battery", title: "Batteries", about: "no cable, change them now and then", recommended: false, ..Default::default() },
+        QuestionOption {
+            value: "battery",
+            title: "Batteries",
+            about: "no cable, change them now and then",
+            recommended: false,
+            ..Default::default()
+        },
     ];
     every_size(|h| {
         let chosen = vec!["usb".to_owned()];

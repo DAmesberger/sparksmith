@@ -1846,7 +1846,10 @@ fn build_multi_pin_definitions(
         let tid = TerminalId(num);
         let fid = FunctionId(pins + num);
         let (x, y) = if i < half_left {
-            (-1.2, (f64::from(i) - f64::from(half_left - 1) / 2.0) * pitch_mm)
+            (
+                -1.2,
+                (f64::from(i) - f64::from(half_left - 1) / 2.0) * pitch_mm,
+            )
         } else {
             let right_idx = i - half_left;
             let right_count = pins - half_left;
@@ -3093,7 +3096,10 @@ fn bare_text_search_on_component_never_claims_mpn_match_chip() -> TestResult {
         assert_eq!(comp_hit.entry.kind, DefinitionKind::Component);
         assert!(!comp_hit.entry.badges.mpn);
         assert!(
-            !comp_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            !comp_hit
+                .matched
+                .iter()
+                .any(|c| c.kind == MatchChipKind::Mpn),
             "Component with badges.mpn == false must not claim MPN match on `{query}`: {:?}",
             comp_hit.matched
         );
@@ -3114,13 +3120,19 @@ fn bare_text_search_on_component_never_claims_mpn_match_chip() -> TestResult {
             .ok_or("missing Component")?;
         assert!(part_hit.entry.badges.mpn);
         assert!(
-            part_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            part_hit
+                .matched
+                .iter()
+                .any(|c| c.kind == MatchChipKind::Mpn),
             "Part must report Mpn match chip on `{query}`: {:?}",
             part_hit.matched
         );
         assert!(!comp_hit.entry.badges.mpn);
         assert!(
-            !comp_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            !comp_hit
+                .matched
+                .iter()
+                .any(|c| c.kind == MatchChipKind::Mpn),
             "Component must NEVER report Mpn match chip on `{query}`: {:?}",
             comp_hit.matched
         );
@@ -3261,7 +3273,9 @@ fn include_drafts_overlays_pending_draft_part_specs_onto_published_lineage() -> 
     };
     assert_eq!(drafted_id, part_id, "must reuse published Part lineage");
 
-    let run_query = |q: &str, include_drafts: bool| -> std::result::Result<SearchReport, Box<dyn std::error::Error>> {
+    let run_query = |q: &str,
+                     include_drafts: bool|
+     -> std::result::Result<SearchReport, Box<dyn std::error::Error>> {
         let QueryResult::Search(report) = engine.query(Query::Search {
             query: q.into(),
             limit: None,
@@ -3653,7 +3667,11 @@ fn draft_part_description_and_declared_package_code_are_searchable() -> TestResu
             "expected true SOIC-8 TL072CDR to match `{query}`: {hit:?}"
         );
     }
-    for query in ["kind:part pkg:NDE", "kind:part pkg:TO-220", "kind:part linear regulator"] {
+    for query in [
+        "kind:part pkg:NDE",
+        "kind:part pkg:TO-220",
+        "kind:part linear regulator",
+    ] {
         let hit = search_with_drafts(&idx, query, true)?;
         assert!(
             hit.results.iter().any(|h| h.entry.lineage == part_nde),

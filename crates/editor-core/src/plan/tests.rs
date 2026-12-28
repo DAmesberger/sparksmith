@@ -801,9 +801,7 @@ fn area_add_adjacent_polygons_snap_to_board_edge_without_corner_coincidence() ->
     let mut engine70 = Engine::demo()?;
     engine70.apply(
         engine70.revision(),
-        Operation::Board(BoardCommand::SetRectangle {
-            size: [70.0, 40.0],
-        }),
+        Operation::Board(BoardCommand::SetRectangle { size: [70.0, 40.0] }),
     )?;
     apply_plan(
         &mut engine70,

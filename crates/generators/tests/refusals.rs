@@ -758,7 +758,9 @@ fn reentrant_host_call_from_sparksmith_alloc_is_refused_immediately() -> Result<
     );
     let bounded_wasm = wat::parse_str(&bounded_wat).map_err(|e| e.to_string())?;
     let failure = match runtime.generate(&bounded_wasm, &request()) {
-        Ok(_) => return Err("re-entrant sparksmith_alloc -> sparksmith.call was not refused".into()),
+        Ok(_) => {
+            return Err("re-entrant sparksmith_alloc -> sparksmith.call was not refused".into());
+        }
         Err(f) => f,
     };
     assert_eq!(code(&failure), "generator.trapped", "{failure}");

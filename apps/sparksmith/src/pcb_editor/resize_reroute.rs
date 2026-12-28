@@ -12,8 +12,8 @@ use crate::kit::toast::ToastAction;
 use sparksmith_core::interface::assembly_link::{
     analyze_resize, board_bounds, bounds_shift, outline_shift,
 };
-use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::layout;
+use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::library::Outline;
 use sparksmith_core::model::board::BoardShape;
 use sparksmith_core::{Engine, Id, Operation, Project};
@@ -406,8 +406,8 @@ mod tests {
     use super::*;
     use crate::app::ax_harness::{Ax, Fallible};
     use crate::shell::Workspace;
-    use sparksmith_core::layout::LayoutCommand;
     use egui::{Key, Role};
+    use sparksmith_core::layout::LayoutCommand;
     use sparksmith_core::layout::dimensions::DimensionCommand;
     use sparksmith_core::layout::outline::{BoardCommand, BoardEdit};
     use sparksmith_core::layout::{RouteEditSet, RouteRequest, WorldPad};

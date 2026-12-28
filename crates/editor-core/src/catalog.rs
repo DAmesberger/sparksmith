@@ -1259,9 +1259,7 @@ fn rated_nominal(
     let latest = lookup
         .library
         .latest(spec.field.id)
-        .and_then(|(_, revision)| {
-            lookup.field(crate::ids::FieldRef::new(spec.field.id, revision))
-        })
+        .and_then(|(_, revision)| lookup.field(crate::ids::FieldRef::new(spec.field.id, revision)))
         .and_then(|v| absolute(&v.definition.value_type));
     let kind = absolute(value_type).or(latest)?;
     let mut measured = part.specs.iter().filter_map(|s| {

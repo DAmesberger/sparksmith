@@ -123,9 +123,9 @@ impl Decimal {
         if diff > MAX_DIGITS as i64 {
             return Err(limit("a decimal sum exceeds 18 significant digits"));
         }
-        let scale = 10_i128.checked_pow(diff as u32).ok_or_else(|| {
-            limit("a decimal sum exceeds 18 significant digits")
-        })?;
+        let scale = 10_i128
+            .checked_pow(diff as u32)
+            .ok_or_else(|| limit("a decimal sum exceeds 18 significant digits"))?;
         let scaled = i128::from(hi.mantissa)
             .checked_mul(scale)
             .ok_or_else(|| limit("a decimal sum exceeds 18 significant digits"))?;

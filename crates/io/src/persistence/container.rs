@@ -610,12 +610,7 @@ pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> 
     read_reader(file, length, role, load)
 }
 
-fn read_reader<R: Read + Seek>(
-    reader: R,
-    length: u64,
-    role: Role,
-    load: Load,
-) -> Result<Contents> {
+fn read_reader<R: Read + Seek>(reader: R, length: u64, role: Role, load: Load) -> Result<Contents> {
     let ReadRawTree {
         tree,
         recovery,

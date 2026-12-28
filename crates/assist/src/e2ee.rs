@@ -1462,15 +1462,8 @@ pub fn decrypt_revision_asset_with_keyring(
         envelope.key_epoch,
         preferred_fingerprint,
     )?;
-    let plaintext = decrypt_revision_asset(
-        &dek,
-        publisher,
-        project,
-        board,
-        asset,
-        envelope,
-        ciphertext,
-    )?;
+    let plaintext =
+        decrypt_revision_asset(&dek, publisher, project, board, asset, envelope, ciphertext)?;
     Ok((plaintext, used_fp))
 }
 
@@ -1739,10 +1732,7 @@ pub(crate) fn delete_archived_keypairs_from(
         .map_err(|e| E2eeError::Keychain(e.to_string()))
 }
 
-pub(crate) fn clear_keyring_from(
-    store: &dyn Store,
-    registry_url: &str,
-) -> Result<bool, E2eeError> {
+pub(crate) fn clear_keyring_from(store: &dyn Store, registry_url: &str) -> Result<bool, E2eeError> {
     let deleted_active = delete_keypair_from(store, registry_url)?;
     let deleted_archive = delete_archived_keypairs_from(store, registry_url)?;
     Ok(deleted_active || deleted_archive)
@@ -4600,8 +4590,14 @@ mod tests {
         // Verify decryption keypair ordering: active (kp3), then most-recent archived (kp2, kp1).
         let all = load_all_decryption_keypairs_from(&store, url)?;
         assert_eq!(all.len(), 3);
-        assert_eq!(all[0].public_key_bytes(), staged3.keypair().public_key_bytes());
-        assert_eq!(all[1].public_key_bytes(), staged2.keypair().public_key_bytes());
+        assert_eq!(
+            all[0].public_key_bytes(),
+            staged3.keypair().public_key_bytes()
+        );
+        assert_eq!(
+            all[1].public_key_bytes(),
+            staged2.keypair().public_key_bytes()
+        );
         assert_eq!(all[2].public_key_bytes(), kp1.public_key_bytes());
 
         // Legacy active-only loader still reads kp3 transparently.
@@ -4873,7 +4869,10 @@ mod tests {
         // Phase 1 failure: staged key generated, Hub rejects PUT -> activation never called.
         let staged = generate_staged_keypair()?;
         let active_after_stage = load_active_keypair_from(&store, url)?.ok_or("active")?;
-        assert_eq!(active_after_stage.public_key_bytes(), kp1.public_key_bytes());
+        assert_eq!(
+            active_after_stage.public_key_bytes(),
+            kp1.public_key_bytes()
+        );
         assert!(load_archived_keypairs_from(&store, url)?.is_empty());
 
         // Phase 2 failure A: archive write fails -> active keypair MUST remain kp1 untouched.
@@ -4921,7 +4920,11 @@ mod tests {
             keyring_mid.active().map(AccountKeypair::public_key_bytes),
             Some(staged.keypair().public_key_bytes())
         );
-        assert!(keyring_mid.find_by_fingerprint(&kp1.fingerprint()).is_some());
+        assert!(
+            keyring_mid
+                .find_by_fingerprint(&kp1.fingerprint())
+                .is_some()
+        );
         store.fail_active_set.store(false, Ordering::SeqCst);
 
         // Completing re-activation promotes kp1 and keeps staged archived.
@@ -4967,7 +4970,11 @@ mod tests {
         // Verification succeeds for matching phrase/hex and fails for another keypair's phrase.
         exported.verify(&phrase)?;
         exported.verify(&hex_key)?;
-        assert!(exported.verify(&other_kp.export_recovery_key().to_phrase()).is_err());
+        assert!(
+            exported
+                .verify(&other_kp.export_recovery_key().to_phrase())
+                .is_err()
+        );
 
         // Round-trip restore reproduces exact keypair.
         let from_phrase = AccountKeypair::from_recovery_key(&phrase)?;

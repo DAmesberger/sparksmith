@@ -510,7 +510,12 @@ fn dispatch_tool_call(
         })
         && let Some(msg) = destructive_unplace_refusal_message(before_placed, after_placed)
     {
-        rollback_desk_undo_steps(context.desk, &context.grant, before_undo_len, after_undo_len);
+        rollback_desk_undo_steps(
+            context.desk,
+            &context.grant,
+            before_undo_len,
+            after_undo_len,
+        );
         let removed = before_placed.saturating_sub(after_placed);
         let err = json!({
             "code": "routing.destructive_unplace",
@@ -2003,9 +2008,9 @@ mod control_tests {
                             properties: Vec::new(),
                             representation: Some(repr),
                             unit: Some(sparksmith_core::ids::UnitId(1)),
-                            position: Some(
-                                sparksmith_core::units::PointNm::from_mm_f64_rounded([x, -10.0])?,
-                            ),
+                            position: Some(sparksmith_core::units::PointNm::from_mm_f64_rounded(
+                                [x, -10.0],
+                            )?),
                             physical: phys,
                         },
                     ),
@@ -2015,12 +2020,14 @@ mod control_tests {
                 let rev2 = engine.revision();
                 engine.apply(
                     rev2,
-                    sparksmith_core::Operation::Layout(sparksmith_core::layout::LayoutCommand::Place {
-                        instance,
-                        position: [x, 12.0],
-                        rotation_deg: 0.0,
-                        layer: sparksmith_core::model::Layer::Top,
-                    }),
+                    sparksmith_core::Operation::Layout(
+                        sparksmith_core::layout::LayoutCommand::Place {
+                            instance,
+                            position: [x, 12.0],
+                            rotation_deg: 0.0,
+                            layer: sparksmith_core::model::Layer::Top,
+                        },
+                    ),
                 )?;
             }
             x += 8.0;

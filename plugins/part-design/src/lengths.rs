@@ -172,7 +172,10 @@ pub fn derive_row_span_from_extents(
     let pad_length_nm = half_round(diff);
     let outer_tok = printed_mm_token(outer_text, outer_nm);
     let inner_tok = printed_mm_token(inner_text, inner_nm);
-    let expression = format!("({outer_tok} + {inner_tok}) / 2 = {} mm", mm(center_span_nm));
+    let expression = format!(
+        "({outer_tok} + {inner_tok}) / 2 = {} mm",
+        mm(center_span_nm)
+    );
     Ok(DerivedSpan {
         center_span_nm,
         pad_length_nm: Some(pad_length_nm),
@@ -261,7 +264,10 @@ pub enum Given {
     },
     /// Explicit inner and outer land-pattern extents, as printed:
     /// `{"inner": "6.00 mm", "outer": "7.75 mm"}`.
-    Extent { inner: String, outer: String },
+    Extent {
+        inner: String,
+        outer: String,
+    },
     /// Anything else (a list, an object of other fields).
     Other,
 }
@@ -482,9 +488,15 @@ pub fn convert_with_trace(
                 }
             }
             (true, Given::Range { min, nom, max }) => {
-                let min = min.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
-                let nom = nom.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
-                let max = max.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let min = min
+                    .as_deref()
+                    .map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let nom = nom
+                    .as_deref()
+                    .map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let max = max
+                    .as_deref()
+                    .map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
                 let any_err = matches!(min, Some(None))
                     || matches!(nom, Some(None))
                     || matches!(max, Some(None));
@@ -584,10 +596,9 @@ pub fn convert_with_trace(
     }
     // When explicit separate `land_inner_span` and `land_outer_span` are both
     // supplied as printed texts, record the traceable centre-span derivation.
-    if let (Some(Given::Text(inner)), Some(Given::Text(outer))) = (
-        given.get("land_inner_span"),
-        given.get("land_outer_span"),
-    ) && !derived_spans.contains_key("land_row_span")
+    if let (Some(Given::Text(inner)), Some(Given::Text(outer))) =
+        (given.get("land_inner_span"), given.get("land_outer_span"))
+        && !derived_spans.contains_key("land_row_span")
     {
         match derive_row_span_from_extents(inner, outer) {
             Ok(derived) => {
@@ -870,10 +881,7 @@ mod tests {
             converted.params.get("land_outer_span"),
             Some(&Param::Whole(7_750_000))
         );
-        assert_eq!(
-            converted.derived_spans.get("land_row_span"),
-            Some(&derived)
-        );
+        assert_eq!(converted.derived_spans.get("land_row_span"), Some(&derived));
         Ok(())
     }
 

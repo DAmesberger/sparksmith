@@ -3869,11 +3869,23 @@ fn org_files_contract_v1_17() -> std::result::Result<(), Box<dyn std::error::Err
     );
 
     // Invalid query rejections on org files routes.
-    assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/content?path=..%2Fetc%2Fpasswd").is_err());
+    assert!(
+        Route::parse(
+            "GET",
+            "/v1/orgs/acme-hw/files/content?path=..%2Fetc%2Fpasswd"
+        )
+        .is_err()
+    );
     assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/content?path=a.pdf&rev=0").is_err());
     assert!(Route::parse("PUT", "/v1/orgs/acme-hw/files/content").is_err());
     assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/history").is_err());
-    assert!(Route::parse("DELETE", "/v1/orgs/acme-hw/files/content?path=a.pdf&expected_rev=bad").is_err());
+    assert!(
+        Route::parse(
+            "DELETE",
+            "/v1/orgs/acme-hw/files/content?path=a.pdf&expected_rev=bad"
+        )
+        .is_err()
+    );
 
     Ok(())
 }
@@ -3931,7 +3943,10 @@ fn v035_w1d_ai_codes_share_board_and_e2ee_strict_base64_checks() -> Fallible {
     let sensor = BoardSlug::parse("sensor").ok_or("board slug")?;
     share.board = sensor.clone();
     let sensor_json = serde_json::to_string(&share)?;
-    assert!(sensor_json.contains("\"board\":\"sensor\""), "{sensor_json}");
+    assert!(
+        sensor_json.contains("\"board\":\"sensor\""),
+        "{sensor_json}"
+    );
     let sensor_back: SharePage = serde_json::from_str(&sensor_json)?;
     assert_eq!(sensor_back.board, sensor);
     // Omitting `board` in an older wire payload defaults to `main`.

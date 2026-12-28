@@ -478,7 +478,10 @@ mod tests {
         let voltage_v: Vec<f32> = sol.voltage_v.iter().map(|&v| v as f32).collect();
         let v_min = voltage_v.iter().copied().fold(f32::INFINITY, f32::min);
         let v_max = voltage_v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(v_max > v_min + 1e-4, "expected positive IR drop along trace");
+        assert!(
+            v_max > v_min + 1e-4,
+            "expected positive IR drop along trace"
+        );
 
         let field = DcDropField {
             bounds_nm: system.bounds_nm,

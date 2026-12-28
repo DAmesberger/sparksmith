@@ -2242,7 +2242,9 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
     .ok_or("expected AISLER refusal on sensor while ODB++ is disabled")?;
     assert!(
         aisler_sensor_err.to_string().contains("ODB++")
-            && aisler_sensor_err.to_string().contains("temporarily disabled"),
+            && aisler_sensor_err
+                .to_string()
+                .contains("temporarily disabled"),
         "unexpected AISLER sensor error: {aisler_sensor_err}"
     );
 
