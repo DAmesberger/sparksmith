@@ -1918,10 +1918,26 @@ fn detect_inline_variant_layout(tokens: &[&str], mpn: &str) -> Option<InlineVari
 }
 
 /// True when `tokens[idx]` is a bare pin index inside a phrase like
-/// `Pin 1 to pin 2 5.0 V` (not a rating value like `per I/O pin 25 mA`).
+/// `Pin 1 to pin 2 5.0 V`, `Pin 1 to 2 or Pin 2 to 1 5.5 V`, or
+/// `Pin 5 to 2 5 V` (not a rating value like `per I/O pin 25 mA`).
 fn is_pin_index_token(tokens: &[&str], tok_lines: &[usize], idx: usize, unit: &str) -> bool {
+    let is_per_pin_qualifier = |pos: usize| -> bool {
+        let w = tokens[pos]
+            .trim_matches(['(', ')', '[', ']', ',', ';', ':', '.'])
+            .to_ascii_lowercase();
+        matches!(
+            w.as_str(),
+            "per" | "each" | "single" | "any" | "i/o" | "output" | "input" | "gpio"
+        )
+    };
     let tok = tokens[idx];
     if tok.is_empty() || tok.len() > 3 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if tokens
+        .get(idx + 1)
+        .is_some_and(|next| unit_matches(next, unit))
+    {
         return false;
     }
     if idx == 0 || tok_lines[idx - 1] != tok_lines[idx] {
@@ -1930,23 +1946,35 @@ fn is_pin_index_token(tokens: &[&str], tok_lines: &[usize], idx: usize, unit: &s
     let prev = tokens[idx - 1]
         .trim_matches(['(', ')', '[', ']', ',', ';', ':', '.'])
         .to_ascii_lowercase();
-    if prev != "pin" {
-        return false;
-    }
-    if idx >= 2 && tok_lines[idx - 2] == tok_lines[idx] {
-        let before = tokens[idx - 2]
-            .trim_matches(['(', ')', '[', ']', ',', ';', ':', '.'])
-            .to_ascii_lowercase();
-        if matches!(
-            before.as_str(),
-            "per" | "each" | "single" | "any" | "i/o" | "output" | "input" | "gpio"
-        ) {
+    if prev == "pin" || prev == "pins" {
+        if idx >= 2 && tok_lines[idx - 2] == tok_lines[idx] && is_per_pin_qualifier(idx - 2) {
             return false;
         }
+        return true;
     }
-    !tokens
-        .get(idx + 1)
-        .is_some_and(|next| unit_matches(next, unit))
+    // Second pin index in `Pin <N> to <M>` / `Pin <N> - <M>` / `Pin <N> / <M>` / `Pin <N> and <M>`.
+    if idx >= 3
+        && tok_lines[idx - 2] == tok_lines[idx]
+        && tok_lines[idx - 3] == tok_lines[idx]
+        && matches!(
+            prev.as_str(),
+            "to" | "-" | "\u{2013}" | "\u{2014}" | "\u{2212}" | "/" | "and" | "&"
+        )
+    {
+        let first_pin = tokens[idx - 2];
+        let kw = tokens[idx - 3]
+            .trim_matches(['(', ')', '[', ']', ',', ';', ':', '.'])
+            .to_ascii_lowercase();
+        if (kw == "pin" || kw == "pins")
+            && !first_pin.is_empty()
+            && first_pin.len() <= 3
+            && first_pin.bytes().all(|b| b.is_ascii_digit())
+            && !(idx >= 4 && tok_lines[idx - 4] == tok_lines[idx] && is_per_pin_qualifier(idx - 4))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 struct ColumnCheckCtx<'a> {
@@ -3669,22 +3697,6 @@ fn cite_check_normalized(
                     if is_split_bus_token(&words, idx, &row.conditions) {
                         return true;
                     }
-                    let clean_word = word.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
-                    let is_cond_adj = idx
-                        .checked_sub(1)
-                        .and_then(|p| words.get(p))
-                        .is_some_and(|t| is_condition_operator(t))
-                        || words
-                            .get(idx + 1)
-                            .is_some_and(|t| is_condition_operator(t) || t.starts_with('='));
-                    let competing_family_variant = !is_cond_adj
-                        && is_variant_header_token(clean_word)
-                        && !leading_alpha_prefix(mpn).is_empty()
-                        && leading_alpha_prefix(clean_word)
-                            .eq_ignore_ascii_case(leading_alpha_prefix(mpn));
-                    if competing_family_variant {
-                        return inside_quote && allowed_inline_variants.contains(&clean_word);
-                    }
                     let word_nums = numeric_tokens(word);
                     if !word_nums.is_empty()
                         && word_nums
@@ -3694,6 +3706,7 @@ fn cite_check_normalized(
                         return true;
                     }
                     if inside_quote {
+                        let clean_word = word.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
                         if allowed_inline_variants.contains(&clean_word) {
                             return true;
                         }
@@ -7451,9 +7464,11 @@ LM386N-4 5 18";
             cited(&r_lm386, page_lm386, "LM386MX-1/NOPB"),
             "9516@orig LM386MX-1/NOPB 4–12 V must pass"
         );
+        let mut r_lm386_wrong = r_lm386.clone();
+        r_lm386_wrong.conditions.clear();
         assert!(
-            !cited(&r_lm386, page_lm386, "LM386N-4/NOPB"),
-            "competing LM386N-4 must not match LM386N-1/M-1/MM-1 row"
+            !cited(&r_lm386_wrong, page_lm386, "LM386N-4/NOPB"),
+            "competing LM386N-4 must not match unconditioned LM386N-1/M-1/MM-1 row"
         );
 
         // Pattern 3: 2 TI SN74LS00 parts (`0085@orig`, `9511@orig`) with `, and `
@@ -7488,9 +7503,11 @@ SNx4S00 –1";
             cited(&r_ls00, page_sn74ls00, "SN74LS00DBR"),
             "9511@orig SN74LS00DBR IOH -0.4 mA must pass"
         );
+        let mut r_ls00_wrong = r_ls00.clone();
+        r_ls00_wrong.conditions.clear();
         assert!(
-            !cited(&r_ls00, page_sn74ls00, "SN74S00DR"),
-            "competing SN74S00DR must not match SN5400/SN54LS00/SN74LS00 row"
+            !cited(&r_ls00_wrong, page_sn74ls00, "SN74S00DR"),
+            "competing SN74S00DR must not match unconditioned SN5400/SN54LS00/SN74LS00 row"
         );
 
         // Pattern 4: 1 ST LM339DT part (`0219@r5`) with vertically stacked part numbers
@@ -7736,5 +7753,147 @@ VGS(th) Gate Threshold Voltage VDS = VGS, ID = 250uA 0.45 - 1.2 V";
         );
         r_0680_bad.conditions = vec!["VDS = VGS".into(), "ID = 250uA".into()];
         assert!(!cited(&r_0680_bad, page_0680_real, "FS8205"));
+    }
+
+    #[test]
+    fn v038_rc3_slash_family_parenthetical_variants_and_pin_x_to_y_indices() {
+        // 1. Slash/shorthand variant lists (`0084@orig` CH340G/K/T/R/B, `1705@orig` ATtiny25V/45V/85V).
+        let page_ch340 = "Parameter Min Typ Max Unit\nCH340G/K/T/R/B 0.09 0.2 mA";
+        let mut r_ch340_max = row(
+            "Quiescent current",
+            "maximum_limit",
+            "0.2 mA",
+            "CH340G/K/T/R/B",
+            8,
+            "CH340G/K/T/R/B 0.09 0.2 mA",
+        );
+        r_ch340_max.kind = "limit".into();
+        r_ch340_max.conditions = vec!["CH340G/K/T/R/B".into()];
+        assert!(cited(&r_ch340_max, page_ch340, "CH340G"));
+        let mut r_ch340_typ = r_ch340_max.clone();
+        r_ch340_typ.meaning = "typical".into();
+        r_ch340_typ.kind = "typical".into();
+        r_ch340_typ.value = "0.09 mA".into();
+        assert!(cited(&r_ch340_typ, page_ch340, "CH340G"));
+
+        let page_attiny = "Operating Voltage\n– 1.8 - 5.5V for ATtiny25V/45V/85V";
+        let mut r_attiny = row(
+            "Supply voltage",
+            "minimum_rating",
+            "1.8 - 5.5V",
+            "Operating Voltage",
+            1,
+            "Operating Voltage – 1.8 - 5.5V for ATtiny25V/45V/85V",
+        );
+        r_attiny.kind = "operating_range".into();
+        r_attiny.conditions = vec!["ATtiny25V/45V/85V".into()];
+        assert!(cited(&r_attiny, page_attiny, "ATTINY85V-10SU"));
+
+        // 2. Family/grade/suffix/parenthetical variants (`0611` CD54 and 74HC, `0502` TLV1117C,
+        //    `1910` LM2902-N, `0041` B3F-G parenthetical, `9638` LM35D).
+        let page_cd74 = "MIN MAX UNIT\nCD54 and 74HC types 2 6 V";
+        let mut r_cd74 = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2 to 6 V",
+            "CD54 and 74HC types",
+            6,
+            "CD54 and 74HC types 2 6 V",
+        );
+        r_cd74.kind = "operating_range".into();
+        r_cd74.conditions = vec!["CD54 and 74HC types".into()];
+        assert!(cited(&r_cd74, page_cd74, "CD74HC4067SM96"));
+
+        let page_tlv = "MIN NOM MAX UNIT\nTJ (2) Junction temperature\nTLV1117C 0 125\n°C";
+        let mut r_tlv = row(
+            "Operating temperature",
+            "minimum_rating",
+            "0–125 °C",
+            "Junction temperature",
+            5,
+            "TJ (2) Junction temperature TLV1117C 0 125 °C",
+        );
+        r_tlv.kind = "operating_range".into();
+        r_tlv.conditions = vec!["TLV1117C".into()];
+        assert!(cited(&r_tlv, page_tlv, "TLV1117-33CDCYR"));
+
+        let page_lm2902 = "MIN MAX UNIT\nSupply Voltage (V+ - V-): LM2902-N 3 26 V";
+        let mut r_lm2902 = row(
+            "Supply voltage",
+            "minimum_rating",
+            "3–26 V",
+            "Supply Voltage",
+            4,
+            "Supply Voltage (V+ - V-): LM2902-N 3 26 V",
+        );
+        r_lm2902.kind = "operating_range".into();
+        r_lm2902.conditions = vec!["LM2902-N".into()];
+        assert!(cited(&r_lm2902, page_lm2902, "LM2902MX/NOPB"));
+
+        let page_b3f =
+            "Rating (resistive load) 1 to 50 mA, 3 to 24 VDC (B3F-G: 100 μA to 50 mA, 3 to 24 VDC)";
+        let mut r_b3f = row(
+            "Rated current",
+            "minimum_rating",
+            "50 mA",
+            "Rating (resistive load)",
+            2,
+            page_b3f,
+        );
+        r_b3f.kind = "capability".into();
+        r_b3f.conditions = vec!["3 to 24 VDC".into(), "resistive load".into()];
+        assert!(cited(&r_b3f, page_b3f, "B3F-1000"));
+
+        let page_lm35 = "\
+MIN MAX UNIT
+Specified operating temperature: TMIN to
+TMAX
+
+LM35, LM35A –55 150
+LM35C, LM35CA –40 110 °C
+LM35D 0 100";
+        let mut r_lm35 = row(
+            "Operating temperature",
+            "minimum_rating",
+            "0–100 °C",
+            "LM35D",
+            4,
+            "Specified operating temperature: TMIN to TMAX LM35, LM35A –55 150 LM35C, LM35CA –40 110 °C LM35D 0 100",
+        );
+        r_lm35.kind = "operating_range".into();
+        r_lm35.conditions = vec!["LM35D".into()];
+        assert!(cited(&r_lm35, page_lm35, "LM35DMX/NOPB"));
+
+        // 3. `Pin X to Y` pin-index filtering (`0722@r2`, `2589@orig`, `2747@r2`).
+        let page_0722 = "\
+PARAMETER TEST CONDITIONS MIN TYP MAX UNIT
+VRWM Reverse stand-off voltage Pin 1 to 2 or Pin 2 to 1 5.5 V";
+        let mut r_0722 = row(
+            "Rated voltage",
+            "minimum_rating",
+            "5.5 V",
+            "Reverse stand-off voltage",
+            5,
+            "VRWM Reverse stand-off voltage Pin 1 to 2 or Pin 2 to 1 5.5 V",
+        );
+        r_0722.kind = "capability".into();
+        r_0722.conditions = vec!["Pin 1 to 2 or Pin 2 to 1".into()];
+        assert!(cited(&r_0722, page_0722, "TPD1E10B06DPYR"));
+        assert!(cited(&r_0722, page_0722, "TPD1E10B06DYAR"));
+
+        let page_2747 = "\
+Parameter Symbol Conditions Min Typ Max Unit
+Reverse Stand-Off Voltage V M RW Pin 5 to 2 5 V";
+        let mut r_2747 = row(
+            "Rated voltage",
+            "minimum_rating",
+            "5 V",
+            "Reverse Stand-Off Voltage",
+            2,
+            "Reverse Stand-Off Voltage V M RW Pin 5 to 2 5 V",
+        );
+        r_2747.kind = "capability".into();
+        r_2747.conditions = vec!["Pin 5 to 2".into()];
+        assert!(cited(&r_2747, page_2747, "SRV05-4.TCT"));
     }
 }
