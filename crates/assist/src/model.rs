@@ -483,7 +483,12 @@ impl DesignPhase {
         {
             return Self::PartDesign;
         }
-        if step.contains("req") || step.contains("ask") || step.contains("qa") {
+        if step.contains("req")
+            || step.contains("ask")
+            || step.contains("qa")
+            || step.contains("data")
+            || step.contains("collect")
+        {
             return Self::Qa;
         }
         let wf = workflow_id.to_ascii_lowercase();

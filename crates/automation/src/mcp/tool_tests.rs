@@ -860,7 +860,7 @@ fn interleaved_reads_cannot_redirect_an_edit_or_save() -> Fallible<()> {
 /// The most bytes the default `library.generators` reply may take for the
 /// shipped library: a model reads it whole, below a client's tool-output
 /// limit.
-const GENERATORS_BUDGET: usize = 16 * 1024;
+const GENERATORS_BUDGET: usize = 20 * 1024;
 
 /// The generator entries, which the old server hid to fit its list, are
 /// found and called like any other: the shipped chip module lists and

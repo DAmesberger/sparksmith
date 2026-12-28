@@ -304,11 +304,13 @@ pub fn dc_drop_field_to_heatmap_overlay(
     let ny = field.ny.max(1) as u32;
     let (values, min_val, max_val) = match mode {
         PdnHeatmapMode::VoltageDrop => {
-            // Convert voltage relative to source into positive voltage drop magnitude.
+            // `dc_drop` solves with sources pinned at `v_min` (0 V) and loads at
+            // `v_max`, so `v - v_min` is the positive IR voltage drop magnitude
+            // (0 drop at source, maximum drop at load).
             let drops: Vec<f32> = field
                 .voltage_v
                 .iter()
-                .map(|&v| (field.v_max - v).max(0.0))
+                .map(|&v| (v - field.v_min).max(0.0))
                 .collect();
             let max_drop = (field.v_max - field.v_min).max(1e-6);
             (drops, 0.0, max_drop)
@@ -463,5 +465,64 @@ mod tests {
             * 1000.0;
         assert!((adapter_mv - exact_mv).abs() / exact_mv < 0.01);
         Ok(())
+    }
+
+    #[test]
+    fn sipi1_voltage_drop_heatmap_is_zero_at_source_and_max_at_load() {
+        use crate::pcb_renderer::heatmap::magma_rgb;
+
+        let system = analytic_96x8_system();
+        let sol = GpuPdnGridAdapter::new(None).solve_grid(&system);
+        assert!(sol.converged);
+
+        let voltage_v: Vec<f32> = sol.voltage_v.iter().map(|&v| v as f32).collect();
+        let v_min = voltage_v.iter().copied().fold(f32::INFINITY, f32::min);
+        let v_max = voltage_v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(v_max > v_min + 1e-4, "expected positive IR drop along trace");
+
+        let field = DcDropField {
+            bounds_nm: system.bounds_nm,
+            nx: system.nx,
+            ny: system.ny,
+            voltage_v,
+            current_density_a_per_mm2: vec![0.0; system.nx * system.ny],
+            mask: system.mask.clone(),
+            v_min,
+            v_max,
+            j_max: 0.0,
+        };
+
+        let overlay =
+            dc_drop_field_to_heatmap_overlay(&field, PdnHeatmapMode::VoltageDrop, 0.0, 0.035, 0.8);
+        let pixel_at = |ix: usize, iy: usize| -> [u8; 4] {
+            let base = (iy * system.nx + ix) * 4;
+            [
+                overlay.rgba_lut_pixels[base],
+                overlay.rgba_lut_pixels[base + 1],
+                overlay.rgba_lut_pixels[base + 2],
+                overlay.rgba_lut_pixels[base + 3],
+            ]
+        };
+
+        // Source is at ix = 0 (v == 0, zero drop -> darkest Magma stop).
+        let src_px = pixel_at(0, 0);
+        let min_rgb = magma_rgb(0.0);
+        assert_eq!(src_px, [min_rgb[0], min_rgb[1], min_rgb[2], 255]);
+
+        // Load is at ix = nx - 1 (v == v_max, max drop -> brightest Magma stop).
+        let load_px = pixel_at(system.nx - 1, 0);
+        let max_rgb = magma_rgb(1.0);
+        assert_eq!(load_px, [max_rgb[0], max_rgb[1], max_rgb[2], 255]);
+
+        // Luminance increases monotonically from source to load.
+        let luma = |px: [u8; 4]| {
+            0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+        };
+        assert!(
+            luma(load_px) > luma(src_px) + 200.0,
+            "load ({load_px:?}) must be brighter than source ({src_px:?})"
+        );
+        let mid_px = pixel_at(system.nx / 2, 0);
+        assert!(luma(src_px) < luma(mid_px) && luma(mid_px) < luma(load_px));
     }
 }

@@ -82,7 +82,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "assist",
-        (1, 2),
+        (1, 3),
         "Assistant",
         "Documents attached to an assistant run, its working pinout documents, its workflows and their cards in the chat, and its questions to the person.",
     ),
@@ -94,7 +94,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "view",
-        (1, 1),
+        (1, 2),
         "View",
         "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),
@@ -106,7 +106,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "plan",
-        (6, 0),
+        (6, 1),
         "Plan",
         "Floorplan areas, shared edges, corridors, power rails, placement intents, notes, placement and proposals.",
     ),

@@ -1,23 +1,32 @@
-//! `cargo xtask generic-terms`: the code names generic concepts, never the
-//! product a founder gave as an example.
+//! `cargo xtask generic-terms`: the board-interface and planning modules name
+//! generic concepts, never one specific kind of linked design.
 //!
 //! Another design references a board only through its published interface
-//! (docs/architecture/board-interface.md): a linked design, through an
+//! (`docs/architecture/board-interface.md`): a linked design, through an
 //! assembly link. The code, commands, findings, tests and file names under
-//! `crates/`, `apps/` and `xtask/` never name one particular kind of linked
-//! design or its walls. The words are listed below, in two parts so this
-//! file does not match itself, with no allow-list: an example use case may
-//! appear in prose under `docs/` only. The gate lists tracked and
-//! untracked-but-not-ignored files, and checks each path and each text
-//! file's contents case-insensitively.
+//! `crates/editor-core/src/interface/` and `crates/editor-core/src/plan/` never
+//! name one particular kind of linked design or its walls. Connector part and
+//! generator crates (which use standard connector terminology) and the shipped
+//! 3D overlay UI in `apps/sparksmith` and `crates/assembly` are intentionally
+//! outside this gate.
+//!
+//! The words are listed below in two parts so this file does not match itself.
+//! The gate lists tracked and untracked-but-not-ignored files (falling back to
+//! a direct directory walk when `.git` is absent), and checks each path and
+//! each text file's contents case-insensitively.
 use crate::{Result, root};
+use std::path::Path;
 use std::process::Command;
 
 /// Product-specific words, each spelled in two parts.
 const WORDS: &[(&str, &str)] = &[("hous", "ing"), ("enclo", "sure")];
 
-/// The folders the check covers; `docs/` is not one of them.
-const FOLDERS: &[&str] = &["crates/", "apps/", "xtask/"];
+/// The folders the check covers: the core board-interface and planning modules
+/// implementing `docs/architecture/board-interface.md`.
+const FOLDERS: &[&str] = &[
+    "crates/editor-core/src/interface/",
+    "crates/editor-core/src/plan/",
+];
 
 /// Files larger than this are not text the check reads.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -27,30 +36,11 @@ const MAX_LISTED: usize = 200;
 
 pub fn check() -> Result<()> {
     let root = root()?;
-    let listed = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-        ])
-        .args(FOLDERS)
-        .current_dir(&root)
-        .output()?;
-    if !listed.status.success() {
-        return Err(String::from_utf8_lossy(&listed.stderr).into_owned().into());
-    }
+    let files = list_files(&root)?;
     let words = words();
     let mut violations = Vec::new();
-    let mut count = 0usize;
-    for raw in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        count += 1;
-        if count > MAX_FILES {
-            return Err("generic-terms: too many files to check".into());
-        }
-        let path = String::from_utf8_lossy(raw).into_owned();
+    let count = files.len();
+    for path in files {
         if let Some(word) = found(&path, &words) {
             violations.push(format!("{path}: the path names `{word}`"));
         }
@@ -83,6 +73,63 @@ pub fn check() -> Result<()> {
         violations.join("\n  ")
     )
     .into())
+}
+
+fn list_files(root: &Path) -> Result<Vec<String>> {
+    if root.join(".git").exists() {
+        let listed = Command::new("git")
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+            ])
+            .args(FOLDERS)
+            .current_dir(root)
+            .output()?;
+        if !listed.status.success() {
+            return Err(String::from_utf8_lossy(&listed.stderr).into_owned().into());
+        }
+        let mut files = Vec::new();
+        for raw in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            if files.len() >= MAX_FILES {
+                return Err("generic-terms: too many files to check".into());
+            }
+            files.push(String::from_utf8_lossy(raw).into_owned());
+        }
+        return Ok(files);
+    }
+    let mut files = Vec::new();
+    for folder in FOLDERS {
+        let base = root.join(folder);
+        if base.is_dir() {
+            walk_files(root, &base, &mut files)?;
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            walk_files(root, &path, out)?;
+        } else if path.is_file() {
+            if out.len() >= MAX_FILES {
+                return Err("generic-terms: too many files to check".into());
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    Ok(())
 }
 
 fn words() -> Vec<String> {

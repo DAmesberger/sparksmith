@@ -27,14 +27,15 @@ use crate::scene::{
 use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
 use crate::viewport::surface::{Hovered, SurfaceHit, resolve_xray_surface_hit};
 use sparksmith_assembly::{
-    Aabb3, AssemblyCheckOptions, AssemblyCheckReport, AssemblyConnection, AssemblyFinding,
-    AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardEntry, BoardSubstrate,
-    CableHarnessInput, CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNetGraph,
-    FLUSH_TOL_MM, FfcCableType, FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire,
-    MateKind, NetBridge, NetBridgePurpose, NetDomain, PinMapMode, PortRef, PreparedSolidMesh,
-    ResolvedAssembly, ResolvedFfc, ResolvedHarness, ResolvedInterconnect, ResolvedPort,
-    TransformSpec, UnifiedAssemblyBom, bom, build_unified_bom_with_resolved,
-    check_placed_port_compatibility, check_resolved_assembly_with_options, classify_net_name,
+    Aabb3, AssemblyCheckOptions, AssemblyCheckReport, AssemblyCommand, AssemblyCommandResult,
+    AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart,
+    AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput, CompatibilityMode,
+    CompatibilityReport, ConductorKind, CrossBoardNetGraph, FLUSH_TOL_MM, FfcCableType,
+    FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind, NetBridge,
+    NetBridgePurpose, NetDomain, PinMapMode, PortRef, PreparedSolidMesh, ResolvedAssembly,
+    ResolvedFfc, ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec,
+    UnifiedAssemblyBom, apply_command, bom, build_unified_bom_with_resolved,
+    check_placed_port_compatibility, classify_net_name,
     collect_assembly_mesh_parts, derive_mating_plug_envelope, is_external_mating_port,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
@@ -56,7 +57,7 @@ use sparksmith_solidcraft::export::{
 };
 use sparksmith_solidcraft::native::files::NewFile;
 use sparksmith_ui::ui_kit::{self, Button};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -858,10 +859,21 @@ impl LoadedAssembly {
 
 const MAX_ASSEMBLY_UNDO_STEPS: usize = 128;
 
+/// Snapshot of one removed/added board's loaded payload so undoing `remove_board`
+/// (or redoing `add_board`) restores projects, drafts, revisions, and statuses cleanly.
+#[derive(Clone, Debug)]
+struct BoardUndoPayload {
+    project: Project,
+    drafts: Drafts,
+    revision: Option<String>,
+    status: Option<BoardReferenceStatus>,
+}
+
 #[derive(Clone, Debug)]
 struct AssemblyUndoEntry {
     label: String,
     spec: AssemblySpec,
+    restored_boards: BTreeMap<String, BoardUndoPayload>,
 }
 
 /// One picked entity in Assembly 3D Measure mode (unexploded assembly coords).
@@ -1160,17 +1172,55 @@ impl AssemblyInspectorState {
         !self.redo_stack.is_empty()
     }
 
-    fn record_undo_snapshot(&mut self, label: impl Into<String>) {
-        if let Some(loaded) = &self.loaded {
-            if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-                self.undo_stack.remove(0);
-            }
-            self.undo_stack.push(AssemblyUndoEntry {
-                label: label.into(),
-                spec: loaded.spec.clone(),
-            });
-            self.redo_stack.clear();
+    fn push_undo_entry(&mut self, entry: AssemblyUndoEntry) {
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
         }
+        self.undo_stack.push(entry);
+        self.redo_stack.clear();
+    }
+
+    fn apply_assembly_command(
+        &mut self,
+        cmd: AssemblyCommand,
+        undo_label: Option<String>,
+        clear_panel_plan: bool,
+    ) -> Result<AssemblyCommandResult, String> {
+        let (prev_spec, cmd_result) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let result = apply_command(&loaded.spec, cmd, Some((&loaded.resolved, &refs)))?;
+            (loaded.spec.clone(), result)
+        };
+        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&cmd_result.spec)?;
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        loaded.spec = cmd_result.spec.clone();
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
+        loaded.dirty = true;
+        if let Some(label) = undo_label {
+            self.push_undo_entry(AssemblyUndoEntry {
+                label,
+                spec: prev_spec,
+                restored_boards: BTreeMap::new(),
+            });
+        }
+        self.mark_mutated();
+        if clear_panel_plan {
+            self.panel_plan = None;
+        }
+        self.error = None;
+        Ok(cmd_result)
     }
 
     fn mark_mutated(&mut self) {
@@ -1193,28 +1243,82 @@ impl AssemblyInspectorState {
         }
     }
 
-    /// Undo the most recent assembly edit (board placement/mate, detach,
-    /// interconnect, or metadata edit) and re-solve live.
+    /// Undo the most recent assembly edit (board add/remove, placement/mate,
+    /// detach, interconnect, or metadata edit) transactionally: solves the
+    /// candidate snapshot BEFORE popping `undo_stack`, restoring any removed
+    /// board payloads so undo of `remove_board` succeeds cleanly.
     pub fn undo(&mut self) -> Result<Option<String>, String> {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.last().cloned() else {
             return Ok(None);
         };
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
+        let (base_dir, candidate_projects, current_spec) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let target_ids: BTreeSet<&str> =
+                prev.spec.boards.iter().map(|b| b.id.as_str()).collect();
+            let mut projects = loaded.projects.clone();
+            projects.retain(|id, _| target_ids.contains(id.as_str()));
+            for (id, payload) in &prev.restored_boards {
+                projects.insert(id.clone(), payload.project.clone());
+            }
+            (
+                loaded
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+                projects,
+                loaded.spec.clone(),
+            )
         };
-        let current_spec = loaded.spec.clone();
-        let (resolved, report, unified_bom) = match self.solve_candidate_on_loaded(&prev.spec) {
+        let (resolved, report, unified_bom) = match self.solve_spec_with_projects(
+            &prev.spec,
+            &candidate_projects,
+            base_dir.as_deref(),
+        ) {
             Ok(solved) => solved,
             Err(err) => {
-                if let Some(loaded_mut) = self.loaded.as_mut() {
-                    loaded_mut.solve_error = Some(err.clone());
-                }
+                self.error = Some(err.clone());
                 return Err(err);
             }
+        };
+        let Some(prev) = self.undo_stack.pop() else {
+            return Ok(None);
         };
         let Some(loaded_mut) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
+        let target_ids: BTreeSet<String> = prev.spec.boards.iter().map(|b| b.id.clone()).collect();
+        let mut redo_restored_boards = BTreeMap::new();
+        for board in &current_spec.boards {
+            if !target_ids.contains(&board.id)
+                && let Some(project) = loaded_mut.projects.remove(&board.id)
+            {
+                let drafts = loaded_mut.drafts.remove(&board.id).unwrap_or_default();
+                let revision = loaded_mut.board_revisions.remove(&board.id);
+                let status = loaded_mut.board_statuses.remove(&board.id);
+                redo_restored_boards.insert(
+                    board.id.clone(),
+                    BoardUndoPayload {
+                        project,
+                        drafts,
+                        revision,
+                        status,
+                    },
+                );
+            }
+        }
+        for (id, payload) in prev.restored_boards {
+            loaded_mut.projects.insert(id.clone(), payload.project);
+            loaded_mut.drafts.insert(id.clone(), payload.drafts);
+            if let Some(rev) = payload.revision {
+                loaded_mut.board_revisions.insert(id.clone(), rev);
+            }
+            if let Some(st) = payload.status {
+                loaded_mut.board_statuses.insert(id, st);
+            }
+        }
         loaded_mut.spec = prev.spec;
         loaded_mut.resolved = resolved;
         loaded_mut.report = report;
@@ -1223,6 +1327,7 @@ impl AssemblyInspectorState {
         self.redo_stack.push(AssemblyUndoEntry {
             label: prev.label.clone(),
             spec: current_spec,
+            restored_boards: redo_restored_boards,
         });
         self.panel_plan = None;
         self.mate_editor = None;
@@ -1233,27 +1338,80 @@ impl AssemblyInspectorState {
         Ok(Some(prev.label))
     }
 
-    /// Redo the most recently undone assembly edit and re-solve live.
+    /// Redo the most recently undone assembly edit transactionally: solves the
+    /// candidate snapshot BEFORE popping `redo_stack`.
     pub fn redo(&mut self) -> Result<Option<String>, String> {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(next) = self.redo_stack.last().cloned() else {
             return Ok(None);
         };
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
+        let (base_dir, candidate_projects, current_spec) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let target_ids: BTreeSet<&str> =
+                next.spec.boards.iter().map(|b| b.id.as_str()).collect();
+            let mut projects = loaded.projects.clone();
+            projects.retain(|id, _| target_ids.contains(id.as_str()));
+            for (id, payload) in &next.restored_boards {
+                projects.insert(id.clone(), payload.project.clone());
+            }
+            (
+                loaded
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+                projects,
+                loaded.spec.clone(),
+            )
         };
-        let current_spec = loaded.spec.clone();
-        let (resolved, report, unified_bom) = match self.solve_candidate_on_loaded(&next.spec) {
+        let (resolved, report, unified_bom) = match self.solve_spec_with_projects(
+            &next.spec,
+            &candidate_projects,
+            base_dir.as_deref(),
+        ) {
             Ok(solved) => solved,
             Err(err) => {
-                if let Some(loaded_mut) = self.loaded.as_mut() {
-                    loaded_mut.solve_error = Some(err.clone());
-                }
+                self.error = Some(err.clone());
                 return Err(err);
             }
+        };
+        let Some(next) = self.redo_stack.pop() else {
+            return Ok(None);
         };
         let Some(loaded_mut) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
+        let target_ids: BTreeSet<String> = next.spec.boards.iter().map(|b| b.id.clone()).collect();
+        let mut undo_restored_boards = BTreeMap::new();
+        for board in &current_spec.boards {
+            if !target_ids.contains(&board.id)
+                && let Some(project) = loaded_mut.projects.remove(&board.id)
+            {
+                let drafts = loaded_mut.drafts.remove(&board.id).unwrap_or_default();
+                let revision = loaded_mut.board_revisions.remove(&board.id);
+                let status = loaded_mut.board_statuses.remove(&board.id);
+                undo_restored_boards.insert(
+                    board.id.clone(),
+                    BoardUndoPayload {
+                        project,
+                        drafts,
+                        revision,
+                        status,
+                    },
+                );
+            }
+        }
+        for (id, payload) in next.restored_boards {
+            loaded_mut.projects.insert(id.clone(), payload.project);
+            loaded_mut.drafts.insert(id.clone(), payload.drafts);
+            if let Some(rev) = payload.revision {
+                loaded_mut.board_revisions.insert(id.clone(), rev);
+            }
+            if let Some(st) = payload.status {
+                loaded_mut.board_statuses.insert(id, st);
+            }
+        }
         loaded_mut.spec = next.spec;
         loaded_mut.resolved = resolved;
         loaded_mut.report = report;
@@ -1262,6 +1420,7 @@ impl AssemblyInspectorState {
         self.undo_stack.push(AssemblyUndoEntry {
             label: next.label.clone(),
             spec: current_spec,
+            restored_boards: undo_restored_boards,
         });
         self.panel_plan = None;
         self.mate_editor = None;
@@ -1435,70 +1594,98 @@ impl AssemblyInspectorState {
         Ok(dest)
     }
 
-    /// Add an external `.sparksmith` board to the loaded assembly and live re-solve.
+    /// Add an external `.sparksmith` board to the loaded assembly transactionally and live re-solve.
     pub fn add_board_from_path(&mut self, board_path: PathBuf) -> Result<String, String> {
         if self.loaded.is_none() {
             self.new_assembly("new-assembly");
         }
         let editor_file = sparksmith_io::persistence::read_project(&board_path)
             .map_err(|e| format!("Could not open '{}': {e}", board_path.display()))?;
-        self.record_undo_snapshot("add board");
+        let (id, prev_spec, cmd_result, candidate_projects, base_dir) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let mut idx = loaded.spec.boards.len() + 1;
+            let id = loop {
+                let candidate = format!("board-{idx}");
+                if !loaded.spec.boards.iter().any(|b| b.id == candidate) {
+                    break candidate;
+                }
+                idx += 1;
+            };
+            let prefix = format!("B{idx}");
+            let title = if !editor_file.project.name.trim().is_empty()
+                && editor_file.project.name != sparksmith_core::UNTITLED
+            {
+                Some(editor_file.project.name.clone())
+            } else {
+                board_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            };
+            let stored_path = loaded
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(|base| board_path.strip_prefix(base).ok())
+                .map(|rel| rel.display().to_string())
+                .unwrap_or_else(|| board_path.display().to_string());
+
+            // Offset each added board along X so newly added boards do not collide at the origin.
+            let offset_x_mm = loaded
+                .resolved
+                .boards
+                .values()
+                .map(|b| b.substrate_aabb.max[0])
+                .fold(0.0_f64, f64::max);
+            let origin_x_nm = if loaded.spec.boards.is_empty() {
+                Nm::ZERO
+            } else {
+                Nm::from_mm_f64_rounded(offset_x_mm + 20.0).unwrap_or(Nm::ZERO)
+            };
+
+            let entry = BoardEntry {
+                id: id.clone(),
+                title,
+                prefix: Some(prefix),
+                board_id: None,
+                project_path: Some(stored_path),
+                grounded: true,
+                initial_pose: TransformSpec::new(
+                    [origin_x_nm, Nm::ZERO, Nm::ZERO],
+                    [Angle::ZERO; 3],
+                ),
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            };
+            let cmd_result = apply_command(&loaded.spec, AssemblyCommand::AddBoard { entry }, None)?;
+            let mut candidate_projects = loaded.projects.clone();
+            candidate_projects.insert(id.clone(), editor_file.project.clone());
+            let base_dir = loaded
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (
+                id,
+                loaded.spec.clone(),
+                cmd_result,
+                candidate_projects,
+                base_dir,
+            )
+        };
+
+        let (resolved, report, unified_bom) = self.solve_spec_with_projects(
+            &cmd_result.spec,
+            &candidate_projects,
+            base_dir.as_deref(),
+        )?;
+        let rev_hash = hash_project_revision(&editor_file.project);
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
-
-        let mut idx = loaded.spec.boards.len() + 1;
-        let id = loop {
-            let candidate = format!("board-{idx}");
-            if !loaded.spec.boards.iter().any(|b| b.id == candidate) {
-                break candidate;
-            }
-            idx += 1;
-        };
-        let prefix = format!("B{idx}");
-        let title = if !editor_file.project.name.trim().is_empty()
-            && editor_file.project.name != sparksmith_core::UNTITLED
-        {
-            Some(editor_file.project.name.clone())
-        } else {
-            board_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-        };
-        let stored_path = loaded
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .and_then(|base| board_path.strip_prefix(base).ok())
-            .map(|rel| rel.display().to_string())
-            .unwrap_or_else(|| board_path.display().to_string());
-
-        // Offset each added board along X so newly added boards do not collide at the origin.
-        let offset_x_mm = loaded
-            .resolved
-            .boards
-            .values()
-            .map(|b| b.substrate_aabb.max[0])
-            .fold(0.0_f64, f64::max);
-        let origin_x_nm = if loaded.spec.boards.is_empty() {
-            Nm::ZERO
-        } else {
-            Nm::from_mm_f64_rounded(offset_x_mm + 20.0).unwrap_or(Nm::ZERO)
-        };
-
-        loaded.spec.boards.push(BoardEntry {
-            id: id.clone(),
-            title,
-            prefix: Some(prefix),
-            board_id: None,
-            project_path: Some(stored_path),
-            grounded: true,
-            initial_pose: TransformSpec::new([origin_x_nm, Nm::ZERO, Nm::ZERO], [Angle::ZERO; 3]),
-            thickness_override_nm: None,
-            substrate: BoardSubstrate::Rigid,
-            bend_angle_overrides_mdeg: BTreeMap::new(),
-        });
-        let rev_hash = hash_project_revision(&editor_file.project);
+        loaded.spec = cmd_result.spec;
         loaded.projects.insert(id.clone(), editor_file.project);
         loaded.drafts.insert(id.clone(), editor_file.drafts);
         loaded.board_revisions.insert(id.clone(), rev_hash.clone());
@@ -1508,8 +1695,16 @@ impl AssemblyInspectorState {
                 revision_hash: rev_hash,
             },
         );
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
         loaded.dirty = true;
-        self.recompute_current()?;
+        self.push_undo_entry(AssemblyUndoEntry {
+            label: format!("add board '{id}'"),
+            spec: prev_spec,
+            restored_boards: BTreeMap::new(),
+        });
         self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
@@ -1517,32 +1712,61 @@ impl AssemblyInspectorState {
         Ok(id)
     }
 
-    /// Remove a board by ID (pruning dangling mates/interconnects) and live re-solve.
+    /// Remove a board by ID (pruning dangling mates/interconnects) transactionally
+    /// and store its full board payload in the undo entry so `undo()` restores it cleanly.
     pub fn remove_board(&mut self, board_id: &str) -> Result<(), String> {
-        if self.loaded.is_none() {
-            return Err("No active assembly".into());
-        }
-        self.record_undo_snapshot(format!("remove board '{board_id}'"));
+        let (prev_spec, cmd_result, candidate_projects, base_dir) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let cmd_result = apply_command(
+                &loaded.spec,
+                AssemblyCommand::RemoveBoard {
+                    board_id: board_id.to_owned(),
+                },
+                None,
+            )?;
+            let mut candidate_projects = loaded.projects.clone();
+            candidate_projects.remove(board_id);
+            let base_dir = loaded
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (loaded.spec.clone(), cmd_result, candidate_projects, base_dir)
+        };
+        let (resolved, report, unified_bom) = self.solve_spec_with_projects(
+            &cmd_result.spec,
+            &candidate_projects,
+            base_dir.as_deref(),
+        )?;
+        let mut restored_boards = BTreeMap::new();
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
-        loaded.spec.boards.retain(|b| b.id != board_id);
-        loaded.projects.remove(board_id);
-        loaded.drafts.remove(board_id);
-        loaded.board_revisions.remove(board_id);
-        loaded.board_statuses.remove(board_id);
-        // Remove mates, connections, and net bridges referencing the removed board.
-        loaded.spec.mates.retain(|m| {
-            m.port_a.board_id() != Some(board_id) && m.port_b.board_id() != Some(board_id)
-        });
-        loaded
-            .spec
-            .connections
-            .retain(|c| !c.references_board(board_id));
-        loaded
-            .spec
-            .net_bridges
-            .retain(|br| br.board_a != board_id && br.board_b != board_id);
+        if let Some(project) = loaded.projects.remove(board_id) {
+            let drafts = loaded.drafts.remove(board_id).unwrap_or_default();
+            let revision = loaded.board_revisions.remove(board_id);
+            let status = loaded.board_statuses.remove(board_id);
+            restored_boards.insert(
+                board_id.to_owned(),
+                BoardUndoPayload {
+                    project,
+                    drafts,
+                    revision,
+                    status,
+                },
+            );
+        } else {
+            loaded.drafts.remove(board_id);
+            loaded.board_revisions.remove(board_id);
+            loaded.board_statuses.remove(board_id);
+        }
+        loaded.spec = cmd_result.spec;
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
         loaded.dirty = true;
         if self
             .mate_editor
@@ -1551,7 +1775,11 @@ impl AssemblyInspectorState {
         {
             self.mate_editor = None;
         }
-        self.recompute_current()?;
+        self.push_undo_entry(AssemblyUndoEntry {
+            label: format!("remove board '{board_id}'"),
+            spec: prev_spec,
+            restored_boards,
+        });
         self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
@@ -1577,41 +1805,15 @@ impl AssemblyInspectorState {
         pose: TransformSpec,
         record_undo: bool,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
-        let entry = candidate
-            .boards
-            .iter_mut()
-            .find(|b| b.id == board_id)
-            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
-        entry.grounded = grounded;
-        entry.initial_pose = pose;
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if record_undo {
-            if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-                self.undo_stack.remove(0);
-            }
-            self.undo_stack.push(AssemblyUndoEntry {
-                label: format!("pose edit on '{board_id}'"),
-                spec: prev_spec,
-            });
-            self.redo_stack.clear();
-        }
-        self.mark_mutated();
-        self.panel_plan = None;
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::SetBoardPose {
+                board_id: board_id.to_owned(),
+                grounded,
+                pose,
+            },
+            record_undo.then(|| format!("pose edit on '{board_id}'")),
+            true,
+        )?;
         self.status_note = Some(format!("Updated pose for '{board_id}'"));
         Ok(())
     }
@@ -1623,40 +1825,23 @@ impl AssemblyInspectorState {
         child_board_id: &str,
         mate: AssemblyMate,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
-        let entry = candidate
-            .boards
-            .iter_mut()
-            .find(|b| b.id == child_board_id)
-            .ok_or_else(|| format!("Board '{child_board_id}' not found"))?;
-        entry.grounded = false;
         let mate_id = mate.id.clone();
-        candidate.mates.push(mate);
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("add mate '{mate_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.panel_plan = None;
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::AddOrUpdateMate {
+                id: Some(mate.id),
+                replace_existing: false,
+                port_a: mate.port_a,
+                port_b: mate.port_b,
+                kind: mate.kind,
+                clocking_mdeg: mate.clocking_mdeg,
+                offset_nm: mate.offset_nm,
+                suppressed: mate.suppressed,
+                unground_bodies: vec![(child_board_id.to_owned(), false)],
+                check_compatibility: false,
+            },
+            Some(format!("add mate '{mate_id}'")),
+            true,
+        )?;
         self.status_note = Some(format!("Added mate '{mate_id}' for '{child_board_id}'"));
         Ok(())
     }
@@ -1664,70 +1849,46 @@ impl AssemblyInspectorState {
     /// Explicitly detach a parametrically mated board into a grounded explicit pose
     /// while preserving its exact resolved 3D transform (both position AND rotation!).
     pub fn detach_board_mate(&mut self, board_id: &str) -> Result<(), String> {
-        let Some(loaded) = &self.loaded else {
-            return Err("No active assembly".into());
+        let pose = {
+            let Some(loaded) = &self.loaded else {
+                return Err("No active assembly".into());
+            };
+            let _entry = loaded
+                .spec
+                .board(board_id)
+                .ok_or_else(|| format!("Board '{board_id}' not found"))?;
+            if !board_is_mated(&loaded.spec, board_id) {
+                self.status_note = Some(format!(
+                    "Board '{board_id}' already uses a grounded explicit pose."
+                ));
+                return Ok(());
+            }
+            let rb = loaded.resolved.boards.get(board_id).ok_or_else(|| {
+                format!("Board '{board_id}' transform is unresolved; cannot detach mate.")
+            })?;
+            let origin_mm = rb.transform.translation;
+            let rot_deg = transform3_to_intrinsic_xyz_deg(&rb.transform);
+            TransformSpec::new(
+                [
+                    Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
+                    Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
+                    Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
+                ],
+                [
+                    Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
+                    Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
+                    Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
+                ],
+            )
         };
-        let _entry = loaded
-            .spec
-            .board(board_id)
-            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
-        if !board_is_mated(&loaded.spec, board_id) {
-            self.status_note = Some(format!(
-                "Board '{board_id}' already uses a grounded explicit pose."
-            ));
-            return Ok(());
-        }
-        let rb = loaded.resolved.boards.get(board_id).ok_or_else(|| {
-            format!("Board '{board_id}' transform is unresolved; cannot detach mate.")
-        })?;
-        let origin_mm = rb.transform.translation;
-        let rot_deg = transform3_to_intrinsic_xyz_deg(&rb.transform);
-        let pose = TransformSpec::new(
-            [
-                Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
-                Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
-                Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
-            ],
-            [
-                Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
-                Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
-                Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
-            ],
-        );
-
-        let Some(loaded_ref) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded_ref.spec.clone();
-        let mut candidate = loaded_ref.spec.clone();
-        candidate.mates.retain(|m| {
-            m.port_a.board_id() != Some(board_id) && m.port_b.board_id() != Some(board_id)
-        });
-        if let Some(entry) = candidate.boards.iter_mut().find(|b| b.id == board_id) {
-            entry.grounded = true;
-            entry.initial_pose = pose;
-        }
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded_mut) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded_mut.spec = candidate;
-        loaded_mut.resolved = resolved;
-        loaded_mut.report = report;
-        loaded_mut.unified_bom = unified_bom;
-        loaded_mut.solve_error = None;
-        loaded_mut.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("detach mate on '{board_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.panel_plan = None;
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::DetachBoardMates {
+                board_id: board_id.to_owned(),
+                pose,
+            },
+            Some(format!("detach mate on '{board_id}'")),
+            true,
+        )?;
         self.status_note = Some(format!(
             "Detached mate for '{board_id}' (preserved resolved 3D transform)."
         ));
@@ -1740,59 +1901,27 @@ impl AssemblyInspectorState {
         editing_id: Option<&str>,
         connection: AssemblyConnection,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
         let ic_id = connection.id().to_owned();
-        if let Some(orig) = editing_id {
-            if let Some(slot) = candidate.connections.iter_mut().find(|ic| ic.id() == orig) {
-                *slot = connection;
-            } else {
-                candidate.connections.push(connection);
-            }
-        } else {
-            candidate.connections.push(connection);
-        }
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("connection '{ic_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::UpsertConnection {
+                editing_id: editing_id.map(str::to_owned),
+                replace_existing: editing_id.is_some(),
+                connection,
+            },
+            Some(format!("connection '{ic_id}'")),
+            false,
+        )?;
         self.status_note = Some(format!("Saved connection '{ic_id}'"));
         Ok(())
     }
 
-    /// Delete a connection by ID and live re-solve.
+    /// Delete a connection by ID transactionally and live re-solve.
     pub fn remove_connection(&mut self, id: &str) -> Result<(), String> {
-        if self.loaded.is_none() {
-            return Err("No active assembly".into());
-        }
-        self.record_undo_snapshot(format!("remove connection '{id}'"));
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec.connections.retain(|ic| ic.id() != id);
-        loaded.dirty = true;
-        self.recompute_current()?;
-        self.mark_mutated();
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::RemoveConnection { id: id.to_owned() },
+            Some(format!("remove connection '{id}'")),
+            false,
+        )?;
         self.status_note = Some(format!("Removed connection '{id}'"));
         Ok(())
     }
@@ -1805,76 +1934,51 @@ impl AssemblyInspectorState {
         if bridge.id.trim().is_empty() {
             bridge.id = next_unique_bridge_id(&loaded.spec, &bridge.net_a, &bridge.net_b);
         }
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
         let bridge_id = bridge.id.clone();
-        if candidate.net_bridges.iter().any(|b| b.id == bridge_id) {
-            return Err(format!("NetBridge '{bridge_id}' already exists"));
-        }
-        candidate.net_bridges.push(bridge);
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("add net bridge '{bridge_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::AddOrUpdateNetBridge {
+                id: Some(bridge.id),
+                replace_existing: false,
+                connection_id: bridge.connection_id,
+                board_a: bridge.board_a,
+                net_a: bridge.net_a,
+                board_b: bridge.board_b,
+                net_b: bridge.net_b,
+                purpose: bridge.purpose,
+                note: bridge.note,
+            },
+            Some(format!("add net bridge '{bridge_id}'")),
+            false,
+        )?;
         self.status_note = Some(format!("Added Net Bridge '{bridge_id}'"));
         Ok(bridge_id)
     }
 
-    /// Update the [`NetBridgePurpose`] of an existing [`NetBridge`].
+    /// Update the [`NetBridgePurpose`] of an existing [`NetBridge`] transactionally.
     pub fn set_net_bridge_purpose(
         &mut self,
         id: &str,
         purpose: NetBridgePurpose,
     ) -> Result<(), String> {
-        if self.loaded.is_none() {
-            return Err("No active assembly".into());
-        }
-        self.record_undo_snapshot(format!("update net bridge '{id}'"));
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        let Some(bridge) = loaded.spec.net_bridges.iter_mut().find(|b| b.id == id) else {
-            return Err(format!("NetBridge '{id}' not found"));
-        };
-        bridge.purpose = purpose;
-        loaded.dirty = true;
-        self.recompute_current()?;
-        self.mark_mutated();
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::SetNetBridgePurpose {
+                id: id.to_owned(),
+                purpose,
+            },
+            Some(format!("update net bridge '{id}'")),
+            false,
+        )?;
         self.status_note = Some(format!("Updated Net Bridge '{id}'"));
         Ok(())
     }
 
-    /// Delete a cross-board [`NetBridge`] by ID and re-run ERC.
+    /// Delete a cross-board [`NetBridge`] by ID transactionally and re-run ERC.
     pub fn remove_net_bridge(&mut self, id: &str) -> Result<(), String> {
-        if self.loaded.is_none() {
-            return Err("No active assembly".into());
-        }
-        self.record_undo_snapshot(format!("remove net bridge '{id}'"));
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec.net_bridges.retain(|b| b.id != id);
-        loaded.dirty = true;
-        self.recompute_current()?;
-        self.mark_mutated();
-        self.error = None;
+        self.apply_assembly_command(
+            AssemblyCommand::RemoveNetBridge { id: id.to_owned() },
+            Some(format!("remove net bridge '{id}'")),
+            false,
+        )?;
         self.status_note = Some(format!("Removed Net Bridge '{id}'"));
         Ok(())
     }
@@ -1922,41 +2026,26 @@ impl AssemblyInspectorState {
         port_b: PortRef,
         kind: MateKind,
     ) -> Result<String, String> {
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
-        let mate_id = candidate.next_mate_id("mate_");
-        candidate.mates.push(AssemblyMate {
-            id: mate_id.clone(),
-            port_a,
-            port_b,
-            kind,
-            clocking_mdeg: Angle::ZERO,
-            offset_nm: Nm::ZERO,
-            suppressed: false,
-        });
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
+        let result = self.apply_assembly_command(
+            AssemblyCommand::AddOrUpdateMate {
+                id: None,
+                replace_existing: false,
+                port_a,
+                port_b,
+                kind,
+                clocking_mdeg: Angle::ZERO,
+                offset_nm: Nm::ZERO,
+                suppressed: false,
+                unground_bodies: Vec::new(),
+                check_compatibility: true,
+            },
+            Some("mate".into()),
+            false,
+        )?;
+        let mate_id = result.target_id;
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.label = format!("mate '{mate_id}'");
         }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("mate '{mate_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.error = None;
         self.status_note = Some(format!("Added mate '{mate_id}'"));
         Ok(mate_id)
     }
@@ -6936,38 +7025,94 @@ fn resolve_mechanical_design_path(
     }
 }
 
+fn is_solidcraft_mechanical_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sc") || ext.eq_ignore_ascii_case("solidcraft"))
+}
+
 /// Load all resolvable SolidCraft `.sc` / `.solidcraft` designs for
 /// `spec.linked_mechanicals` (from external paths or in-container `mechanical/`
 /// payloads), reusing `cache` so unchanged designs are never re-opened.
+///
+/// Also returns exact load failure messages keyed by `LinkedMechanicalRef::id`
+/// for any entry whose geometry could not be loaded so ERC surfaces
+/// `assembly.geometry_unavailable`.
 fn load_cached_mechanical_designs(
     spec: &AssemblySpec,
     base_dir: Option<&Path>,
     container_entries: &BTreeMap<String, sparksmith_core::model::PreservedEntry>,
     mechanical_manifest: &[(String, String)],
     cache: &mut MechanicalDesignCache,
-) -> BTreeMap<String, Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>> {
+) -> (
+    BTreeMap<String, Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>>,
+    BTreeMap<String, String>,
+) {
     let container_bytes: BTreeMap<String, &[u8]> = container_entries
         .iter()
         .map(|(k, v)| (k.clone(), v.as_slice()))
         .collect();
     let mut out = BTreeMap::new();
+    let mut load_failures = BTreeMap::new();
     for lm in &spec.linked_mechanicals {
-        if let Some(sc_path) = resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir)
-            && let Ok(loaded) = cache.load(&sc_path, None)
-        {
-            out.insert(lm.id.clone(), loaded);
-            continue;
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(sc_path) = resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir) {
+            if !is_solidcraft_mechanical_path(&sc_path) {
+                errors.push(format!(
+                    "unsupported mechanical format for '{}' (expected .sc or .solidcraft)",
+                    sc_path.display()
+                ));
+            } else {
+                match cache.load(&sc_path, None) {
+                    Ok(loaded) => {
+                        out.insert(lm.id.clone(), loaded);
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(err);
+                    }
+                }
+            }
         }
         if let Some(bytes) = sparksmith_solidcraft::mechanical_mesh::find_container_mechanical_bytes(
             lm,
             &container_bytes,
             mechanical_manifest,
-        ) && let Ok(loaded) = cache.load_bytes(bytes)
-        {
-            out.insert(lm.id.clone(), loaded);
+        ) {
+            match cache.load_bytes(bytes) {
+                Ok(loaded) => {
+                    out.insert(lm.id.clone(), loaded);
+                    continue;
+                }
+                Err(err) => {
+                    errors.push(err);
+                }
+            }
+        } else if let Some(mid) = lm.mechanical_id.as_deref() {
+            if let Some((_, archive_path)) = mechanical_manifest.iter().find(|(id, _)| id == mid) {
+                if !is_solidcraft_mechanical_path(Path::new(archive_path)) {
+                    errors.push(format!(
+                        "embedded mechanical '{mid}' ('{archive_path}') has unsupported format (expected .sc or .solidcraft)"
+                    ));
+                } else {
+                    errors.push(format!(
+                        "embedded mechanical '{mid}' ('{archive_path}') is missing from the project container"
+                    ));
+                }
+            } else {
+                errors.push(format!(
+                    "embedded mechanical '{mid}' (mechanical/{mid}.sc) is missing from the project container"
+                ));
+            }
         }
+        let reason = if errors.is_empty() {
+            "linked mechanical has neither a design_path nor an embedded mechanical_id".to_owned()
+        } else {
+            errors.join("; ")
+        };
+        load_failures.insert(lm.id.clone(), reason);
     }
-    out
+    (out, load_failures)
 }
 
 /// Solve an assembly with real SolidCraft `NamedOrigin` mechanical ports wired
@@ -6983,7 +7128,7 @@ fn solve_assembly_with_options(
     cache: &mut MechanicalDesignCache,
     options: AssemblyCheckOptions,
 ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
-    let loaded_mechs = load_cached_mechanical_designs(
+    let (loaded_mechs, load_failures) = load_cached_mechanical_designs(
         spec,
         base_dir,
         container_entries,
@@ -7006,8 +7151,14 @@ fn solve_assembly_with_options(
             .map_or(Transform3::IDENTITY, |rm| rm.transform);
         mech_meshes.extend(design.to_assembly_solid_meshes(id, &to_assembly));
     }
-    let report =
-        check_resolved_assembly_with_options(spec, &resolved, projects, &mech_meshes, options)?;
+    let report = sparksmith_assembly::erc::check_resolved_assembly_with_mechanical_state(
+        spec,
+        &resolved,
+        projects,
+        &mech_meshes,
+        &load_failures,
+        options,
+    )?;
     let bom = build_unified_bom_with_resolved(spec, &resolved, projects)?;
     Ok((resolved, report, bom))
 }
@@ -7059,6 +7210,37 @@ impl AssemblyInspectorState {
             projects.iter().map(|(k, v)| (k.clone(), v)).collect();
         solve_assembly_with_options(
             spec,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+            AssemblyCheckOptions {
+                check_mating_plugs: self.check_mating_plugs,
+            },
+        )
+    }
+
+    /// Solve a candidate [`AssemblySpec`] against explicit `projects` and embedded
+    /// container mechanicals without mutating `self.loaded`.
+    fn solve_spec_with_projects(
+        &mut self,
+        candidate: &AssemblySpec,
+        projects: &BTreeMap<String, Project>,
+        base_dir: Option<&Path>,
+    ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+        if candidate.boards.is_empty() {
+            return Ok((
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+            ));
+        }
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> =
+            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
+        solve_assembly_with_options(
+            candidate,
             &refs,
             base_dir,
             &self.container_mechanical_entries,
@@ -7258,46 +7440,35 @@ impl AssemblyInspectorState {
         }
         let offset_nm = Nm::from_mm_f64_rounded(offset_mm).map_err(|e| e.to_string())?;
 
-        let Some(loaded) = self.loaded.as_ref() else {
-            return Err("No active assembly".into());
-        };
-        let prev_spec = loaded.spec.clone();
-        let mut candidate = loaded.spec.clone();
-
-        let is_grounded = |spec: &AssemblySpec, id: &str, is_mech: bool| -> bool {
-            if is_mech {
-                spec.linked_mechanicals
-                    .iter()
-                    .find(|m| m.id == id)
-                    .is_some_and(|m| m.grounded)
-            } else {
-                spec.boards
-                    .iter()
-                    .find(|b| b.id == id)
-                    .is_some_and(|b| b.grounded)
-            }
-        };
-        let set_grounded = |spec: &mut AssemblySpec, id: &str, is_mech: bool, grounded: bool| {
-            if is_mech {
-                if let Some(m) = spec.linked_mechanicals.iter_mut().find(|m| m.id == id) {
-                    m.grounded = grounded;
+        let (unground_bodies, mate_id) = {
+            let Some(loaded) = self.loaded.as_ref() else {
+                return Err("No active assembly".into());
+            };
+            let is_grounded = |spec: &AssemblySpec, id: &str, is_mech: bool| -> bool {
+                if is_mech {
+                    spec.linked_mechanicals
+                        .iter()
+                        .find(|m| m.id == id)
+                        .is_some_and(|m| m.grounded)
+                } else {
+                    spec.boards
+                        .iter()
+                        .find(|b| b.id == id)
+                        .is_some_and(|b| b.grounded)
                 }
-            } else if let Some(b) = spec.boards.iter_mut().find(|b| b.id == id) {
-                b.grounded = grounded;
+            };
+            let a_grounded = is_grounded(&loaded.spec, &key_a.0, key_a.1);
+            let b_grounded = is_grounded(&loaded.spec, &key_b.0, key_b.1);
+            let mut unground = Vec::new();
+            if a_grounded && b_grounded {
+                if move_body_a {
+                    unground.push(key_a);
+                } else {
+                    unground.push(key_b);
+                }
             }
+            (unground, loaded.spec.next_mate_id("mate_dim_"))
         };
-
-        let a_grounded = is_grounded(&candidate, &key_a.0, key_a.1);
-        let b_grounded = is_grounded(&candidate, &key_b.0, key_b.1);
-        if a_grounded && b_grounded {
-            if move_body_a {
-                set_grounded(&mut candidate, &key_a.0, key_a.1, false);
-            } else {
-                set_grounded(&mut candidate, &key_b.0, key_b.1, false);
-            }
-        }
-
-        let mate_id = candidate.next_mate_id("mate_dim_");
 
         // Ensure face normals oppose each other for PlanarFlush / Rigid face-to-face
         // mating (`z_a · z_b = -1` in SolidCraft `Snap::Frame` with `flip = false`).
@@ -7339,38 +7510,23 @@ impl AssemblyInspectorState {
         let signed_offset_nm =
             Nm::from_mm_f64_rounded(offset_nm.to_mm_f64() * sign).map_err(|e| e.to_string())?;
 
-        candidate.mates.push(AssemblyMate {
-            id: mate_id.clone(),
-            port_a: result.pick_a.port_ref.clone(),
-            port_b,
-            kind,
-            clocking_mdeg: Angle::ZERO,
-            offset_nm: signed_offset_nm,
-            suppressed: false,
-        });
-
-        let (resolved, report, unified_bom) = self.solve_candidate_on_loaded(&candidate)?;
-        let Some(loaded) = self.loaded.as_mut() else {
-            return Err("No active assembly".into());
-        };
-        loaded.spec = candidate;
-        loaded.resolved = resolved;
-        loaded.report = report;
-        loaded.unified_bom = unified_bom;
-        loaded.solve_error = None;
-        loaded.dirty = true;
-        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("driving mate '{mate_id}'"),
-            spec: prev_spec,
-        });
-        self.redo_stack.clear();
-        self.mark_mutated();
-        self.panel_plan = None;
+        self.apply_assembly_command(
+            AssemblyCommand::AddOrUpdateMate {
+                id: Some(mate_id.clone()),
+                replace_existing: false,
+                port_a: result.pick_a.port_ref.clone(),
+                port_b,
+                kind,
+                clocking_mdeg: Angle::ZERO,
+                offset_nm: signed_offset_nm,
+                suppressed: false,
+                unground_bodies,
+                check_compatibility: false,
+            },
+            Some(format!("driving mate '{mate_id}'")),
+            true,
+        )?;
         self.measure_mate_draft.open = false;
-        self.error = None;
         self.status_note = Some(format!(
             "Created driving mate '{mate_id}' ({:.2} mm) solved live.",
             offset_mm
@@ -9513,6 +9669,196 @@ mod tests {
             has_enclosure_collision(&state),
             "remove_connection dropped embedded enclosure collision"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn undo_of_remove_board_restores_board_mates_connections_and_solves_cleanly() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("controller.sparksmith");
+        let p2 = dir.path().join("sensor.sparksmith");
+        write_demo_board_with_gender(&p1, "Controller", 45.0, 35.0, PortGender::Male)?;
+        write_demo_board_with_gender(&p2, "Sensor", 30.0, 25.0, PortGender::Female)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("undo-remove-board");
+        let b1 = state.add_board_from_path(p1)?;
+        let b2 = state.add_board_from_path(p2)?;
+
+        let (conn1, conn2, orig_rev, orig_status) = {
+            let loaded = state.loaded.as_ref().ok_or("loaded")?;
+            let c1 = board_connector_designators(loaded.projects.get(&b1))
+                .into_iter()
+                .next()
+                .ok_or("no conn1")?;
+            let c2 = board_connector_designators(loaded.projects.get(&b2))
+                .into_iter()
+                .next()
+                .ok_or("no conn2")?;
+            (
+                c1,
+                c2,
+                loaded.board_revisions.get(&b2).cloned(),
+                loaded.board_statuses.get(&b2).cloned(),
+            )
+        };
+
+        state.add_board_mate(
+            &b2,
+            AssemblyMate {
+                id: "m_sensor".into(),
+                port_a: PortRef::component(&b1, &conn1, "mate"),
+                port_b: PortRef::component(&b2, &conn2, "mate"),
+                kind: MateKind::Rigid,
+                clocking_mdeg: Angle::ZERO,
+                offset_nm: Nm::new(10_000_000)?,
+                suppressed: false,
+            },
+        )?;
+        state.upsert_connection(
+            None,
+            AssemblyConnection::DirectMate {
+                id: "b2b_sensor".into(),
+                port_a: PortRef::component(&b1, &conn1, "mate"),
+                port_b: PortRef::component(&b2, &conn2, "mate"),
+                pin_map: PinMapMode::AutoFromGeometry,
+                isolated: false,
+            },
+        )?;
+
+        // Removing b2 prunes b2 and all mates/connections touching it.
+        state.remove_board(&b2)?;
+        {
+            let loaded = state.loaded.as_ref().ok_or("loaded after remove")?;
+            assert_eq!(loaded.spec.boards.len(), 1);
+            assert!(!loaded.projects.contains_key(&b2));
+            assert!(loaded.spec.mates.is_empty());
+            assert!(loaded.spec.connections.is_empty());
+            assert!(loaded.solve_error.is_none());
+        }
+
+        // Undo MUST restore b2's project, drafts, revision, status, mate, connection, and solve cleanly!
+        let undone = state.undo()?;
+        assert!(undone.is_some());
+        {
+            let loaded = state.loaded.as_ref().ok_or("loaded after undo")?;
+            assert_eq!(loaded.spec.boards.len(), 2);
+            assert!(loaded.projects.contains_key(&b2));
+            assert!(loaded.drafts.contains_key(&b2));
+            assert_eq!(loaded.board_revisions.get(&b2).cloned(), orig_rev);
+            assert_eq!(loaded.board_statuses.get(&b2).cloned(), orig_status);
+            assert_eq!(loaded.spec.mates.len(), 1);
+            assert_eq!(loaded.spec.connections.len(), 1);
+            assert_eq!(loaded.resolved.boards.len(), 2);
+            assert!(loaded.solve_error.is_none());
+            loaded.check_release_ready()?;
+        }
+
+        // Redo re-removes b2 cleanly, and a second undo restores it again!
+        assert!(state.redo()?.is_some());
+        assert_eq!(state.loaded.as_ref().map(|l| l.spec.boards.len()), Some(1));
+        assert!(state.undo()?.is_some());
+        assert_eq!(state.loaded.as_ref().map(|l| l.spec.boards.len()), Some(2));
+        assert!(
+            state
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.projects.contains_key(&b2) && l.resolved.boards.len() == 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_undo_preserves_undo_stack_and_current_assembly_state() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("main.sparksmith");
+        write_demo_board_with_gender(&p1, "Main", 40.0, 30.0, PortGender::Male)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("tx-undo");
+        let b1 = state.add_board_from_path(p1)?;
+        let before_spec = state.loaded.as_ref().ok_or("loaded")?.spec.clone();
+
+        // Push a deliberately invalid undo snapshot referencing a missing board.
+        let mut broken_spec = before_spec.clone();
+        broken_spec.boards.push(BoardEntry {
+            id: "ghost".into(),
+            title: None,
+            prefix: None,
+            board_id: Some("ghost".into()),
+            project_path: None,
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
+            thickness_override_nm: None,
+            substrate: BoardSubstrate::Rigid,
+            bend_angle_overrides_mdeg: BTreeMap::new(),
+        });
+        state.undo_stack.push(AssemblyUndoEntry {
+            label: "broken snapshot".into(),
+            spec: broken_spec,
+            restored_boards: BTreeMap::new(),
+        });
+        let stack_len_before = state.undo_stack.len();
+
+        let err = state.undo();
+        assert!(err.is_err(), "undo of unsolvable snapshot must fail");
+        assert_eq!(
+            state.undo_stack.len(),
+            stack_len_before,
+            "failed undo must NOT pop undo_stack"
+        );
+        assert!(state.can_undo());
+        assert!(!state.can_redo());
+        let loaded = state.loaded.as_ref().ok_or("loaded after failed undo")?;
+        assert_eq!(loaded.spec, before_spec);
+        assert!(loaded.projects.contains_key(&b1));
+        assert!(
+            loaded.solve_error.is_none(),
+            "failed undo must leave the current valid assembly solve_error untouched"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn add_port_mate_rejects_incompatible_ports_without_polluting_undo_stack() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("m1.sparksmith");
+        let p2 = dir.path().join("m2.sparksmith");
+        // Same gender (Male + Male) -> incompatible mechanical mate.
+        write_demo_board_with_gender(&p1, "M1", 40.0, 30.0, PortGender::Male)?;
+        write_demo_board_with_gender(&p2, "M2", 40.0, 30.0, PortGender::Male)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("compat-ui");
+        let b1 = state.add_board_from_path(p1)?;
+        let b2 = state.add_board_from_path(p2)?;
+        let (c1, c2) = {
+            let loaded = state.loaded.as_ref().ok_or("loaded")?;
+            (
+                board_connector_designators(loaded.projects.get(&b1))
+                    .into_iter()
+                    .next()
+                    .ok_or("c1")?,
+                board_connector_designators(loaded.projects.get(&b2))
+                    .into_iter()
+                    .next()
+                    .ok_or("c2")?,
+            )
+        };
+        let undo_before = state.undo_stack.len();
+        let res = state.add_port_mate(
+            PortRef::component(&b1, &c1, "mate"),
+            PortRef::component(&b2, &c2, "mate"),
+            MateKind::Rigid,
+        );
+        assert!(res.is_err());
+        assert!(
+            res.err()
+                .unwrap_or_default()
+                .contains("incompatible mate ports")
+        );
+        assert_eq!(state.undo_stack.len(), undo_before);
+        assert!(state.loaded.as_ref().is_some_and(|l| l.spec.mates.is_empty()));
         Ok(())
     }
 }

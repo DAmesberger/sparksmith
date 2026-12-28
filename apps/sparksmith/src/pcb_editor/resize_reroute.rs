@@ -13,7 +13,7 @@ use sparksmith_core::interface::assembly_link::{
     analyze_resize, board_bounds, bounds_shift, outline_shift,
 };
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
-use sparksmith_core::layout::{self, LayoutCommand};
+use sparksmith_core::layout;
 use sparksmith_core::library::Outline;
 use sparksmith_core::model::board::BoardShape;
 use sparksmith_core::{Engine, Id, Operation, Project};
@@ -225,9 +225,9 @@ pub(crate) fn plan_reroute_operations(
         .copied()
         .filter(|id| project.net(*id).is_some())
         .collect();
+    let has_fills = !project.fills.is_empty();
     let mut ops: Vec<Operation> = Vec::new();
     let mut report = None;
-    let mut need_refill = refill_stale_fills && !project.fills.is_empty();
     if !nets.is_empty() {
         project.rules.require().map_err(|e| e.to_string())?;
         let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
@@ -244,28 +244,11 @@ pub(crate) fn plan_reroute_operations(
             strategy.as_ref(),
         )
         .map_err(|e| e.to_string())?;
-
-        if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
-            ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
-                objects: plan.removed_vias,
-            }));
-        }
-        let has_edits = !plan.edits.add.is_empty()
-            || !plan.edits.replace.is_empty()
-            || !plan.edits.remove.is_empty()
-            || !plan.edits.vias.is_empty()
-            || !plan.edits.move_vias.is_empty();
-        if has_edits {
-            ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
-                edits: plan.edits,
-            }));
-        }
-        if plan.refill_pours && !project.fills.is_empty() {
-            need_refill = true;
-        }
-        report = Some(plan.report);
-    }
-    if need_refill {
+        let need_refill = (plan.refill_pours || refill_stale_fills) && has_fills;
+        let (plan_ops, plan_report) = plan.into_operations_with_report(need_refill);
+        ops = plan_ops;
+        report = Some(plan_report);
+    } else if refill_stale_fills && has_fills {
         ops.push(Operation::Fill(FillCommand::Refill {
             target: RefillTarget::Stale,
         }));
@@ -423,6 +406,7 @@ mod tests {
     use super::*;
     use crate::app::ax_harness::{Ax, Fallible};
     use crate::shell::Workspace;
+    use sparksmith_core::layout::LayoutCommand;
     use egui::{Key, Role};
     use sparksmith_core::layout::dimensions::DimensionCommand;
     use sparksmith_core::layout::outline::{BoardCommand, BoardEdit};

@@ -404,8 +404,36 @@ const NOT_LENGTHS: &[(&str, &str)] = &[
     ("library/package_fit.rs LeadFit.rms_mm", COMPUTED),
     ("library/package_fit.rs LeadResidual.error_mm", COMPUTED),
     (
+        "library/pad_table.rs MaskWindowSpec.at",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
+        "library/pad_table.rs MaskWindowSpec.size",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
+        "library/pad_table.rs PadMaskSpec::ExpansionMm.0",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
+        "library/pad_table.rs PadPasteSpec::ReductionMm.0",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
+        "library/pad_table.rs PadRow.mask_expansion_mm",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
         "library/pad_table.rs PadTableReport.envelope_moved_to",
         COMPUTED,
+    ),
+    (
+        "library/pad_table.rs PasteWindowSpec.at",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
+    ),
+    (
+        "library/pad_table.rs PasteWindowSpec.size",
+        "command-input mm specification (not stored in documents; converted to Nm when building pads)",
     ),
     (
         "model/stackup.rs Dielectric.df",

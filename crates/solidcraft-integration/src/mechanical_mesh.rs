@@ -208,6 +208,10 @@ impl LoadedMechanicalDesign {
 #[derive(Clone, Debug, Default)]
 pub struct AssemblyMechanicals {
     pub designs: BTreeMap<String, LoadedMechanicalDesign>,
+    /// Exact load failure reason per `LinkedMechanicalRef::id` for any linked
+    /// mechanical design whose geometry could not be loaded (missing file or
+    /// container entry, unsupported format, parse/evaluation error).
+    pub load_failures: BTreeMap<String, String>,
 }
 
 fn is_solidcraft_path(path: &Path) -> bool {
@@ -262,50 +266,143 @@ fn load_one_linked_mechanical(
     base_dir: Option<&Path>,
     container_bytes: &BTreeMap<String, &[u8]>,
     mechanical_manifest: &[(String, String)],
-) -> Option<LoadedMechanicalDesign> {
-    // 1. Prefer an external `.sc` / `.solidcraft` file on disk when `design_path` resolves.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(raw) = lm
+) -> std::result::Result<LoadedMechanicalDesign, String> {
+    let mut errors: Vec<String> = Vec::new();
+    let trimmed_design_path = lm
         .design_path
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+
+    // 1. Prefer an external `.sc` / `.solidcraft` file on disk when `design_path` resolves.
+    if let Some(raw) = trimmed_design_path {
         let p = Path::new(raw);
-        if is_solidcraft_path(p) {
-            let resolved_path: PathBuf = if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(dir) = base_dir {
-                dir.join(p)
-            } else {
-                p.to_path_buf()
-            };
-            if resolved_path.is_file() {
-                if let Some(path_str) = resolved_path.to_str()
-                    && let Ok((design, _newer)) = LinkedDesign::open(path_str)
-                    && let Ok(loaded) = design.extract_mechanical_bodies(None)
-                {
-                    return Some(loaded);
+        if !is_solidcraft_path(p) {
+            errors.push(format!(
+                "unsupported mechanical format for '{raw}' (expected .sc or .solidcraft)"
+            ));
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let resolved_path: PathBuf = if p.is_absolute() {
+                    p.to_path_buf()
+                } else if let Some(dir) = base_dir {
+                    dir.join(p)
+                } else {
+                    p.to_path_buf()
+                };
+                if !resolved_path.exists() {
+                    errors.push(format!(
+                        "external mechanical file '{}' was not found",
+                        resolved_path.display()
+                    ));
+                } else if !resolved_path.is_file() {
+                    errors.push(format!(
+                        "external mechanical path '{}' is not a regular file",
+                        resolved_path.display()
+                    ));
+                } else {
+                    let mut disk_err: Option<String> = None;
+                    if let Some(path_str) = resolved_path.to_str() {
+                        match LinkedDesign::open(path_str) {
+                            Ok((design, _newer)) => match design.extract_mechanical_bodies(None) {
+                                Ok(loaded) => return Ok(loaded),
+                                Err(e) => {
+                                    disk_err = Some(format!(
+                                        "failed to evaluate '{}': {e}",
+                                        resolved_path.display()
+                                    ));
+                                }
+                            },
+                            Err(e) => {
+                                disk_err = Some(format!(
+                                    "failed to open '{}': {e}",
+                                    resolved_path.display()
+                                ));
+                            }
+                        }
+                    }
+                    match std::fs::read(&resolved_path) {
+                        Ok(bytes) => match LinkedDesign::open_bytes(&bytes) {
+                            Ok(design) => match design.extract_mechanical_bodies(None) {
+                                Ok(loaded) => return Ok(loaded),
+                                Err(e) => {
+                                    disk_err = Some(format!(
+                                        "failed to evaluate '{}': {e}",
+                                        resolved_path.display()
+                                    ));
+                                }
+                            },
+                            Err(e) => {
+                                if disk_err.is_none() {
+                                    disk_err = Some(format!(
+                                        "failed to parse '{}': {e}",
+                                        resolved_path.display()
+                                    ));
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            if disk_err.is_none() {
+                                disk_err = Some(format!(
+                                    "failed to read '{}': {e}",
+                                    resolved_path.display()
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(err) = disk_err {
+                        errors.push(err);
+                    }
                 }
-                if let Ok(bytes) = std::fs::read(&resolved_path)
-                    && let Ok(design) = LinkedDesign::open_bytes(&bytes)
-                    && let Ok(loaded) = design.extract_mechanical_bodies(None)
-                {
-                    return Some(loaded);
-                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                errors.push(format!(
+                    "external mechanical path '{raw}' cannot be read from disk on wasm32"
+                ));
             }
         }
     }
 
     // 2. Fall back to in-container `mechanical/*.sc` bytes when available.
-    if let Some(bytes) = find_container_mechanical_bytes(lm, container_bytes, mechanical_manifest)
-        && let Ok(design) = LinkedDesign::open_bytes(bytes)
-        && let Ok(loaded) = design.extract_mechanical_bodies(None)
-    {
-        return Some(loaded);
+    if let Some(bytes) = find_container_mechanical_bytes(lm, container_bytes, mechanical_manifest) {
+        match LinkedDesign::open_bytes(bytes) {
+            Ok(design) => match design.extract_mechanical_bodies(None) {
+                Ok(loaded) => return Ok(loaded),
+                Err(e) => {
+                    errors.push(format!(
+                        "failed to evaluate embedded mechanical design: {e}"
+                    ));
+                }
+            },
+            Err(e) => {
+                errors.push(format!("failed to parse embedded mechanical design: {e}"));
+            }
+        }
+    } else if let Some(mid) = lm.mechanical_id.as_deref() {
+        if let Some((_, archive_path)) = mechanical_manifest.iter().find(|(id, _)| id == mid) {
+            if !is_solidcraft_path(Path::new(archive_path)) {
+                errors.push(format!(
+                    "embedded mechanical '{mid}' ('{archive_path}') has unsupported format (expected .sc or .solidcraft)"
+                ));
+            } else {
+                errors.push(format!(
+                    "embedded mechanical '{mid}' ('{archive_path}') is missing from the project container"
+                ));
+            }
+        } else {
+            errors.push(format!(
+                "embedded mechanical '{mid}' (mechanical/{mid}.sc) is missing from the project container"
+            ));
+        }
     }
 
-    None
+    if errors.is_empty() {
+        Err("linked mechanical has neither a design_path nor an embedded mechanical_id".into())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 impl AssemblyMechanicals {
@@ -313,8 +410,10 @@ impl AssemblyMechanicals {
     /// `spec.linked_mechanicals`, supporting both external disk paths (relative
     /// to `base_dir`) and in-container `mechanical/` archive payloads.
     ///
-    /// Missing, unreadable, or non-SolidCraft entries (such as `.step` / `.glb`)
-    /// are skipped cleanly without panicking.
+    /// Any linked mechanical entry that cannot be loaded (missing file or
+    /// container entry, parse/evaluation error, or unsupported format) is
+    /// recorded in [`Self::load_failures`] keyed by `LinkedMechanicalRef::id`
+    /// so assembly ERC never silently treats an unloadable enclosure as clear.
     pub fn load(
         spec: &AssemblySpec,
         base_dir: Option<&Path>,
@@ -322,14 +421,21 @@ impl AssemblyMechanicals {
         mechanical_manifest: &[(String, String)],
     ) -> Self {
         let mut designs = BTreeMap::new();
+        let mut load_failures = BTreeMap::new();
         for lm in &spec.linked_mechanicals {
-            if let Some(loaded) =
-                load_one_linked_mechanical(lm, base_dir, container_bytes, mechanical_manifest)
-            {
-                designs.insert(lm.id.clone(), loaded);
+            match load_one_linked_mechanical(lm, base_dir, container_bytes, mechanical_manifest) {
+                Ok(loaded) => {
+                    designs.insert(lm.id.clone(), loaded);
+                }
+                Err(reason) => {
+                    load_failures.insert(lm.id.clone(), reason);
+                }
             }
         }
-        Self { designs }
+        Self {
+            designs,
+            load_failures,
+        }
     }
 
     /// Extract SolidCraft `NamedOrigin` ports keyed by `LinkedMechanicalRef::id`
@@ -779,6 +885,115 @@ mod tests {
             report_clear.passed() && !report_clear.has_code("assembly.enclosure_collision_3d"),
             "raised lid should clear with 0 errors, got {:?}",
             report_clear.findings
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_mechanicals_records_load_failures_and_erc_reports_geometry_unavailable()
+    -> TestResult {
+        use sparksmith_assembly::{
+            AssemblyCheckOptions, BoardEntry, BoardSubstrate, FindingSeverity, TransformSpec,
+        };
+        use sparksmith_core::Engine;
+        use sparksmith_core::units::PointNm;
+
+        let dir = tempfile::tempdir()?;
+        let corrupt_path = dir.path().join("corrupt.sc");
+        std::fs::write(&corrupt_path, b"not a valid solidcraft file at all")?;
+
+        let mut proj = Engine::demo()?.project().clone();
+        proj.board_size = PointNm::from_mm_f64_rounded([40.0, 30.0])?;
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &proj);
+
+        let mut spec = AssemblySpec::new(
+            "unloadable-mech-e2e",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: None,
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::new("missing_case", "does-not-exist.sc"));
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::new("corrupt_case", "corrupt.sc"));
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::in_container("missing_embedded", "shell"));
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::new("unsupported_step", "housing.step"));
+
+        let mechanicals = AssemblyMechanicals::load(
+            &spec,
+            Some(dir.path()),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(mechanicals.designs.is_empty());
+        assert_eq!(mechanicals.load_failures.len(), 4);
+        assert!(
+            mechanicals
+                .load_failures
+                .get("missing_case")
+                .is_some_and(|m| m.contains("not found")),
+            "expected missing-file reason, got {:?}",
+            mechanicals.load_failures
+        );
+        assert!(mechanicals.load_failures.contains_key("corrupt_case"));
+        assert!(
+            mechanicals
+                .load_failures
+                .get("missing_embedded")
+                .is_some_and(|m| m.contains("missing from the project container")),
+            "expected missing embedded reason, got {:?}",
+            mechanicals.load_failures
+        );
+        assert!(
+            mechanicals
+                .load_failures
+                .get("unsupported_step")
+                .is_some_and(|m| m.contains("unsupported mechanical format")),
+            "expected unsupported format reason, got {:?}",
+            mechanicals.load_failures
+        );
+
+        let resolved = ResolvedAssembly::solve_with_solver(
+            &spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+        )?;
+        let meshes = mechanicals.solid_meshes(&resolved);
+        assert!(meshes.is_empty());
+
+        let report = sparksmith_assembly::erc::check_resolved_assembly_with_mechanical_state(
+            &spec,
+            &resolved,
+            &projects,
+            &meshes,
+            &mechanicals.load_failures,
+            AssemblyCheckOptions::default(),
+        )?;
+        assert!(
+            !report.passed(),
+            "unloadable mechanical geometry must fail assembly ERC instead of passing with 0 findings"
+        );
+        let unavail: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "assembly.geometry_unavailable")
+            .collect();
+        assert_eq!(unavail.len(), 4, "findings: {:?}", report.findings);
+        assert!(
+            unavail.iter().all(|f| f.severity == FindingSeverity::Error),
+            "all geometry_unavailable findings must be Error severity"
         );
         Ok(())
     }

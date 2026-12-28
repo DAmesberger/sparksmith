@@ -375,30 +375,43 @@ pub fn check_fab_profile_compatibility(
     prepare_fab_order(project, fabricator_id, shipped_profiles).report
 }
 
-fn fills_copper_equal(a: &Project, b: &Project) -> bool {
-    a.fills.len() == b.fills.len()
-        && a.fills.iter().zip(&b.fills).all(|(fa, fb)| {
-            fa.id == fb.id
-                && fa.computed.as_ref().map(|c| &c.regions)
-                    == fb.computed.as_ref().map(|c| &c.regions)
-        })
+fn provider_archive_matches_verified_public(
+    snapshot: &ProductionSnapshot<'_>,
+    provider: FabProviderId,
+    public_pkg: &VerifiedFabPackage,
+) -> bool {
+    // Only a public Gerber+Excellon package (built with zero unverified extra
+    // files) can certify a provider whose own generated output matches it.
+    if public_pkg.provider != FabProviderId::OshPark {
+        return false;
+    }
+    let Ok(provider_pkg) =
+        build_verified_fab_zip_from_snapshot(snapshot, provider, &public_pkg.board_name)
+    else {
+        return false;
+    };
+    provider_pkg.file_names == public_pkg.file_names
+        && provider_pkg.sha256 == public_pkg.sha256
+        && provider_pkg.zip_bytes == public_pkg.zip_bytes
 }
 
 /// Evaluate every enabled provider in `manifest` (in canonical order) using
 /// [`prepare_fab_order`] and return rich per-provider
 /// [`FabCompatibilityEntry`] rows for public, non-E2EE Hub revisions (contract 1.16).
 ///
-/// `fab_zip_readback_verified` MUST be `true` only when
-/// [`build_public_hub_fab_zip`]'s 5 µm geometric `readback::check` passed.
-/// Each entry sets `readback_verified = true` only when the provider is
-/// compatible, `fab_zip_readback_verified` is `true`, AND the provider's
-/// refilled copper pours match the board's stored copper pours contained in
-/// the public Hub ZIP.
+/// `verified_public_zip` MUST come from [`build_public_hub_fab_zip`] (whose
+/// 5 µm geometric `readback::check` passed). Each entry sets
+/// `readback_verified = true` ONLY when the provider is compatible,
+/// `verified_public_zip` is `Some(public_pkg)`, AND building and readback-checking
+/// that provider's own fab archive from its resolved profile snapshot produces the
+/// exact same file set and byte-for-byte contents as `public_pkg` (covering copper,
+/// mask, paste, silk, drill, job, and order notes, and rejecting any unverified or
+/// divergent provider-specific extra files such as PCBWay BOM/CPL or AISLER ODB++).
 pub fn compute_fab_compatibility(
     project: &Project,
     manifest: &FabProvidersManifest,
     shipped_profiles: &[RuleProfile],
-    fab_zip_readback_verified: bool,
+    verified_public_zip: Option<&VerifiedFabPackage>,
 ) -> Vec<FabCompatibilityEntry> {
     manifest
         .providers
@@ -407,11 +420,13 @@ pub fn compute_fab_compatibility(
         .map(|provider| {
             let prepared = prepare_fab_order(project, &provider.fabricator_id, shipped_profiles);
             let compatible = prepared.report.is_orderable();
-            let copper_matches_original = prepared
-                .snapshot()
-                .is_some_and(|snap| fills_copper_equal(project, snap.project()));
-            let readback_verified =
-                compatible && fab_zip_readback_verified && copper_matches_original;
+            let readback_verified = if let (true, Some(public_pkg), Some(snap)) =
+                (compatible, verified_public_zip, prepared.snapshot())
+            {
+                provider_archive_matches_verified_public(snap, provider.id, public_pkg)
+            } else {
+                false
+            };
             let report = prepared.report;
             let profile_id = report.matched_profile_id.unwrap_or_default();
             let profile_name = report.matched_profile_name.unwrap_or_default();
@@ -876,10 +891,11 @@ fn build_verified_fab_zip_from_snapshot_inner(
 }
 
 fn sanitize_stem(board_name: &str, project_name: &str) -> String {
-    let raw = if board_name.trim().is_empty() {
-        project_name
+    let trimmed = board_name.trim();
+    let raw = if trimmed.is_empty() {
+        project_name.trim()
     } else {
-        board_name
+        trimmed
     };
     let mut stem: String = raw
         .chars()
@@ -1393,6 +1409,7 @@ mod tests {
     fn compute_fab_compatibility_emits_rich_entries_and_readback_flag() -> Fallible {
         let project = showcase_project()?;
         let layer_count = project.stackup.copper.len() as u32;
+        let public_pkg = build_public_hub_fab_zip(&project, "Demo Board")?;
         let aisler = make_fab_profile(
             "aisler-2-layer",
             "AISLER 2-layer",
@@ -1409,13 +1426,19 @@ mod tests {
         let pcbway_6 = make_fab_profile("pcbway-6-layer", "PCBWay 6-layer", "pcbway", vec![6])?;
 
         let manifest = FabProvidersManifest::builtin_defaults();
-        let entries =
-            compute_fab_compatibility(&project, &manifest, &[aisler, pcbway_6, oshpark], true);
+        let entries = compute_fab_compatibility(
+            &project,
+            &manifest,
+            &[aisler, pcbway_6, oshpark],
+            Some(&public_pkg),
+        );
         sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries)?;
         assert_eq!(entries.len(), 3);
+        // AISLER is rule-compatible, but its provider archive (ODB++/components.json)
+        // does not match the Gerber-only public Hub ZIP -> readback_verified MUST be false.
         assert_eq!(entries[0].provider, "aisler");
         assert!(entries[0].compatible);
-        assert!(entries[0].readback_verified);
+        assert!(!entries[0].readback_verified);
         assert_eq!(entries[0].profile_id, "aisler-2-layer");
         assert_eq!(entries[0].profile_name, "AISLER 2-layer");
         assert_eq!(entries[0].failure_count, 0);
@@ -1429,11 +1452,13 @@ mod tests {
         assert!(entries[1].failure_count >= 1);
         assert!(!entries[1].failure_summaries.is_empty());
 
+        // OSH Park has zero extra unverified files and identical Gerber/drill/job
+        // output to `public_pkg` -> readback_verified MUST be true.
         assert_eq!(entries[2].provider, "oshpark");
         assert!(entries[2].compatible);
         assert!(entries[2].readback_verified);
 
-        // When 5 µm readback failed/was not verified, compatible entries MUST have readback_verified == false.
+        // When 5 µm readback failed/was not verified (`None`), compatible entries MUST have readback_verified == false.
         let aisler_no_rb = make_fab_profile(
             "aisler-2-layer",
             "AISLER 2-layer",
@@ -1446,11 +1471,17 @@ mod tests {
             "oshpark",
             vec![layer_count],
         )?;
-        let entries_no_rb =
-            compute_fab_compatibility(&project, &manifest, &[aisler_no_rb, oshpark_no_rb], false);
+        let entries_no_rb = compute_fab_compatibility(
+            &project,
+            &manifest,
+            &[aisler_no_rb, oshpark_no_rb],
+            None,
+        );
         sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries_no_rb)?;
         assert!(entries_no_rb[0].compatible);
         assert!(!entries_no_rb[0].readback_verified);
+        assert!(entries_no_rb[2].compatible);
+        assert!(!entries_no_rb[2].readback_verified);
 
         // Disabled provider is excluded even when profile matches.
         let mut disabled_manifest = manifest;
@@ -1473,8 +1504,12 @@ mod tests {
             "oshpark",
             vec![layer_count],
         )?;
-        let entries2 =
-            compute_fab_compatibility(&project, &disabled_manifest, &[aisler2, oshpark2], true);
+        let entries2 = compute_fab_compatibility(
+            &project,
+            &disabled_manifest,
+            &[aisler2, oshpark2],
+            Some(&public_pkg),
+        );
         sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries2)?;
         assert_eq!(entries2.len(), 2);
         assert_eq!(entries2[0].provider, "pcbway");
@@ -1482,6 +1517,96 @@ mod tests {
         assert_eq!(entries2[1].provider, "oshpark");
         assert!(entries2[1].compatible);
         assert!(entries2[1].readback_verified);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_fab_compatibility_rejects_divergent_mask_and_extra_provider_files() -> Fallible {
+        let project = showcase_project()?;
+        let layer_count = project.stackup.copper.len() as u32;
+        let public_pkg = build_public_hub_fab_zip(&project, "Demo Board")?;
+        let manifest = FabProvidersManifest::builtin_defaults();
+
+        // 1. All three providers share identical rules with `project`, yet ONLY
+        //    OSH Park's archive matches `public_pkg` (PCBWay adds unverified
+        //    PCBWay_bom.csv + PCBWay_positions.csv; AISLER requires ODB++).
+        let aisler_same = make_fab_profile("aisler-same", "AISLER", "aisler", vec![layer_count])?;
+        let pcbway_same = make_fab_profile("pcbway-same", "PCBWay", "pcbway", vec![layer_count])?;
+        let oshpark_same =
+            make_fab_profile("oshpark-same", "OSH Park", "oshpark", vec![layer_count])?;
+        let entries = compute_fab_compatibility(
+            &project,
+            &manifest,
+            &[aisler_same, pcbway_same.clone(), oshpark_same],
+            Some(&public_pkg),
+        );
+        sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries)?;
+        let by_provider = |id: &str| {
+            entries
+                .iter()
+                .find(|e| e.provider == id)
+                .ok_or_else(|| format!("missing entry for {id}"))
+        };
+        assert!(by_provider("aisler")?.compatible);
+        assert!(
+            !by_provider("aisler")?.readback_verified,
+            "AISLER must not be marked readback_verified against Gerber-only public ZIP"
+        );
+        assert!(by_provider("pcbway")?.compatible);
+        assert!(
+            !by_provider("pcbway")?.readback_verified,
+            "PCBWay must not be marked readback_verified because its archive adds extra BOM/CPL files"
+        );
+        assert!(by_provider("oshpark")?.compatible);
+        assert!(
+            by_provider("oshpark")?.readback_verified,
+            "OSH Park matches the verified public ZIP byte-for-byte"
+        );
+
+        // 2. Divergent non-copper profile rule (solder mask expansion 0 mm vs
+        //    prototype's 0.05 mm): copper fills are identical, preflight passes,
+        //    yet solder mask Gerbers differ -> readback_verified MUST be false.
+        let mut oshpark_diff_mask = make_fab_profile(
+            "oshpark-zero-mask",
+            "OSH Park Zero Mask Expansion",
+            "oshpark",
+            vec![layer_count],
+        )?;
+        oshpark_diff_mask.set(
+            RuleKey::MaskExpansion,
+            RuleEntry::value(RuleValue::Length(Nm::ZERO), "Test zero mask expansion."),
+        )?;
+        let entries_diff_mask = compute_fab_compatibility(
+            &project,
+            &manifest,
+            std::slice::from_ref(&oshpark_diff_mask),
+            Some(&public_pkg),
+        );
+        let osh_mask = entries_diff_mask
+            .iter()
+            .find(|e| e.provider == "oshpark")
+            .ok_or("missing oshpark entry")?;
+        assert!(osh_mask.compatible, "{osh_mask:#?}");
+        assert!(
+            !osh_mask.readback_verified,
+            "divergent solder mask expansion must NOT be marked readback_verified"
+        );
+
+        // 3. Passing a provider archive containing unverified extra files
+        //    (PCBWay BOM/CPL) cannot certify readback_verified for anyone.
+        let pcbway_pkg = build_verified_fab_zip(&project, FabProviderId::PcbWay, "Demo Board")?;
+        let entries_unverified_pkg = compute_fab_compatibility(
+            &project,
+            &manifest,
+            std::slice::from_ref(&pcbway_same),
+            Some(&pcbway_pkg),
+        );
+        assert!(
+            entries_unverified_pkg
+                .iter()
+                .all(|e| !e.readback_verified),
+            "archive with unverified extra BOM/CPL files must never set readback_verified"
+        );
         Ok(())
     }
 
@@ -1851,12 +1976,17 @@ mod tests {
 
         // Public Hub compatibility must NOT claim `readback_verified == true` for a
         // provider whose refilled copper differs from the board's stored copper.
+        let public_pkg = build_public_hub_fab_zip(&project, "Demo Board")?;
+        let mut strict_oshpark = strict_pcbway.clone();
+        strict_oshpark.id = "oshpark-strict-edge".into();
+        strict_oshpark.name = "OSH Park Strict Edge".into();
+        strict_oshpark.fabricator = Some("oshpark".into());
         let manifest = FabProvidersManifest::builtin_defaults();
         let compat = compute_fab_compatibility(
             &project,
             &manifest,
-            std::slice::from_ref(&strict_pcbway),
-            true,
+            &[strict_pcbway, strict_oshpark],
+            Some(&public_pkg),
         );
         let pcbway_entry = compat
             .iter()
@@ -1866,6 +1996,15 @@ mod tests {
         assert!(
             !pcbway_entry.readback_verified,
             "readback_verified must be false when target fab requires refilled copper that differs from stored public ZIP copper"
+        );
+        let oshpark_entry = compat
+            .iter()
+            .find(|e| e.provider == "oshpark")
+            .ok_or("missing oshpark compatibility entry")?;
+        assert!(oshpark_entry.compatible);
+        assert!(
+            !oshpark_entry.readback_verified,
+            "readback_verified must be false for OSH Park when refilled copper differs from stored public ZIP copper"
         );
         Ok(())
     }

@@ -31,6 +31,15 @@ pub struct SnapshotOutput {
     pub som_legend: Option<Value>,
 }
 
+/// Output of [`render_schematic_snapshot`]: PNG bytes plus resolved schematic
+/// sheet identity and printed page count.
+pub struct SchematicSnapshotOutput {
+    pub png: Vec<u8>,
+    pub sheet_name: String,
+    pub sheet_index: usize,
+    pub sheet_count: usize,
+}
+
 /// Minimum and maximum snapshot dimensions supported by the headless renderer.
 pub const MIN_PX: u32 = 64;
 pub const MAX_PX: u32 = 2048;
@@ -272,14 +281,44 @@ pub fn render_project_png_base64(
     Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
-/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project`.
-pub fn render_schematic_png(project: &Project, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project`, optionally
+/// selecting a sheet by name, 1-based page index, or sheet ID (defaulting to
+/// page 1 when `sheet` is `None`).
+pub fn render_schematic_snapshot(
+    project: &Project,
+    sheet: Option<&str>,
+    width_px: u32,
+    height_px: u32,
+) -> Result<SchematicSnapshotOutput> {
     let w = width_px.clamp(MIN_PX, MAX_PX);
     let h = height_px.clamp(MIN_PX, MAX_PX);
-    schematic::render_schematic_png(project, w, h)
+    schematic::render_schematic_snapshot(project, sheet, w, h)
 }
 
-/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project` as standard base64 text.
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project` as standard
+/// base64 text along with `(sheet_name, sheet_index, sheet_count)`.
+pub fn render_schematic_snapshot_base64(
+    project: &Project,
+    sheet: Option<&str>,
+    width_px: u32,
+    height_px: u32,
+) -> Result<(String, String, usize, usize)> {
+    let out = render_schematic_snapshot(project, sheet, width_px, height_px)?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(out.png),
+        out.sheet_name,
+        out.sheet_index,
+        out.sheet_count,
+    ))
+}
+
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project` (page 1).
+pub fn render_schematic_png(project: &Project, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    Ok(render_schematic_snapshot(project, None, width_px, height_px)?.png)
+}
+
+/// Render a pure-Rust 2D schematic sheet PNG snapshot of `project` (page 1) as
+/// standard base64 text.
 pub fn render_schematic_png_base64(
     project: &Project,
     width_px: u32,
@@ -372,6 +411,68 @@ mod tests {
         assert!(sch.starts_with(b"\x89PNG\r\n\x1a\n"));
         let pcb = render_project_png(project, SnapshotMode::ThreeD, SnapshotCamera::Iso, 320, 240)?;
         assert_ne!(sch, pcb, "2D schematic PNG must differ from 3D PCB PNG");
+        Ok(())
+    }
+
+    #[test]
+    fn schematic_snapshot_selects_sheets_by_default_name_index_and_id_and_rejects_unknown()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut engine = sparksmith_core::Engine::demo()?;
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::AddSheet {
+                    name: Some("Power".into()),
+                    paper: None,
+                    orientation: None,
+                },
+            ),
+        )?;
+        let project = engine.project();
+        let sheet2_id = project.sheets.list[1].id;
+
+        // Default (None) -> page 1.
+        let p1 = render_schematic_snapshot(project, None, 320, 240)?;
+        assert!(p1.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(p1.sheet_name, "Sheet 1");
+        assert_eq!(p1.sheet_index, 1);
+        assert_eq!(p1.sheet_count, 2);
+
+        // Select sheet 2 by name (case-insensitive).
+        let by_name = render_schematic_snapshot(project, Some("power"), 320, 240)?;
+        assert_eq!(by_name.sheet_name, "Power");
+        assert_eq!(by_name.sheet_index, 2);
+        assert_eq!(by_name.sheet_count, 2);
+        assert_ne!(
+            p1.png, by_name.png,
+            "sheet 2 render must differ from sheet 1 render"
+        );
+
+        // Select sheet 2 by 1-based page index.
+        let by_idx = render_schematic_snapshot(project, Some("2"), 320, 240)?;
+        assert_eq!(by_idx.sheet_name, "Power");
+        assert_eq!(by_idx.sheet_index, 2);
+        assert_eq!(by_idx.sheet_count, 2);
+        assert_eq!(by_idx.png, by_name.png);
+
+        // Select sheet 2 by explicit sheet ID.
+        let id_sel = format!("id:{}", sheet2_id.0);
+        let by_id = render_schematic_snapshot(project, Some(&id_sel), 320, 240)?;
+        assert_eq!(by_id.sheet_name, "Power");
+        assert_eq!(by_id.sheet_index, 2);
+        assert_eq!(by_id.png, by_name.png);
+
+        // Unknown selector returns a clean error naming available sheets.
+        let err = match render_schematic_snapshot(project, Some("MissingSheet"), 320, 240) {
+            Err(e) => e,
+            Ok(_) => return Err("expected error for unknown sheet selector".into()),
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MissingSheet") && msg.contains("Sheet 1") && msg.contains("Power"),
+            "error must name requested and available sheets, got: {msg}"
+        );
         Ok(())
     }
 }

@@ -1526,7 +1526,7 @@ impl PcbEditor {
             {
                 self.end_route();
             }
-            if self.tool == Tool::PinSwap {
+            if edited && self.tool == Tool::PinSwap {
                 self.exit_pin_swap();
             }
             self.stack = engine.project().stackup.layers();
@@ -2592,6 +2592,12 @@ impl PcbEditor {
     #[cfg(test)]
     pub(crate) fn reviewing(&self) -> bool {
         self.update.is_open()
+    }
+
+    /// Open the Production Files dialog from desktop UI workflows (for example
+    /// the Mission Control card when fabrication export needs user input).
+    pub(crate) fn open_production_dialog(&mut self) {
+        self.open_production();
     }
 
     /// Open the Production dialog for scripted website capture.
@@ -7545,5 +7551,33 @@ mod tests {
         assert_eq!(editor.layer_view(), view);
         // Only the shared toggles reach 2D.
         assert!(editor.layers.courtyard && editor.layers.holes);
+    }
+
+    #[test]
+    fn pin_swap_mode_survives_background_fill_store() -> Result<(), Box<dyn std::error::Error>> {
+        let showcase = Engine::showcase()?;
+        let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
+        let opened = sparksmith_core::format::decode_tree(
+            &tree,
+            sparksmith_core::format::LoadMode::Full,
+        )?;
+        let mut engine = Engine::from_file(opened)?;
+        let mut editor = PcbEditor::default();
+        editor.sync(&engine);
+        editor.tool = Tool::PinSwap;
+
+        let rev_before = engine.revision();
+        assert!(engine.refill_stale()? > 0);
+        assert!(engine.revision() > rev_before);
+        assert!(engine.still_at(rev_before));
+
+        // Background fill store bumps revision() without changing content_revision():
+        // PinSwap tool must stay active (`PE-1`).
+        editor.sync(&engine);
+        assert!(
+            matches!(editor.tool, Tool::PinSwap),
+            "background fill store must not exit PinSwap mode"
+        );
+        Ok(())
     }
 }

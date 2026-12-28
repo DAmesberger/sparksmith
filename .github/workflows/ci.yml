@@ -1,15 +1,68 @@
 name: CI
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      include-windows:
+        description: "Run the Windows test matrix entry in addition to Ubuntu"
+        type: boolean
+        default: false
+permissions:
+  contents: read
 jobs:
-  native-and-wasm:
-    name: native-and-wasm (${{ matrix.os }})
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+  static-gates:
+    name: static-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Cache Cargo registry, git dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Run all fast static gates
+        run: cargo xtask static-gates
+
+  clippy-and-bins:
+    name: clippy-and-bins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Cache Cargo registry, git dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Strict Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      - name: Check shipped binaries without dev-dependencies
+        run: cargo check --locked -p sparksmith -p sparksmith-cli --bins --profile ci
+
+  tests:
+    name: tests (${{ matrix.os }})
     strategy:
       # Each OS reports on its own: a failure on one does not cancel the other.
       fail-fast: false
       matrix:
-        # Windows runs only on pushes to main and manual runs; Ubuntu on
-        # every push, pull request and manual run.
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        # Windows runs on pushes to main, release tags, manual runs, and
+        # reusable-workflow calls that request it; Ubuntu on every run.
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || inputs.include-windows || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))) && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -24,8 +77,9 @@ jobs:
           cache-all-crates: true
           # Keep the build when tests fail, so the next run reuses it.
           cache-on-failure: true
-      # Includes the generator modules: built for wasm32, compared with
-      # the committed library/generators/*/*.wasm (not on Windows) and
-      # their golden cases run natively, under wasmi and under wasm32 wasmi.
-      - name: Verify native code, wasm library and generator modules
-        run: cargo xtask ci
+      # Includes workspace tests, lock/help-registry checks, board parity,
+      # wasm checks and generator modules (built for wasm32, compared with
+      # the committed library/generators/*/*.wasm except on Windows, and
+      # their golden cases run natively, under wasmi and under wasm32 wasmi).
+      - name: Run workspace tests, parity, wasm and generator checks
+        run: cargo xtask ci-tests

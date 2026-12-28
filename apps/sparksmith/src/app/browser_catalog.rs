@@ -877,24 +877,9 @@ impl App {
                 name: None,
             },
         );
-        let applied: Result<(), String> = if self.is_coop_room_active() {
-            if !self.project_sync.coop.is_editing_live() {
-                Err("Co-op Room is read-only or paused; reference layout was not placed.".into())
-            } else {
-                self.coop_apply_local_op(op)
-                    .map(|_| ())
-                    .map_err(|err| format!("Co-op edit refused: {err}"))
-            }
-        } else {
-            let rev = self.engine.revision();
-            self.engine
-                .apply(rev, op)
-                .map(|_| ())
-                .map_err(|err| format!("Could not instantiate reference layout: {err}"))
-        };
+        let applied = self.commit_engine_op(op).map(|_| ());
         match applied {
             Ok(()) => {
-                self.project_workspace.observe_active(&self.engine);
                 self.sources.used(key);
                 self.workspace = Workspace::Schematic;
                 self.say_with(

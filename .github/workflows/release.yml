@@ -2,6 +2,9 @@
 # - the version and update-signing key are checked first with a fast Python 3
 #   script (no Rust compile; matches `cargo xtask release-version` and
 #   `cargo xtask update-signing`);
+# - the full CI suite (`ci.yml`: fmt, static-gates, clippy-and-bins, and Ubuntu
+#   + Windows tests/parity/wasm/generators) must pass on the tagged commit
+#   before any package is built, signed or drafted;
 # - each system's package is built for the update check and tried, as
 #   packages.yml does, and kept as an artifact;
 # - a separate job, which runs nothing it downloads, writes SHA256SUMS.txt
@@ -151,8 +154,15 @@ jobs:
             echo "configured=false" >> "$GITHUB_OUTPUT"
           fi
 
-  package:
+  ci-gate:
+    name: CI gate
     needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      include-windows: true
+
+  package:
+    needs: [version, ci-gate]
     name: package (${{ matrix.os }})
     strategy:
       matrix:
@@ -192,7 +202,7 @@ jobs:
           compression-level: 0
 
   package-macos:
-    needs: version
+    needs: [version, ci-gate]
     if: needs.version.outputs.macos == 'true'
     name: package (macOS)
     runs-on: mac-build
@@ -266,10 +276,11 @@ jobs:
         run: bash packaging/macos-keychain.sh cleanup
 
   sign:
-    needs: [version, package, package-macos]
+    needs: [version, ci-gate, package, package-macos]
     if: |
       always() &&
       needs.version.result == 'success' &&
+      needs.ci-gate.result == 'success' &&
       needs.package.result == 'success' &&
       (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped')
     runs-on: ubuntu-22.04
@@ -313,10 +324,11 @@ jobs:
           compression-level: 0
 
   draft:
-    needs: [version, sign]
+    needs: [version, ci-gate, sign]
     if: |
       always() &&
       needs.version.result == 'success' &&
+      needs.ci-gate.result == 'success' &&
       needs.sign.result == 'success'
     runs-on: ubuntu-22.04
     permissions:

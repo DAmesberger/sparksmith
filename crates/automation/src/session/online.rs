@@ -384,11 +384,12 @@ impl Session {
                     "total": report.total,
                     "offline": report.offline,
                     "entries": report.results.iter().map(|r| json!({
+                        "library": r.hit.entry.source.library(),
                         "lineage": r.hit.entry.source_lineage,
                         "id": r.id,
                         "review": r.review_label(),
                     })).collect::<Vec<_>>(),
-                    "place": "apply library.place_from_folder {expected_revision, library, lineage, position} (the entry's source library and source_lineage)",
+                    "place": "apply library.place_from_folder {expected_revision, library, lineage, position: [x_mm, y_mm]} (send ALONE — never batch with other ops; library is the 32-hex library ID above; position is [x, y] in mm)",
                 });
                 if let Some(iq) = interpreted_query {
                     online_meta["interpreted_query"] = json!(iq);
@@ -624,6 +625,10 @@ mod tests {
         assert_eq!(
             found["result"]["online"]["entries"][0]["review"],
             "not reviewed"
+        );
+        assert_eq!(
+            found["result"]["online"]["entries"][0]["library"],
+            json!(REGISTRY)
         );
         let place_hint = found["result"]["online"]["place"]
             .as_str()

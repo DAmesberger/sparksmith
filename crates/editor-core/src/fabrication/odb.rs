@@ -38,6 +38,11 @@ use std::fmt::Write as _;
 /// so unconnected component pads (`TOP ... 0 0 ...`) never alias real nets.
 pub const UNCONNECTED_NET_NAME: &str = "$NONE$";
 
+/// ODB++ v8.1 fixed system `.drill` OPTION attribute indices (`plated;non_plated;via`).
+pub(crate) const ODB_DRILL_OPTION_PLATED: u32 = 0;
+pub(crate) const ODB_DRILL_OPTION_NON_PLATED: u32 = 1;
+pub(crate) const ODB_DRILL_OPTION_VIA: u32 = 2;
+
 /// A complete, deterministic ODB++ v8.1 directory tree (`archive path -> bytes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OdbTree {
@@ -804,13 +809,13 @@ pub fn build_mixed_panel_tree(
     }
     put("steps/panel/stephdr", stephdr);
 
-    // Panel perimeter profile
+    // Panel perimeter profile (ODB++ island contours are clockwise)
     let b = resolved.panel_bounds;
     let mut prof = String::from("UNITS=MM\nS P 0\n");
     let _ = writeln!(prof, "OB {} {} I", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
-    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
-    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
     let _ = writeln!(prof, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(prof, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
     let _ = writeln!(prof, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
     prof.push_str("OE\nSE\n");
     put("steps/panel/profile", prof);
@@ -1154,11 +1159,12 @@ fn render_unit_profile(project: &Project) -> Result<String> {
 
 fn render_panel_profile(resolved: &ResolvedPanel) -> String {
     let b = resolved.panel_bounds;
+    // ODB++ island contours are clockwise.
     let mut s = String::from("UNITS=MM\nS P 0\n");
     let _ = writeln!(s, "OB {} {} I", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
-    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
-    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
     let _ = writeln!(s, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
     let _ = writeln!(s, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
     s.push_str("OE\nSE\n");
     s
@@ -1193,25 +1199,65 @@ fn write_odb_contour(out: &mut String, island: bool, start: Point, segs: &[Seg])
     out.push_str("OE\n");
 }
 
+fn ring_signed_area2(ring: &[Point]) -> f64 {
+    let mut area2 = 0.0;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    area2
+}
+
 fn write_polygon_contour(out: &mut String, island: bool, ring: &[Point]) {
-    let Some((first, rest)) = ring.split_first() else {
-        return;
+    let pts = if ring.len() >= 2 && ring.first() == ring.last() {
+        &ring[..ring.len() - 1]
+    } else {
+        ring
     };
-    if rest.len() < 2 {
+    if pts.len() < 3 {
         return;
     }
+    // ODB++ v8.1 surface contour winding: islands (`I`) are clockwise
+    // (negative signed area in Y-up), holes (`H`) are counter-clockwise
+    // (positive signed area in Y-up).
+    let area2 = ring_signed_area2(pts);
+    let reverse = if island { area2 > 0.0 } else { area2 < 0.0 };
     let kind = if island { "I" } else { "H" };
-    let _ = writeln!(out, "OB {} {} {kind}", fmt_mm(first[0]), fmt_mm(first[1]));
-    for p in rest {
-        let _ = writeln!(out, "OS {} {}", fmt_mm(p[0]), fmt_mm(p[1]));
+    if reverse {
+        let first = pts[pts.len() - 1];
+        let _ = writeln!(out, "OB {} {} {kind}", fmt_mm(first[0]), fmt_mm(first[1]));
+        for p in pts[..pts.len() - 1].iter().rev() {
+            let _ = writeln!(out, "OS {} {}", fmt_mm(p[0]), fmt_mm(p[1]));
+        }
+        let _ = writeln!(out, "OS {} {}", fmt_mm(first[0]), fmt_mm(first[1]));
+    } else {
+        let first = pts[0];
+        let _ = writeln!(out, "OB {} {} {kind}", fmt_mm(first[0]), fmt_mm(first[1]));
+        for p in &pts[1..] {
+            let _ = writeln!(out, "OS {} {}", fmt_mm(p[0]), fmt_mm(p[1]));
+        }
+        let _ = writeln!(out, "OS {} {}", fmt_mm(first[0]), fmt_mm(first[1]));
     }
-    let _ = writeln!(out, "OS {} {}", fmt_mm(first[0]), fmt_mm(first[1]));
     out.push_str("OE\n");
 }
 
 // ---------------------------------------------------------------------------
 // Feature file builder (symbol table + attribute table + feature records)
 // ---------------------------------------------------------------------------
+
+/// Typed ODB++ v8.1 feature attribute value.
+///
+/// - `Bool`: emits `<attr_idx>` with no value.
+/// - `Option(idx)`: emits `<attr_idx>=<idx>` directly using the fixed ODB++
+///   system enum option index without writing into the `&` text lookup table.
+/// - `Text(s)`: interns `s` in the `&` text lookup table and emits
+///   `<attr_idx>=<text_idx>` (or `<attr_idx>` if empty).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttrValue<'a> {
+    Bool,
+    Option(u32),
+    Text(&'a str),
+}
 
 struct FeatureWriter {
     symbols: Vec<String>,
@@ -1252,9 +1298,9 @@ impl FeatureWriter {
         self.sym(format!("r{}", fmt_um(dia_mm)))
     }
 
-    fn attr_suffix(&mut self, attrs: &[(&str, &str)]) -> String {
+    fn attr_suffix(&mut self, attrs: &[(&str, AttrValue<'_>)]) -> String {
         let mut parts = Vec::new();
-        for &(k, v) in attrs {
+        for &(k, val) in attrs {
             if k.is_empty() {
                 continue;
             }
@@ -1266,18 +1312,24 @@ impl FeatureWriter {
                 self.attr_name_index.insert(k.to_owned(), id);
                 id
             };
-            if v.is_empty() {
-                parts.push(format!("{ki}"));
-            } else {
-                let vi = if let Some(&id) = self.attr_text_index.get(v) {
-                    id
-                } else {
-                    let id = self.attr_texts.len() as u32;
-                    self.attr_texts.push(v.to_owned());
-                    self.attr_text_index.insert(v.to_owned(), id);
-                    id
-                };
-                parts.push(format!("{ki}={vi}"));
+            match val {
+                AttrValue::Bool => parts.push(format!("{ki}")),
+                AttrValue::Option(opt_idx) => parts.push(format!("{ki}={opt_idx}")),
+                AttrValue::Text(v) => {
+                    if v.is_empty() {
+                        parts.push(format!("{ki}"));
+                    } else {
+                        let vi = if let Some(&id) = self.attr_text_index.get(v) {
+                            id
+                        } else {
+                            let id = self.attr_texts.len() as u32;
+                            self.attr_texts.push(v.to_owned());
+                            self.attr_text_index.insert(v.to_owned(), id);
+                            id
+                        };
+                        parts.push(format!("{ki}={vi}"));
+                    }
+                }
             }
         }
         if parts.is_empty() {
@@ -1287,7 +1339,7 @@ impl FeatureWriter {
         }
     }
 
-    fn line(&mut self, from: Point, to: Point, sym: u32, attrs: &[(&str, &str)]) -> usize {
+    fn line(&mut self, from: Point, to: Point, sym: u32, attrs: &[(&str, AttrValue<'_>)]) -> usize {
         let suffix = self.attr_suffix(attrs);
         let _ = writeln!(
             self.body,
@@ -1309,7 +1361,7 @@ impl FeatureWriter {
         center: Point,
         sym: u32,
         ccw: bool,
-        attrs: &[(&str, &str)],
+        attrs: &[(&str, AttrValue<'_>)],
     ) -> usize {
         let cw = if ccw { "N" } else { "Y" };
         let suffix = self.attr_suffix(attrs);
@@ -1328,7 +1380,7 @@ impl FeatureWriter {
         id
     }
 
-    fn pad(&mut self, at: Point, sym: u32, orient: u8, attrs: &[(&str, &str)]) -> usize {
+    fn pad(&mut self, at: Point, sym: u32, orient: u8, attrs: &[(&str, AttrValue<'_>)]) -> usize {
         let suffix = self.attr_suffix(attrs);
         let _ = writeln!(
             self.body,
@@ -1341,7 +1393,7 @@ impl FeatureWriter {
         id
     }
 
-    fn surface_begin(&mut self, attrs: &[(&str, &str)]) -> usize {
+    fn surface_begin(&mut self, attrs: &[(&str, AttrValue<'_>)]) -> usize {
         let suffix = self.attr_suffix(attrs);
         let _ = writeln!(self.body, "S P 0{suffix}");
         let id = self.feature_count;
@@ -1565,8 +1617,8 @@ fn render_copper_layer(
         };
         let net_name = board.net_token(net);
         for region in regions.iter() {
-            let attrs: Vec<(&str, &str)> = match net_name {
-                Some(tok) => vec![(".net_name", tok)],
+            let attrs: Vec<(&str, AttrValue<'_>)> = match net_name {
+                Some(tok) => vec![(".net_name", AttrValue::Text(tok))],
                 None => Vec::new(),
             };
             let fid = w.surface_begin(&attrs);
@@ -1585,7 +1637,7 @@ fn render_copper_layer(
     for bridge in board.bridges.iter().filter(|b| b.layer == layer) {
         let des = board.designator(bridge.instance);
         let (start, segs) = artwork::outline_path(&bridge.outline, &Transform2::IDENTITY);
-        w.surface_begin(&[(".comp_name", des)]);
+        w.surface_begin(&[(".comp_name", AttrValue::Text(des))]);
         write_odb_contour(&mut w.body, true, start, &segs);
         w.surface_end();
     }
@@ -1593,8 +1645,8 @@ fn render_copper_layer(
     // 3. Tracks
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
         let sym = w.round_sym(track.width_mm());
-        let attrs: Vec<(&str, &str)> = match board.net_token(Some(track.net)) {
-            Some(tok) => vec![(".net_name", tok)],
+        let attrs: Vec<(&str, AttrValue<'_>)> = match board.net_token(Some(track.net)) {
+            Some(tok) => vec![(".net_name", AttrValue::Text(tok))],
             None => Vec::new(),
         };
         let fid = w.line(track.start_mm(), track.end_mm(), sym, &attrs);
@@ -1605,11 +1657,11 @@ fn render_copper_layer(
     let stack = project.stackup.layers();
     for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         let sym = w.round_sym(via.diameter_mm());
-        let mut attrs: Vec<(&str, &str)> = Vec::with_capacity(2);
+        let mut attrs: Vec<(&str, AttrValue<'_>)> = Vec::with_capacity(2);
         if let Some(tok) = board.net_token(Some(via.net)) {
-            attrs.push((".net_name", tok));
+            attrs.push((".net_name", AttrValue::Text(tok)));
         }
-        attrs.push((".via", ""));
+        attrs.push((".via", AttrValue::Bool));
         let fid = w.pad(via.position_mm(), sym, 0, &attrs);
         net_fids.push((via.net, fid));
     }
@@ -1650,18 +1702,18 @@ fn render_copper_layer(
             .get(&(pad.instance, pad.pad.id))
             .map(String::as_str)
             .unwrap_or("");
-        let mut attrs: Vec<(&str, &str)> = Vec::new();
+        let mut attrs: Vec<(&str, AttrValue<'_>)> = Vec::new();
         if let Some(tok) = net_name {
-            attrs.push((".net_name", tok));
+            attrs.push((".net_name", AttrValue::Text(tok)));
         }
         if !des.is_empty() {
-            attrs.push((".comp_name", des));
+            attrs.push((".comp_name", AttrValue::Text(des)));
         }
         if !label.is_empty() {
-            attrs.push((".pad_name", label));
+            attrs.push((".pad_name", AttrValue::Text(label)));
         }
         if matches!(pad.pad.kind, PadKind::Smd | PadKind::ExposedThermal) {
-            attrs.push((".smd", ""));
+            attrs.push((".smd", AttrValue::Bool));
         }
         let fids = emit_odb_land(&mut w, &shape, exact, &pad.pad_transform(), &attrs);
         if let Some(net_id) = pad.net {
@@ -1769,9 +1821,9 @@ fn render_legend_layer(board: &OdbBoard<'_>, side: Layer) -> Result<Option<Strin
             continue;
         }
         let des = graphic.instance().map(|id| board.designator(id));
-        let attrs: Vec<(&str, &str)> = des
+        let attrs: Vec<(&str, AttrValue<'_>)> = des
             .filter(|d| !d.is_empty())
-            .map(|d| vec![(".comp_name", d)])
+            .map(|d| vec![(".comp_name", AttrValue::Text(d))])
             .unwrap_or_default();
         match &graphic.item {
             PlacedItem::Shape {
@@ -1822,7 +1874,7 @@ fn emit_odb_stroke(
     sym: u32,
     start: Point,
     segs: &[Seg],
-    attrs: &[(&str, &str)],
+    attrs: &[(&str, AttrValue<'_>)],
 ) {
     let mut cur = start;
     for seg in segs {
@@ -1869,7 +1921,7 @@ fn emit_odb_land(
     shape: &Shape,
     exact: Option<&Outline>,
     t: &Transform2,
-    attrs: &[(&str, &str)],
+    attrs: &[(&str, AttrValue<'_>)],
 ) -> Vec<usize> {
     if let Some(outline) = exact {
         let (start, segs) = artwork::outline_path(outline, t);
@@ -1954,15 +2006,15 @@ fn render_drill_layer(project: &Project, holes: &[DrillHole], plated: bool) -> R
     for hole in holes.iter().filter(|h| h.plated == plated) {
         let dia = file_size(hole.feature.diameter());
         let sym = w.round_sym(dia);
-        let drill_kind = if hole.plated {
+        let drill_opt = if hole.plated {
             match hole.function {
-                drill::HoleFunction::Via => "via",
-                _ => "plated",
+                drill::HoleFunction::Via => ODB_DRILL_OPTION_VIA,
+                _ => ODB_DRILL_OPTION_PLATED,
             }
         } else {
-            "non_plated"
+            ODB_DRILL_OPTION_NON_PLATED
         };
-        let attrs = [(".drill", drill_kind)];
+        let attrs = [(".drill", AttrValue::Option(drill_opt))];
         match hole.feature {
             HoleFeature::Round { at, .. } => {
                 w.pad(at, sym, 0, &attrs);
@@ -2035,7 +2087,12 @@ fn render_fiducial_copper(fids: &[panel::ResolvedFiducial]) -> String {
     let mut w = FeatureWriter::new();
     for f in fids {
         let sym = w.round_sym(f.pad_dia_mm);
-        w.pad(f.at, sym, 0, &[(".fiducial_name", "panel_fiducial")]);
+        w.pad(
+            f.at,
+            sym,
+            0,
+            &[(".fiducial_name", AttrValue::Text("panel_fiducial"))],
+        );
     }
     w.finish()
 }
@@ -2057,6 +2114,29 @@ struct CompEdaOutput {
     top_components: String,
     bot_components: String,
     eda_data: String,
+}
+
+/// Convert a Sparksmith placement angle (CCW degrees as seen from the top,
+/// where bottom placements reflect across the local X-axis `y -> -y` before
+/// rotating CCW) into the ODB++ v8.1 `CMP` rotation angle (CW degrees, applied
+/// before mirroring in X `x -> -x` when `side == Layer::Bottom`).
+///
+/// Exact matrix equivalence:
+/// - Top (`N`): `R_cw(alpha) = R_ccw(theta)` => `alpha = (360 - theta) mod 360`.
+/// - Bottom (`M`): ODB++ applies `F_x * R_cw(alpha) = R_ccw(alpha) * F_x`,
+///   while Sparksmith applies `R_ccw(theta) * F_y = R_ccw(theta + 180) * F_x`,
+///   so `alpha = (theta + 180) mod 360`.
+pub(crate) fn odb_cmp_rotation_deg(ccw_deg: f64, side: Layer) -> f64 {
+    let raw = match side {
+        Layer::Top => (360.0 - ccw_deg).rem_euclid(360.0),
+        Layer::Bottom => (ccw_deg + 180.0).rem_euclid(360.0),
+    };
+    let rounded = (raw * 1000.0).round() / 1000.0;
+    if rounded >= 360.0 || rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
 }
 
 fn render_components_and_eda(
@@ -2110,12 +2190,13 @@ fn render_components_and_eda(
         } else {
             sanitize_token(&mpn)
         };
+        let odb_rot = odb_cmp_rotation_deg(row.rotation_deg, row.side);
         let _ = writeln!(
             target,
             "CMP {pkg_ref} {} {} {:.3} {mirror} {comp_name} {part_name}",
             fmt_mm(row.x),
             fmt_mm(row.y),
-            row.rotation_deg
+            odb_rot
         );
         let _ = writeln!(target, "PRP VALUE '{}'", row.value.replace('\'', ""));
         let _ = writeln!(target, "PRP PACKAGE '{}'", row.package.replace('\'', ""));
@@ -2181,4 +2262,462 @@ fn render_components_and_eda(
         bot_components: bot,
         eda_data: eda,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::fabrication::{self, Outputs, ProductionSnapshot, readback};
+    use crate::ids::PadId;
+    use crate::library::{Datum, Hole, MaskRule, Pad, PadSide};
+    use crate::model::{Via, ViaFill, ViaSpan, ViaTenting};
+    use crate::units::{Angle, Nm, PointNm};
+    use sparksmith_fabcheck::odb as fab_odb;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// Independent ODB++ v8.1 `CMP` forward transform from package-datum frame
+    /// to board space: rotate clockwise by `rot_cw_deg`, mirror across Y-axis
+    /// (`x -> -x`) when `mirror` is true, then translate by `(x, y)`.
+    fn odb_spec_cmp_apply(comp: &fab_odb::OdbComponent, p_local: Point) -> Point {
+        let (s, c) = comp.rotation.to_radians().sin_cos();
+        let rx = c * p_local[0] + s * p_local[1];
+        let ry = -s * p_local[0] + c * p_local[1];
+        let mx = if comp.mirror { -rx } else { rx };
+        [comp.x + mx, comp.y + ry]
+    }
+
+    fn odb_only_options() -> FabricationOptions {
+        FabricationOptions {
+            outputs: Outputs {
+                gerber: false,
+                drill: false,
+                assembly: false,
+                drawings: false,
+                odb: true,
+                ipc2581: false,
+            },
+            ..FabricationOptions::default()
+        }
+    }
+
+    /// CF-01: Hand-computed fixture test verifying ODB++ v8.1 `CMP` clockwise
+    /// rotation and bottom X-mirror composition across 0°, 45°, 90°, 180°, 270°
+    /// on both top (`N`) and bottom (`M`) sides for an asymmetric footprint pad.
+    #[test]
+    fn cf01_odb_cmp_asymmetric_top_and_bottom_rotations_and_pin_coords() -> TestResult {
+        let engine = Engine::demo()?;
+        let mut base = engine.project().clone();
+        base.board_size = PointNm::from_mm_f64_rounded([40.0, 40.0])?;
+        base.tracks.clear();
+        base.vias.clear();
+        base.fills.clear();
+        base.placements.truncate(1);
+
+        let inst_id = base.placements[0].instance;
+        let inst = base
+            .instance(inst_id)
+            .ok_or("demo placement instance missing")?
+            .clone();
+        let designator = inst.designator.clone();
+        let physical = crate::instances::variants::fitted(&base, &inst)
+            .physical
+            .ok_or("demo instance has no fitted footprint")?;
+        let fp_id = physical.footprint.id;
+        let fp_rev = physical.footprint.revision;
+
+        // Place pad 0 at exact asymmetric datum-frame coordinate (2.0, 1.0) mm
+        // and pad 1 at (-1.5, 0.5) mm with datum at origin 0°.
+        let pin0_local: Point = [2.0, 1.0];
+        let pin1_local: Point = [-1.5, 0.5];
+        {
+            let fp = base
+                .library
+                .footprints
+                .iter_mut()
+                .find(|f| f.id == fp_id && f.revision == fp_rev)
+                .ok_or("footprint not found in library")?;
+            fp.definition.datum = Datum::default();
+            assert!(fp.definition.pads.len() >= 2, "expected at least 2 pads");
+            fp.definition.pads[0].position = PointNm::from_mm_f64_rounded(pin0_local)?;
+            fp.definition.pads[1].position = PointNm::from_mm_f64_rounded(pin1_local)?;
+        }
+
+        let origin: Point = [10.0, 20.0];
+        base.placements[0].position = PointNm::from_mm_f64_rounded(origin)?;
+
+        let s2 = std::f64::consts::FRAC_1_SQRT_2; // sqrt(2) / 2
+        // (side, sparksmith_ccw_deg, expected_odb_cw_deg, expected_mirror, hand_computed_pin0_board)
+        let cases: [(Layer, f64, f64, bool, Point); 10] = [
+            // Top (`N`): R_cw(360 - theta) * (2, 1) + (10, 20)
+            (Layer::Top, 0.0, 0.0, false, [12.0, 21.0]),
+            (
+                Layer::Top,
+                45.0,
+                315.0,
+                false,
+                [10.0 + s2, 20.0 + 3.0 * s2],
+            ),
+            (Layer::Top, 90.0, 270.0, false, [9.0, 22.0]),
+            (Layer::Top, 180.0, 180.0, false, [8.0, 19.0]),
+            (Layer::Top, 270.0, 90.0, false, [11.0, 18.0]),
+            // Bottom (`M`): F_x * R_cw(theta + 180) * (2, 1) + (10, 20)
+            // equals Sparksmith R_ccw(theta) * F_y * (2, 1) + (10, 20).
+            (Layer::Bottom, 0.0, 180.0, true, [12.0, 19.0]),
+            (
+                Layer::Bottom,
+                45.0,
+                225.0,
+                true,
+                [10.0 + 3.0 * s2, 20.0 + s2],
+            ),
+            (Layer::Bottom, 90.0, 270.0, true, [11.0, 22.0]),
+            (Layer::Bottom, 180.0, 0.0, true, [8.0, 21.0]),
+            (Layer::Bottom, 270.0, 90.0, true, [9.0, 18.0]),
+        ];
+
+        let opts = odb_only_options();
+        for (side, ccw_deg, want_odb_rot, want_mirror, want_pin0) in cases {
+            let mut project = base.clone();
+            project.placements[0].layer = side;
+            project.placements[0].rotation_mdeg = Angle::from_degrees_f64_rounded(ccw_deg)?;
+
+            let snapshot = ProductionSnapshot::resolve(&project, None)?;
+            let identity = Identity {
+                name: snapshot.project().name.clone(),
+                ..Identity::default()
+            };
+            let stem = fabrication::base_name(snapshot.project(), &opts)?;
+            let odb_file = archive_file(snapshot.project(), &identity, &opts, &stem)?;
+            let archive = fab_odb::parse_tgz(&odb_file.bytes)?;
+            let pcb = archive.steps.get("pcb").ok_or("missing pcb step")?;
+
+            let comps = match side {
+                Layer::Top => &pcb.components_top,
+                Layer::Bottom => &pcb.components_bot,
+            };
+            let comp = comps
+                .iter()
+                .find(|c| c.name == designator)
+                .ok_or("missing component in ODB++ archive")?;
+
+            assert_eq!(
+                comp.mirror, want_mirror,
+                "side={side:?} ccw={ccw_deg}: wrong mirror flag"
+            );
+            assert!(
+                (comp.rotation - want_odb_rot).abs() < 1e-3,
+                "side={side:?} ccw={ccw_deg}: got ODB rot {}, expected {want_odb_rot}",
+                comp.rotation
+            );
+
+            // Apply true ODB++ v8.1 CMP transform to pin 0 and pin 1 and verify
+            // exact agreement with hand-computed coordinates, TOP pins, and Sparksmith.
+            let got_pin0 = odb_spec_cmp_apply(comp, pin0_local);
+            assert!(
+                (got_pin0[0] - want_pin0[0]).hypot(got_pin0[1] - want_pin0[1]) < 1e-5,
+                "side={side:?} ccw={ccw_deg}: ODB CMP pin0 {got_pin0:?} != hand-computed {want_pin0:?}"
+            );
+            let placed = layout::placed_pads(&project);
+            let ss_pin0 = placed[0].pad_transform().translate;
+            let ss_pin1 = placed[1].pad_transform().translate;
+            assert!(
+                (got_pin0[0] - ss_pin0[0]).hypot(got_pin0[1] - ss_pin0[1]) < 1e-5,
+                "side={side:?} ccw={ccw_deg}: ODB CMP pin0 {got_pin0:?} != Sparksmith {ss_pin0:?}"
+            );
+            let got_pin1 = odb_spec_cmp_apply(comp, pin1_local);
+            assert!(
+                (got_pin1[0] - ss_pin1[0]).hypot(got_pin1[1] - ss_pin1[1]) < 1e-5,
+                "side={side:?} ccw={ccw_deg}: ODB CMP pin1 {got_pin1:?} != Sparksmith {ss_pin1:?}"
+            );
+            assert!(
+                (comp.pins[0].x - want_pin0[0]).hypot(comp.pins[0].y - want_pin0[1]) < 1e-5,
+                "side={side:?} ccw={ccw_deg}: TOP pin0 ({}, {}) != {want_pin0:?}",
+                comp.pins[0].x,
+                comp.pins[0].y
+            );
+
+            // Round-trip readback must pass cleanly.
+            let pairs = vec![(odb_file.name.clone(), odb_file.bytes.clone())];
+            let found = readback::check(
+                &readback::Set {
+                    snapshot: &snapshot,
+                    options: &opts,
+                    identity: &identity,
+                    drawing: None,
+                },
+                &pairs,
+                &mut |_| true,
+            )?;
+            assert!(
+                found.is_empty(),
+                "side={side:?} ccw={ccw_deg}: readback mismatches: {found:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// CF-02: Regression test proving ODB++ `.drill` emits fixed v8.1 system
+    /// OPTION indices (`0=plated`, `1=non_plated`, `2=via`) with no `&` text
+    /// lookup entries even when an NPTH hole appears first (and when a via
+    /// appears before a PTH pad), and readback verifies every hole's plating.
+    #[test]
+    fn cf02_odb_drill_option_indices_when_npth_appears_first() -> TestResult {
+        let engine = Engine::demo()?;
+        let mut project = engine.project().clone();
+        project.board_size = PointNm::from_mm_f64_rounded([40.0, 40.0])?;
+        project.tracks.clear();
+        project.vias.clear();
+        project.fills.clear();
+        project.placements.truncate(1);
+        project.placements[0].position = PointNm::from_mm_f64_rounded([15.0, 15.0])?;
+        project.placements[0].rotation_mdeg = Angle::ZERO;
+        project.placements[0].layer = Layer::Top;
+
+        // 1. Direct `render_drill_layer` test with NPTH FIRST before PTH & Via.
+        let mixed_holes = vec![
+            DrillHole {
+                feature: HoleFeature::Round {
+                    at: [5.0, 5.0],
+                    diameter: 3.2,
+                },
+                plated: false,
+                function: drill::HoleFunction::Mechanical,
+                fill: ViaFill::None,
+                net: None,
+                component: None,
+                pad: None,
+            },
+            DrillHole {
+                feature: HoleFeature::Round {
+                    at: [10.0, 5.0],
+                    diameter: 1.0,
+                },
+                plated: true,
+                function: drill::HoleFunction::ComponentPin,
+                fill: ViaFill::None,
+                net: None,
+                component: None,
+                pad: None,
+            },
+            DrillHole {
+                feature: HoleFeature::Round {
+                    at: [15.0, 5.0],
+                    diameter: 0.3,
+                },
+                plated: true,
+                function: drill::HoleFunction::Via,
+                fill: ViaFill::None,
+                net: None,
+                component: None,
+                pad: None,
+            },
+        ];
+        let npth_text = render_drill_layer(&project, &mixed_holes, false)?;
+        assert!(
+            !npth_text.lines().any(|l| l.starts_with('&')),
+            "NPTH drill features must not emit & text lookup table:\n{npth_text}"
+        );
+        assert!(npth_text.contains("@0 .drill\n"));
+        assert!(
+            npth_text
+                .lines()
+                .any(|l| l.starts_with("P 5.000000 5.000000 ") && l.ends_with(";0=1")),
+            "NPTH hole must use fixed option index 1 (non_plated):\n{npth_text}"
+        );
+
+        let pth_text = render_drill_layer(&project, &mixed_holes, true)?;
+        assert!(
+            !pth_text.lines().any(|l| l.starts_with('&')),
+            "PTH drill features must not emit & text lookup table:\n{pth_text}"
+        );
+        assert!(
+            pth_text
+                .lines()
+                .any(|l| l.starts_with("P 10.000000 5.000000 ") && l.ends_with(";0=0")),
+            "PTH hole must use fixed option index 0 (plated):\n{pth_text}"
+        );
+        assert!(
+            pth_text
+                .lines()
+                .any(|l| l.starts_with("P 15.000000 5.000000 ") && l.ends_with(";0=2")),
+            "Via hole must use fixed option index 2 (via):\n{pth_text}"
+        );
+
+        // Also test via-first ordering in `drill_pth` (the exact CF-02 failure mode
+        // where via previously got index 0 and PTH got index 1 = non_plated).
+        let via_first = vec![mixed_holes[2].clone(), mixed_holes[1].clone()];
+        let via_first_text = render_drill_layer(&project, &via_first, true)?;
+        assert!(!via_first_text.lines().any(|l| l.starts_with('&')));
+        assert!(
+            via_first_text
+                .lines()
+                .any(|l| l.starts_with("P 15.000000 5.000000 ") && l.ends_with(";0=2")),
+            "Via appearing first must still use option index 2:\n{via_first_text}"
+        );
+        assert!(
+            via_first_text
+                .lines()
+                .any(|l| l.starts_with("P 10.000000 5.000000 ") && l.ends_with(";0=0")),
+            "PTH appearing after via must still use option index 0:\n{via_first_text}"
+        );
+
+        // 2. Full project archive test: NPTH pad first in footprint, followed by
+        //    PTH pad, plus a board via.
+        let inst_id = project.placements[0].instance;
+        let inst = project
+            .instance(inst_id)
+            .ok_or("missing demo instance")?
+            .clone();
+        let physical = crate::instances::variants::fitted(&project, &inst)
+            .physical
+            .ok_or("missing demo footprint")?;
+        let fp_id = physical.footprint.id;
+        let fp_rev = physical.footprint.revision;
+        {
+            let fp = project
+                .library
+                .footprints
+                .iter_mut()
+                .find(|f| f.id == fp_id && f.revision == fp_rev)
+                .ok_or("footprint not found")?;
+            fp.definition.datum = Datum::default();
+            // Convert pad 0 into a plated through-hole pad.
+            fp.definition.pads[0].kind = PadKind::PlatedThrough;
+            fp.definition.pads[0].position = PointNm::from_mm_f64_rounded([-2.0, 0.0])?;
+            fp.definition.pads[0].shape = PadShape::Circle {
+                diameter_nm: Nm::from_mm_f64_rounded(1.6)?,
+            };
+            fp.definition.pads[0].hole = Some(Hole::round_mm(0.8, true)?);
+            fp.definition.pads[0].paste = PasteRule::None;
+
+            // Insert an NPTH pad FIRST (index 0) before the PTH pad!
+            let npth_pad = Pad {
+                id: PadId(99),
+                kind: PadKind::NonPlatedHole,
+                fiducial_role: None,
+                terminal: None,
+                number: "MH1".into(),
+                position: PointNm::from_mm_f64_rounded([0.0, 3.0])?,
+                rotation_mdeg: Angle::ZERO,
+                side: PadSide::Top,
+                shape: PadShape::Circle {
+                    diameter_nm: Nm::from_mm_f64_rounded(2.2)?,
+                },
+                hole: Some(Hole::round_mm(1.6, false)?),
+                mask: MaskRule::Inherit,
+                paste: PasteRule::None,
+                vias: Vec::new(),
+            };
+            fp.definition.pads.insert(0, npth_pad);
+            fp.definition.next_local = fp.definition.next_local.max(100);
+        }
+        let net_id = project.nets.first().ok_or("missing demo net")?.id;
+        let via_id = project.next_id;
+        project.next_id += 1;
+        project.vias.push(Via {
+            id: via_id,
+            net: net_id,
+            position: PointNm::from_mm_f64_rounded([25.0, 15.0])?,
+            drill_nm: Nm::from_mm_f64_rounded(0.3)?,
+            diameter_nm: Nm::from_mm_f64_rounded(0.6)?,
+            span: ViaSpan::Through,
+            tenting: ViaTenting::None,
+            fill: ViaFill::None,
+            backdrill: None,
+            locked: false,
+        });
+
+        let opts = odb_only_options();
+        let snapshot = ProductionSnapshot::resolve(&project, None)?;
+        let identity = Identity {
+            name: snapshot.project().name.clone(),
+            ..Identity::default()
+        };
+        let stem = fabrication::base_name(snapshot.project(), &opts)?;
+        let odb_file = archive_file(snapshot.project(), &identity, &opts, &stem)?;
+        let archive = fab_odb::parse_tgz(&odb_file.bytes)?;
+        let pcb = archive.steps.get("pcb").ok_or("missing pcb step")?;
+
+        let lyr_pth = pcb.layers.get("drill_pth").ok_or("missing drill_pth")?;
+        assert!(
+            lyr_pth.attr_texts.is_empty(),
+            "drill_pth must have empty attr_texts: {:?}",
+            lyr_pth.attr_texts
+        );
+        let pth_opts: BTreeSet<&str> = lyr_pth
+            .features
+            .iter()
+            .filter_map(|f| f.attrs().get(".drill").map(String::as_str))
+            .collect();
+        assert_eq!(pth_opts, BTreeSet::from(["0", "2"]));
+
+        let lyr_npth = pcb.layers.get("drill_npth").ok_or("missing drill_npth")?;
+        assert!(
+            lyr_npth.attr_texts.is_empty(),
+            "drill_npth must have empty attr_texts: {:?}",
+            lyr_npth.attr_texts
+        );
+        let npth_opts: BTreeSet<&str> = lyr_npth
+            .features
+            .iter()
+            .filter_map(|f| f.attrs().get(".drill").map(String::as_str))
+            .collect();
+        assert_eq!(npth_opts, BTreeSet::from(["1"]));
+
+        let pairs = vec![(odb_file.name.clone(), odb_file.bytes.clone())];
+        let found = readback::check(
+            &readback::Set {
+                snapshot: &snapshot,
+                options: &opts,
+                identity: &identity,
+                drawing: None,
+            },
+            &pairs,
+            &mut |_| true,
+        )?;
+        assert!(found.is_empty(), "readback mismatches: {found:?}");
+        Ok(())
+    }
+
+    /// CF-06: Verify `write_polygon_contour` normalizes island contours to
+    /// clockwise (`I`) and hole contours to counter-clockwise (`H`).
+    #[test]
+    fn cf06_polygon_contour_winding_is_cw_for_islands_and_ccw_for_holes() {
+        let ccw_square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let cw_square = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
+
+        let parse_ring = |s: &str| -> Vec<Point> {
+            s.lines()
+                .filter_map(|l| {
+                    let parts: Vec<&str> = l.split_whitespace().collect();
+                    match parts.first().copied() {
+                        Some("OB" | "OS") if parts.len() >= 3 => {
+                            Some([parts[1].parse().unwrap_or(0.0), parts[2].parse().unwrap_or(0.0)])
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+
+        for input in [ccw_square, cw_square] {
+            let mut island_out = String::new();
+            write_polygon_contour(&mut island_out, true, &input);
+            let ring = parse_ring(&island_out);
+            assert!(
+                ring_signed_area2(&ring) < 0.0,
+                "island must be clockwise:\n{island_out}"
+            );
+
+            let mut hole_out = String::new();
+            write_polygon_contour(&mut hole_out, false, &input);
+            let ring = parse_ring(&hole_out);
+            assert!(
+                ring_signed_area2(&ring) > 0.0,
+                "hole must be counter-clockwise:\n{hole_out}"
+            );
+        }
+    }
 }

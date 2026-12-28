@@ -504,9 +504,10 @@ fn workflow_run_auto_detect_skips_completed_stages_and_synthesizes_context() -> 
             _ => None,
         })
         .collect();
-    assert_eq!(skipped_events.len(), 2, "{skipped_events:?}");
-    assert_eq!(skipped_events[0].0, STAGE_REQUIREMENTS_AND_PARTS);
-    assert_eq!(skipped_events[1].0, STAGE_SCHEMATIC_AND_ERC);
+    assert_eq!(skipped_events.len(), 3, "{skipped_events:?}");
+    assert_eq!(skipped_events[0].0, "data_collection");
+    assert_eq!(skipped_events[1].0, STAGE_REQUIREMENTS_AND_PARTS);
+    assert_eq!(skipped_events[2].0, STAGE_SCHEMATIC_AND_ERC);
 
     // Verify Stage 3's model prompt received synthesized earlier-stage results AND synthesized brief!
     let stage3_prompt = backend

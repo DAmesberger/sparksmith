@@ -650,11 +650,29 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                         let mut written_doc = document;
                         let first = sparksmith_core::first_save(&mut written_doc, &path, &nonce);
                         if !first.is_empty() {
+                            let was_single_default_name = multi.board_entries.len() == 1
+                                && multi.board_entries[0].id
+                                    == sparksmith_core::format::DEFAULT_BOARD_ID
+                                && multi.board_entries[0].name == multi.name;
                             multi.name = written_doc.project.name.clone();
                             multi.project_id = written_doc.project.production.project_id.clone();
+                            if was_single_default_name {
+                                multi.board_entries[0].name = multi.name.clone();
+                            }
                             for board in multi.boards.values_mut() {
                                 board.project.name = multi.name.clone();
                                 board.project.production.project_id = multi.project_id.clone();
+                            }
+                        } else if let Some(pid) =
+                            written_doc.project.production.project_id.as_ref()
+                        {
+                            if multi.project_id.is_none() {
+                                multi.project_id = Some(pid.clone());
+                            }
+                            for board in multi.boards.values_mut() {
+                                if board.project.production.project_id.is_none() {
+                                    board.project.production.project_id = Some(pid.clone());
+                                }
                             }
                         }
                         let _ = active_id;
@@ -1347,6 +1365,7 @@ impl FileUi {
                     path,
                     identity,
                     revision,
+                    ..
                 } => {
                     self.controller
                         .adopt(revision, Some(path), Some(identity), false)?;
@@ -2301,7 +2320,10 @@ impl FileUi {
                     return;
                 }
                 match result {
-                    Ok((multi, identity)) => {
+                    Ok((mut multi, identity)) => {
+                        if as_copy {
+                            clear_project_id_for_copy(&mut multi);
+                        }
                         if multi.is_default_single_board()
                             && let Some(doc) =
                                 multi.board(sparksmith_core::format::DEFAULT_BOARD_ID)
@@ -2842,6 +2864,17 @@ fn same_content(a: &Document, b: &Document) -> bool {
     Arc::ptr_eq(&a.project, &b.project) && Arc::ptr_eq(&a.drafts, &b.drafts)
 }
 
+/// Clear `project_id` across a loaded container and every board when opening
+/// a file as an untitled copy (`Action::OpenCopy`) so the copy never inherits
+/// the template's identity or assistant chat history and mints a fresh
+/// `project_id` on its first save (`APP-01-b`).
+fn clear_project_id_for_copy(multi: &mut MultiBoardFile) {
+    multi.project_id = None;
+    for board in multi.boards.values_mut() {
+        board.project.production.project_id = None;
+    }
+}
+
 /// The name the project panel proposes: the file's own, else the
 /// project's name ("USB sensor board.sparksmith") without
 /// characters a file name cannot hold, else [`sparksmith_core::UNTITLED`]
@@ -3122,6 +3155,39 @@ mod tests {
         controller.adopt(5, None, None, false)?;
         assert!(!controller.dirty());
         assert!(controller.prompt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn open_copy_clears_project_id_so_first_save_mints_fresh_identity() -> Outcome<()> {
+        let mut file = Engine::demo().map_err(|e| e.to_string())?.to_file();
+        let original_id = "11111111-1111-4111-8111-111111111111".to_owned();
+        file.project.production.project_id = Some(original_id.clone());
+        let mut multi = MultiBoardFile::from_editor_file(file).map_err(|e| e.to_string())?;
+        assert_eq!(multi.project_id.as_deref(), Some(original_id.as_str()));
+
+        clear_project_id_for_copy(&mut multi);
+        assert!(multi.project_id.is_none());
+        for board in multi.boards.values() {
+            assert!(board.project.production.project_id.is_none());
+        }
+
+        let mut doc = multi
+            .board(sparksmith_core::format::DEFAULT_BOARD_ID)
+            .cloned()
+            .ok_or_else(|| "missing default board".to_owned())?
+            .into_document();
+        let first = sparksmith_core::first_save(
+            &mut doc,
+            Path::new("copied-board.sparksmith"),
+            "test-nonce-1",
+        );
+        assert!(!first.is_empty());
+        assert!(doc.project.production.project_id.is_some());
+        assert_ne!(
+            doc.project.production.project_id.as_deref(),
+            Some(original_id.as_str())
+        );
         Ok(())
     }
 }

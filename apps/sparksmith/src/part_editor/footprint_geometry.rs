@@ -92,6 +92,7 @@ fn default_drill(pad: &Pad) -> f64 {
 /// the right plating and both copper layers, surface kinds lose their hole.
 /// A terminal is never inferred from the pad number.
 pub fn set_kind(pad: &mut Pad, kind: PadKind, fallback: Option<PackageTerminalId>) {
+    let prev_kind = pad.kind;
     pad.kind = kind;
     if kind != PadKind::Fiducial {
         pad.fiducial_role = None;
@@ -100,6 +101,13 @@ pub fn set_kind(pad: &mut Pad, kind: PadKind, fallback: Option<PackageTerminalId
         PadKind::Smd | PadKind::ExposedThermal => {
             pad.hole = None;
             pad.terminal = pad.terminal.or(fallback);
+            if matches!(
+                prev_kind,
+                PadKind::PlatedThrough | PadKind::NonPlatedHole | PadKind::Fiducial
+            ) && pad.paste == PasteRule::None
+            {
+                pad.paste = PasteRule::Inherit;
+            }
         }
         PadKind::PlatedThrough | PadKind::NonPlatedHole => {
             // A drill rounded to 0.05 mm is a whole number of nanometres.
@@ -457,15 +465,66 @@ mod tests {
         set_kind(&mut p, PadKind::NonPlatedHole, None);
         assert_eq!(p.terminal, None, "a bare hole lands no terminal");
         assert!(p.hole.is_some_and(|h| !h.plated));
+        assert_eq!(p.paste, PasteRule::None);
         // Back to copper: the terminal comes from the explicit fallback,
-        // never from the number.
+        // never from the number, and default paste is restored.
         set_kind(&mut p, PadKind::Smd, None);
         assert_eq!(p.terminal, None);
         assert!(p.hole.is_none());
+        assert_eq!(p.paste, PasteRule::Inherit);
         set_kind(&mut p, PadKind::Smd, Some(PackageTerminalId(4)));
         assert_eq!(p.terminal, Some(PackageTerminalId(4)));
         set_kind(&mut p, PadKind::Fiducial, None);
         assert_eq!((p.terminal, p.paste.clone()), (None, PasteRule::None));
+        set_kind(&mut p, PadKind::ExposedThermal, None);
+        assert_eq!(p.paste, PasteRule::Inherit);
+    }
+
+    #[test]
+    fn switching_from_non_paste_kind_restores_paste_without_clobbering_smd_overrides() {
+        let defaults = PadDefaults {
+            mask_expansion_nm: nm(0.05),
+            paste_reduction_nm: nm(0.05),
+        };
+        let mut p = pad(PadShape::Rect {
+            size: pt([1.0, 1.0]),
+        });
+        assert_eq!(p.paste, PasteRule::Inherit);
+
+        // Hole -> SMD restores default paste.
+        set_kind(&mut p, PadKind::NonPlatedHole, None);
+        assert_eq!(p.paste, PasteRule::None);
+        set_kind(&mut p, PadKind::Smd, None);
+        assert_eq!(p.paste, PasteRule::Inherit);
+        assert!(!p.paste_openings(&defaults, CHORD).is_empty());
+
+        // Fiducial -> ExposedThermal restores default paste.
+        set_kind(&mut p, PadKind::Fiducial, None);
+        assert_eq!(p.paste, PasteRule::None);
+        set_kind(&mut p, PadKind::ExposedThermal, None);
+        assert_eq!(p.paste, PasteRule::Inherit);
+        assert!(!p.paste_openings(&defaults, CHORD).is_empty());
+
+        // Hole -> PlatedThrough -> SMD also restores default paste.
+        set_kind(&mut p, PadKind::NonPlatedHole, None);
+        set_kind(&mut p, PadKind::PlatedThrough, None);
+        assert_eq!(p.paste, PasteRule::None);
+        set_kind(&mut p, PadKind::Smd, None);
+        assert_eq!(p.paste, PasteRule::Inherit);
+
+        // Explicit user paste overrides on SMD/ExposedThermal are preserved when
+        // switching between SMD and ExposedThermal.
+        p.paste = PasteRule::None;
+        set_kind(&mut p, PadKind::ExposedThermal, None);
+        assert_eq!(p.paste, PasteRule::None);
+        set_kind(&mut p, PadKind::Smd, None);
+        assert_eq!(p.paste, PasteRule::None);
+
+        p.paste = PasteRule::Reduction(nm(0.1));
+        set_kind(&mut p, PadKind::ExposedThermal, None);
+        assert_eq!(p.paste, PasteRule::Reduction(nm(0.1)));
+        set_kind(&mut p, PadKind::Smd, None);
+        assert_eq!(p.paste, PasteRule::Reduction(nm(0.1)));
     }
 
     #[test]

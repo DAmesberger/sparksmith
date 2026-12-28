@@ -247,7 +247,7 @@
       "module": "assist",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "f4a74bbffa04b3c9",
+      "schema_digest": "66e4ccbbe4b368d4",
       "examples": []
     }
   },
@@ -261,7 +261,49 @@
       "module": "assist",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "e25142077f5a6f5b",
+      "schema_digest": "c4e5abfbf47a9623",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.file_read",
+    "title": "Read lines of a text file in a granted folder",
+    "summary": "Read a bounded slice of lines from a text file inside a granted folder.",
+    "since": "0.3.8",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "3dc17879bc0cb2b7",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.folder_list",
+    "title": "List files in a granted folder",
+    "summary": "List files and subdirectories inside folders granted to this session.",
+    "since": "0.3.8",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7101a164a8dbce3f",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.folder_search",
+    "title": "Search text files in a granted folder",
+    "summary": "Search text files inside folders granted to this session for a substring.",
+    "since": "0.3.8",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "dfa447c6e1f3575c",
       "examples": []
     }
   },
@@ -3880,7 +3922,7 @@
       "module": "plan",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "91921e074f57057d",
+      "schema_digest": "64748700e7978c8e",
       "examples": []
     }
   },
@@ -5484,7 +5526,7 @@
       "module": "view",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "509ec738a5e23d27",
+      "schema_digest": "b3619fdbb0001028",
       "examples": []
     }
   },

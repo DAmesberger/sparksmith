@@ -881,59 +881,7 @@ impl App {
                     ctx.request_repaint();
                 }
                 super::welcome::Choice::BuildBoardWithAi { prompt } => {
-                    self.files.keep_recoveries_for_later();
-                    self.enter_project();
-                    self.assistant.open = true;
-                    self.assistant.folded = false;
-                    let attachments = std::mem::take(&mut self.home_attachments);
-                    let mut inputs = serde_json::Map::new();
-                    let full_brief = if attachments.is_empty() {
-                        prompt
-                    } else {
-                        let names: Vec<String> = attachments
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect();
-                        inputs.insert(
-                            "attachments".to_owned(),
-                            serde_json::Value::Array(
-                                names
-                                    .iter()
-                                    .cloned()
-                                    .map(serde_json::Value::String)
-                                    .collect(),
-                            ),
-                        );
-                        if prompt.trim().is_empty() {
-                            format!("Attached references: {}", names.join(", "))
-                        } else {
-                            format!("{prompt}\n\nAttached references: {}", names.join(", "))
-                        }
-                    };
-                    if !full_brief.is_empty() {
-                        inputs.insert("brief".to_owned(), serde_json::Value::String(full_brief));
-                    }
-                    if let Err(why) = self.workflow_cards.offer_with(
-                        "build-board",
-                        inputs,
-                        "",
-                        Some(&self.engine),
-                    ) {
-                        self.messages
-                            .push(crate::kit::severity::Level::Error, &why, self.now);
-                    }
-                    if self.signed_in_handle().is_none()
-                        && self.assistant.model.is_none()
-                        && !matches!(
-                            self.assistant.conversation.state,
-                            crate::assistant::State::NotSetUp(_)
-                        )
-                    {
-                        self.assistant.conversation.state = crate::assistant::State::NotSetUp(
-                            "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
-                                .to_owned(),
-                        );
-                    }
+                    self.start_home_build_board(prompt);
                 }
                 super::welcome::Choice::OpenFeaturedExample(index) => {
                     if let Some(row) = self.project_sync.featured_examples.get(index).cloned() {
@@ -1099,33 +1047,69 @@ impl App {
         self.issues_column(ctx, column);
     }
 
+    /// Launch the guided `build-board` workflow from Home, attaching any Home
+    /// reference files/folders through [`crate::workflow_cards::WorkflowCards::attach`]
+    /// (never stuffing undeclared `"attachments"` into workflow `inputs`) so
+    /// both the workflow card and the chat grant receive them cleanly (`AUI-3`).
+    pub(super) fn start_home_build_board(&mut self, prompt: String) {
+        self.files.keep_recoveries_for_later();
+        self.enter_project();
+        self.assistant.open = true;
+        self.assistant.folded = false;
+        let attachments = std::mem::take(&mut self.home_attachments);
+        let mut inputs = serde_json::Map::new();
+        let full_brief = if attachments.is_empty() {
+            prompt.clone()
+        } else {
+            self.workflow_cards.attach(&attachments);
+            for path in &attachments {
+                if !self.assistant.files.contains(path) {
+                    self.assistant.files.push(path.clone());
+                }
+            }
+            let names: Vec<String> = attachments
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            if prompt.trim().is_empty() {
+                format!("Attached references: {}", names.join(", "))
+            } else {
+                format!("{prompt}\n\nAttached references: {}", names.join(", "))
+            }
+        };
+        if !full_brief.is_empty() {
+            inputs.insert("brief".to_owned(), serde_json::Value::String(full_brief));
+        }
+        if let Err(why) =
+            self.workflow_cards
+                .offer_with("build-board", inputs, "", Some(&self.engine))
+        {
+            if self.assistant.composer.trim().is_empty() && !prompt.trim().is_empty() {
+                self.assistant.composer = prompt;
+            }
+            self.say(crate::kit::severity::Level::Error, why);
+        }
+        if self.signed_in_handle().is_none()
+            && self.assistant.model.is_none()
+            && !matches!(
+                self.assistant.conversation.state,
+                crate::assistant::State::NotSetUp(_)
+            )
+        {
+            self.assistant.conversation.state = crate::assistant::State::NotSetUp(
+                "Sign in with Sparksmith (free trial & AI credits) or connect your own API key to run the guided PCB build."
+                    .to_owned(),
+            );
+        }
+    }
+
     pub(super) fn apply_floorplan_batch(
         &mut self,
         done_msg: String,
         ops: Vec<sparksmith_core::Operation>,
     ) {
-        let applied: Result<(), String> = if self.is_coop_room_active() {
-            if !self.project_sync.coop.is_editing_live() {
-                Err("Co-op Room is read-only or paused; floorplan edit was not applied.".into())
-            } else {
-                self.coop_apply_automated_ops(ops)
-                    .map(|_| ())
-                    .map_err(|err| format!("Co-op edit refused: {err}"))
-            }
-        } else {
-            let evaluators = sparksmith_core::Evaluators {
-                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-                board: crate::pcb_editor::board_shape::host_evaluator(),
-            };
-            let rev = self.engine.revision();
-            self.engine
-                .apply_all_hosted(rev, ops, evaluators)
-                .map(|_| ())
-                .map_err(|error| crate::refusal::shown_error(&error))
-        };
-        match applied {
-            Ok(()) => {
-                self.project_workspace.observe_active(&self.engine);
+        match self.commit_engine_ops(ops) {
+            Ok(_) => {
                 self.say_with(
                     crate::kit::severity::Level::Ok,
                     done_msg,
@@ -2289,5 +2273,52 @@ mod tests {
                 assert_eq!(c.issues.x_range(), inspector.x_range());
             }
         }
+    }
+
+    /// `AUI-3`: Home Attach + Start Building must attach files via
+    /// `workflow_cards.attach`, offer the `build-board` card cleanly without
+    /// undeclared `"attachments"` inputs, preserve composer chips, and grant
+    /// chat access to the attached file's directory.
+    #[test]
+    fn home_attach_and_start_building_offers_build_board_and_grants_attachment()
+    -> super::super::ax_harness::Fallible {
+        let dir = tempfile::tempdir()?;
+        let ref_path = dir.path().join("esp32-spec.txt");
+        std::fs::write(&ref_path, "3.3V USB-C sensor node")?;
+
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Schematic)?;
+        let offers_before = ax.app.workflow_cards.offers();
+        ax.app.home_attachments.push(ref_path.clone());
+        ax.app
+            .start_home_build_board("Build a compact USB-C sensor board".into());
+
+        assert!(
+            ax.app.home_attachments.is_empty(),
+            "home_attachments should be drained into the workflow session"
+        );
+        assert!(
+            ax.app.workflow_cards.attached().contains(&ref_path),
+            "workflow_cards.attach must record the attached file"
+        );
+        assert!(
+            ax.app.assistant.files.contains(&ref_path),
+            "composer attachment chips must retain the attached file"
+        );
+        assert_eq!(
+            ax.app.workflow_cards.offers(),
+            offers_before + 1,
+            "build-board card must be offered cleanly when references are attached"
+        );
+        let (grant, _) = ax.app.chat_grant().map_err(|e| format!("chat_grant: {e}"))?;
+        let expected_file =
+            std::fs::canonicalize(&ref_path).unwrap_or_else(|_| ref_path.clone());
+        assert!(
+            grant.folders.iter().any(|f| {
+                std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()) == expected_file
+            }),
+            "chat_grant must include the attached reference file: {:?}",
+            grant.folders
+        );
+        Ok(())
     }
 }

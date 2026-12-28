@@ -359,6 +359,9 @@ pub(crate) fn render_snapshot_offscreen(
         height_px,
         view: view_label.to_owned(),
         som_legend: None,
+        sheet_name: None,
+        sheet_index: None,
+        sheet_count: None,
     })
 }
 
@@ -449,6 +452,7 @@ mod tests {
             height_px: Some(320),
             som_overlay: false,
             highlight_nets: Vec::new(),
+            sheet: None,
         };
         let reply = render_snapshot_offscreen(project, &params)
             .map_err(|e| format!("schematic snapshot failed: {}", e.message))?;

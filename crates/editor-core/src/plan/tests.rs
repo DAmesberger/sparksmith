@@ -739,3 +739,119 @@ fn replay_produces_byte_identical_floorplan_and_undo_redo_preserves_state() -> c
 
     Ok(())
 }
+
+#[test]
+fn area_add_adjacent_polygons_snap_to_board_edge_without_corner_coincidence() -> crate::Result<()> {
+    // 1. Two adjacent areas on a 60x40 board where the second polygon's shared
+    //    vertices sit within `BOARD_EDGE_SNAP_MM` (0.001 mm) of the bottom/top
+    //    board edges: both must snap to the same resolved coordinates and reuse
+    //    the existing corners without triggering corner-coincidence errors.
+    let mut engine = Engine::demo()?;
+    apply_plan(
+        &mut engine,
+        PlanCommand::AreaAdd {
+            layer: CopperLayer::Top,
+            name: "LeftZone".into(),
+            points: vec![
+                pt(0.0, 0.0)?,
+                pt(30.0, 0.0)?,
+                pt(30.0, 40.0)?,
+                pt(0.0, 40.0)?,
+            ],
+            uses: vec![AreaUse::Parts],
+            function: Some("power".into()),
+            members: AreaMembers::default(),
+            pour_net: None,
+            purpose: "Left zone".into(),
+            rationale: None,
+        },
+    )?;
+    apply_plan(
+        &mut engine,
+        PlanCommand::AreaAdd {
+            layer: CopperLayer::Top,
+            name: "RightZone".into(),
+            points: vec![
+                pt(30.0, 0.001)?,
+                pt(60.0, 0.001)?,
+                pt(60.0, 39.999)?,
+                pt(30.0, 39.999)?,
+            ],
+            uses: vec![AreaUse::Parts],
+            function: Some("digital".into()),
+            members: AreaMembers::default(),
+            pour_net: None,
+            purpose: "Right zone snapped to board edges".into(),
+            rationale: None,
+        },
+    )?;
+
+    let layer = engine
+        .project()
+        .floorplan
+        .layer(CopperLayer::Top)
+        .ok_or_else(|| missing("Top layer"))?;
+    assert_eq!(layer.areas.len(), 2);
+    assert_eq!(layer.corners.len(), 6);
+    assert_eq!(layer.edges.len(), 7);
+
+    // 2. Non-power-of-10 board width (70x40 mm) where `30.0 / 70.0` quantizes
+    //    in `along_ppm`: adding two adjacent polygons sharing `x = 30.0` on
+    //    top/bottom edges must reuse the quantized corners with zero conflict.
+    let mut engine70 = Engine::demo()?;
+    engine70.apply(
+        engine70.revision(),
+        Operation::Board(BoardCommand::SetRectangle {
+            size: [70.0, 40.0],
+        }),
+    )?;
+    apply_plan(
+        &mut engine70,
+        PlanCommand::AreaAdd {
+            layer: CopperLayer::Top,
+            name: "ZoneA".into(),
+            points: vec![
+                pt(0.0, 0.0)?,
+                pt(30.0, 0.0)?,
+                pt(30.0, 40.0)?,
+                pt(0.0, 40.0)?,
+            ],
+            uses: vec![AreaUse::Parts],
+            function: None,
+            members: AreaMembers::default(),
+            pour_net: None,
+            purpose: "Zone A".into(),
+            rationale: None,
+        },
+    )?;
+    apply_plan(
+        &mut engine70,
+        PlanCommand::AreaAdd {
+            layer: CopperLayer::Top,
+            name: "ZoneB".into(),
+            points: vec![
+                pt(30.0, 0.0)?,
+                pt(70.0, 0.0)?,
+                pt(70.0, 40.0)?,
+                pt(30.0, 40.0)?,
+            ],
+            uses: vec![AreaUse::Parts],
+            function: None,
+            members: AreaMembers::default(),
+            pour_net: None,
+            purpose: "Zone B".into(),
+            rationale: None,
+        },
+    )?;
+
+    let layer70 = engine70
+        .project()
+        .floorplan
+        .layer(CopperLayer::Top)
+        .ok_or_else(|| missing("Top layer"))?;
+    assert_eq!(layer70.areas.len(), 2);
+    assert_eq!(layer70.corners.len(), 6);
+    assert_eq!(layer70.edges.len(), 7);
+
+    Ok(())
+}

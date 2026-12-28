@@ -4,7 +4,7 @@
 //!
 //! Reads part-owned [`MatingPort`](crate::library::port::MatingPort) frames
 //! directly through the canonical [`crate::layout::model_to_board`] 3D
-//! transform so 2D placement, 3D enclosure datums, and mating-plug collision
+//! transform so 2D placement, 3D linked-design datums, and mating-plug collision
 //! checks share one exact frame of reference.
 use super::place::{LocalPartFootprint, Pose, is_placement_locked};
 use crate::diagnostics::Result;

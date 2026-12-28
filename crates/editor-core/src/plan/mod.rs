@@ -623,6 +623,40 @@ fn area_add(
         }
     }
 
+    let snap_point = |pt: PointNm| -> (CornerPosition, PointNm) {
+        let position = project_onto_board_edge(&board, pt, BOARD_EDGE_SNAP_MM)
+            .unwrap_or(CornerPosition::Free { at: pt });
+        let resolved = resolve_corner_on_board(&board, &position).unwrap_or(pt);
+        (position, resolved)
+    };
+
+    // Snap input vertices onto board edges and resolve them BEFORE corner
+    // lookup / edge splitting so vertices within `BOARD_EDGE_SNAP_MM` (or whose
+    // `along_ppm` quantization shifts by a few nanometres) reuse existing
+    // corners instead of colliding with them in `validate_layer_map`.
+    let mut snapped_pts: Vec<(CornerPosition, PointNm)> = Vec::with_capacity(pts.len());
+    for pt in pts {
+        let entry = snap_point(pt);
+        if snapped_pts.last().is_some_and(|(_, prev)| *prev == entry.1) {
+            continue;
+        }
+        snapped_pts.push(entry);
+    }
+    if snapped_pts.len() > 1
+        && snapped_pts.first().map(|(_, p)| *p) == snapped_pts.last().map(|(_, p)| *p)
+    {
+        snapped_pts.pop();
+    }
+    let snapped_ring: Vec<PointNm> = snapped_pts.iter().map(|(_, p)| *p).collect();
+    if snapped_ring.len() < 3 || snapped_ring.len() > MAX_BOUNDARY_EDGES {
+        return Err(Error::Invalid(format!(
+            "plan: area polygon needs 3..={MAX_BOUNDARY_EDGES} vertices"
+        )));
+    }
+    if polygon_signed_area2(&snapped_ring) == 0 {
+        return Err(Error::Invalid("plan: area polygon has zero area".into()));
+    }
+
     // Collect existing corners on `layer` to subdivide segments at existing corners.
     let existing_corners: Vec<(Id, PointNm)> = project
         .floorplan
@@ -635,18 +669,28 @@ fn area_add(
         })
         .unwrap_or_default();
 
-    let mut ring_pts: Vec<PointNm> = Vec::with_capacity(pts.len());
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        ring_pts.push(a);
+    let mut ring_pts: Vec<(Option<CornerPosition>, PointNm)> =
+        Vec::with_capacity(snapped_pts.len());
+    for i in 0..snapped_pts.len() {
+        let (ref pos_a, a) = snapped_pts[i];
+        let b = snapped_pts[(i + 1) % snapped_pts.len()].1;
+        if ring_pts.last().is_none_or(|(_, prev)| *prev != a) {
+            ring_pts.push((Some(pos_a.clone()), a));
+        }
         let mut mids: Vec<PointNm> = existing_corners
             .iter()
             .filter_map(|(_, p)| point_on_segment_strict(*p, a, b).then_some(*p))
             .collect();
         mids.sort_by_key(|p| dist2(a, *p));
         mids.dedup();
-        ring_pts.extend(mids);
+        for mid in mids {
+            if ring_pts.last().is_none_or(|(_, prev)| *prev != mid) {
+                ring_pts.push((None, mid));
+            }
+        }
+    }
+    if ring_pts.len() > 1 && ring_pts.first().map(|(_, p)| *p) == ring_pts.last().map(|(_, p)| *p) {
+        ring_pts.pop();
     }
 
     let mut created_corners = Vec::new();
@@ -655,10 +699,10 @@ fn area_add(
 
     // Ensure every vertex in `ring_pts` has a PlanCorner (reusing coincident ones
     // and splitting existing unlocked edges when a new corner lands on one).
-    for pt in &ring_pts {
+    for (pos_opt, resolved) in &ring_pts {
         let existing = project.floorplan.layer(layer).and_then(|m| {
             m.corners.iter().find_map(|c| {
-                (resolve_corner_on_board(&board, &c.position) == Some(*pt)).then_some(c.id)
+                (resolve_corner_on_board(&board, &c.position) == Some(*resolved)).then_some(c.id)
             })
         });
         if let Some(cid) = existing {
@@ -666,19 +710,19 @@ fn area_add(
             continue;
         }
 
-        // Check whether `pt` lies on the interior of an existing edge (T-junction).
+        // Check whether `resolved` lies on the interior of an existing edge (T-junction).
         let split_target = project.floorplan.layer(layer).and_then(|m| {
             for edge in &m.edges {
                 let Some(poly) = edge_polyline_on_board(&board, m, edge) else {
                     continue;
                 };
-                // Check if `pt` hits an existing interior bend vertex.
-                if let Some(bend_idx) = edge.bends.iter().position(|b| b == pt) {
+                // Check if `resolved` hits an existing interior bend vertex.
+                if let Some(bend_idx) = edge.bends.iter().position(|b| b == resolved) {
                     return Some((edge.id, edge.locked, SplitAt::Bend(bend_idx)));
                 }
-                // Check if `pt` lies strictly inside segment `k` of `poly`.
+                // Check if `resolved` lies strictly inside segment `k` of `poly`.
                 for (k, seg) in poly.windows(2).enumerate() {
-                    if point_on_segment_strict(*pt, seg[0], seg[1]) {
+                    if point_on_segment_strict(*resolved, seg[0], seg[1]) {
                         return Some((edge.id, edge.locked, SplitAt::Segment(k)));
                     }
                 }
@@ -695,8 +739,9 @@ fn area_add(
         }
 
         let cid = project.allocate()?;
-        let position = project_onto_board_edge(&board, *pt, BOARD_EDGE_SNAP_MM)
-            .unwrap_or(CornerPosition::Free { at: *pt });
+        let position = pos_opt
+            .clone()
+            .unwrap_or_else(|| snap_point(*resolved).0);
         project
             .floorplan
             .layer_mut(layer)
@@ -770,8 +815,8 @@ fn area_add(
             let eid = project.allocate()?;
             let kind = if same_board_edge(
                 &board,
-                ring_pts[i],
-                ring_pts[(i + 1) % ring_pts.len()],
+                ring_pts[i].1,
+                ring_pts[(i + 1) % ring_pts.len()].1,
                 BOARD_EDGE_SNAP_MM,
             ) {
                 PlanEdgeKind::BoardOutline

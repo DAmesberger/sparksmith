@@ -1,4 +1,4 @@
-//! `render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray] [--camera iso|top|bottom] [--width N] [--height N]`
+//! `render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray|schematic] [--sheet NAME|INDEX|ID] [--camera iso|top|bottom] [--width N] [--height N]`
 //! and the headless `WindowHost` powering `view.render_snapshot` under `sparksmith stdio`.
 use crate::{Result, open, print};
 use serde_json::json;
@@ -12,15 +12,22 @@ use sparksmith_solidcraft::snapshot::{
 };
 use std::path::PathBuf;
 
-pub const USAGE: &str = "render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray] [--camera iso|top|bottom] [--width 1200] [--height 800]
-                                   render an offscreen PNG snapshot of the board natively without a display server";
+pub const USAGE: &str = "render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray|schematic] [--sheet NAME|INDEX|ID] [--camera iso|top|bottom] [--width 1200] [--height 800]
+                                   render an offscreen PNG snapshot of the board or a schematic sheet natively without a display server";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliRenderMode {
+    Pcb(RenderMode),
+    Schematic,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct RenderOptions {
     source: String,
     out: PathBuf,
-    mode: RenderMode,
+    mode: CliRenderMode,
     camera: RenderCamera,
+    sheet: Option<String>,
     width: u32,
     height: u32,
 }
@@ -29,8 +36,9 @@ impl RenderOptions {
     fn parse(args: &[String]) -> Result<Self> {
         let mut source: Option<String> = None;
         let mut out: Option<PathBuf> = None;
-        let mut mode: Option<RenderMode> = None;
+        let mut mode: Option<CliRenderMode> = None;
         let mut camera: Option<RenderCamera> = None;
+        let mut sheet: Option<String> = None;
         let mut width: u32 = 1200;
         let mut height: u32 = 800;
 
@@ -44,18 +52,20 @@ impl RenderOptions {
                 "--out" | "-o" => out = Some(PathBuf::from(value("--out")?)),
                 "--mode" => {
                     mode = Some(match value("--mode")?.as_str() {
-                        "3d" => RenderMode::ThreeD,
-                        "layout" => RenderMode::Layout,
-                        "floorplan" => RenderMode::Floorplan,
-                        "copper-xray" | "copper_xray" => RenderMode::CopperXray,
+                        "3d" => CliRenderMode::Pcb(RenderMode::ThreeD),
+                        "layout" => CliRenderMode::Pcb(RenderMode::Layout),
+                        "floorplan" => CliRenderMode::Pcb(RenderMode::Floorplan),
+                        "copper-xray" | "copper_xray" => CliRenderMode::Pcb(RenderMode::CopperXray),
+                        "schematic" => CliRenderMode::Schematic,
                         other => {
                             return Err(format!(
-                                "render: unknown --mode '{other}' (expected 3d, layout, floorplan, or copper-xray)"
+                                "render: unknown --mode '{other}' (expected 3d, layout, floorplan, copper-xray, or schematic)"
                             )
                             .into());
                         }
                     });
                 }
+                "--sheet" => sheet = Some(value("--sheet")?.clone()),
                 "--camera" => {
                     camera = Some(match value("--camera")?.as_str() {
                         "iso" => RenderCamera::Iso,
@@ -96,18 +106,27 @@ impl RenderOptions {
 
         let source = source.ok_or_else(|| format!("render: missing FILE.sparksmith\n  {USAGE}"))?;
         let out = out.ok_or_else(|| format!("render: missing --out OUT.png\n  {USAGE}"))?;
-        let mode = mode.unwrap_or(RenderMode::ThreeD);
+        let mode = match (mode, &sheet) {
+            (Some(m), _) => m,
+            (None, Some(_)) => CliRenderMode::Schematic,
+            (None, None) => CliRenderMode::Pcb(RenderMode::ThreeD),
+        };
+        if sheet.is_some() && mode != CliRenderMode::Schematic {
+            return Err("render: --sheet is only valid with --mode schematic".into());
+        }
         let camera = camera.unwrap_or(match mode {
-            RenderMode::ThreeD => RenderCamera::Iso,
-            RenderMode::Layout | RenderMode::Floorplan | RenderMode::CopperXray => {
-                RenderCamera::Top
-            }
+            CliRenderMode::Pcb(RenderMode::ThreeD) => RenderCamera::Iso,
+            CliRenderMode::Pcb(
+                RenderMode::Layout | RenderMode::Floorplan | RenderMode::CopperXray,
+            )
+            | CliRenderMode::Schematic => RenderCamera::Top,
         });
         Ok(Self {
             source,
             out,
             mode,
             camera,
+            sheet,
             width: width.clamp(snapshot::MIN_PX, snapshot::MAX_PX),
             height: height.clamp(snapshot::MIN_PX, snapshot::MAX_PX),
         })
@@ -117,38 +136,62 @@ impl RenderOptions {
 pub fn run(args: &[String]) -> Result<()> {
     let opts = RenderOptions::parse(args)?;
     let session = open(Some(&opts.source))?;
-    let png = snapshot::render_project_png(
-        session.engine().project(),
-        opts.mode,
-        opts.camera,
-        opts.width,
-        opts.height,
-    )?;
     if let Some(parent) = opts.out.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&opts.out, &png)?;
-    let mode_str = match opts.mode {
-        RenderMode::ThreeD => "3d",
-        RenderMode::Layout => "layout",
-        RenderMode::Floorplan => "floorplan",
-        RenderMode::CopperXray => "copper-xray",
-    };
-    let camera_str = match opts.camera {
-        RenderCamera::Iso => "iso",
-        RenderCamera::Top => "top",
-        RenderCamera::Bottom => "bottom",
-    };
-    print(&json!({
-        "path": opts.out,
-        "mode": mode_str,
-        "camera": camera_str,
-        "width_px": opts.width,
-        "height_px": opts.height,
-        "bytes": png.len(),
-    }))
+
+    match opts.mode {
+        CliRenderMode::Schematic => {
+            let rendered = snapshot::render_schematic_snapshot(
+                session.engine().project(),
+                opts.sheet.as_deref(),
+                opts.width,
+                opts.height,
+            )?;
+            std::fs::write(&opts.out, &rendered.png)?;
+            print(&json!({
+                "path": opts.out,
+                "mode": "schematic",
+                "sheet_name": rendered.sheet_name,
+                "sheet_index": rendered.sheet_index,
+                "sheet_count": rendered.sheet_count,
+                "width_px": opts.width,
+                "height_px": opts.height,
+                "bytes": rendered.png.len(),
+            }))
+        }
+        CliRenderMode::Pcb(pcb_mode) => {
+            let png = snapshot::render_project_png(
+                session.engine().project(),
+                pcb_mode,
+                opts.camera,
+                opts.width,
+                opts.height,
+            )?;
+            std::fs::write(&opts.out, &png)?;
+            let mode_str = match pcb_mode {
+                RenderMode::ThreeD => "3d",
+                RenderMode::Layout => "layout",
+                RenderMode::Floorplan => "floorplan",
+                RenderMode::CopperXray => "copper-xray",
+            };
+            let camera_str = match opts.camera {
+                RenderCamera::Iso => "iso",
+                RenderCamera::Top => "top",
+                RenderCamera::Bottom => "bottom",
+            };
+            print(&json!({
+                "path": opts.out,
+                "mode": mode_str,
+                "camera": camera_str,
+                "width_px": opts.width,
+                "height_px": opts.height,
+                "bytes": png.len(),
+            }))
+        }
+    }
 }
 
 /// Headless snapshot-only `WindowHost` for `sparksmith stdio` sessions.
@@ -239,8 +282,9 @@ mod tests {
         let opts = RenderOptions::parse(&args)?;
         assert_eq!(opts.source, "board.sparksmith");
         assert_eq!(opts.out, PathBuf::from("/tmp/out.png"));
-        assert_eq!(opts.mode, RenderMode::Layout);
+        assert_eq!(opts.mode, CliRenderMode::Pcb(RenderMode::Layout));
         assert_eq!(opts.camera, RenderCamera::Top);
+        assert_eq!(opts.sheet, None);
         assert_eq!(opts.width, 1200);
         assert_eq!(opts.height, 800);
 
@@ -255,8 +299,24 @@ mod tests {
         .map(str::to_owned)
         .collect();
         let xray = RenderOptions::parse(&xray_args)?;
-        assert_eq!(xray.mode, RenderMode::CopperXray);
+        assert_eq!(xray.mode, CliRenderMode::Pcb(RenderMode::CopperXray));
         assert_eq!(xray.camera, RenderCamera::Top);
+
+        let sch_args: Vec<String> = [
+            "board.sparksmith",
+            "--out",
+            "/tmp/sheet2.png",
+            "--mode",
+            "schematic",
+            "--sheet",
+            "Power",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let sch = RenderOptions::parse(&sch_args)?;
+        assert_eq!(sch.mode, CliRenderMode::Schematic);
+        assert_eq!(sch.sheet.as_deref(), Some("Power"));
         Ok(())
     }
 
@@ -377,6 +437,9 @@ mod tests {
         );
         assert_eq!(sch["ok"], true, "schematic snapshot failed: {sch}");
         assert_eq!(sch["result"]["view"], "schematic");
+        assert_eq!(sch["result"]["sheet_name"], "Sheet 1");
+        assert_eq!(sch["result"]["sheet_index"], 1);
+        assert_eq!(sch["result"]["sheet_count"], 1);
         let sch_b64 = sch["result"]["png_base64"]
             .as_str()
             .ok_or("missing schematic png_base64")?;
@@ -438,6 +501,95 @@ mod tests {
             pcb_default_b64, pcb_3d_b64,
             "default pcb snapshot labelled pcb:layout must not render 3D iso!"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn headless_stdio_schematic_snapshot_selects_multi_sheet_and_rejects_unknown() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut engine = Engine::demo()?;
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::AddSheet {
+                    name: Some("Power".into()),
+                    paper: None,
+                    orientation: None,
+                },
+            ),
+        )?;
+        let mut session = Session::new(engine);
+        let mut host = HeadlessRenderHost;
+
+        let p1 = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "schematic",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(p1["ok"], true, "default sheet 1 failed: {p1}");
+        assert_eq!(p1["result"]["sheet_name"], "Sheet 1");
+        assert_eq!(p1["result"]["sheet_index"], 1);
+        assert_eq!(p1["result"]["sheet_count"], 2);
+
+        let by_name = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "schematic",
+                    "sheet": "Power",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(by_name["ok"], true, "sheet by name failed: {by_name}");
+        assert_eq!(by_name["result"]["sheet_name"], "Power");
+        assert_eq!(by_name["result"]["sheet_index"], 2);
+        assert_eq!(by_name["result"]["sheet_count"], 2);
+        assert_ne!(p1["result"]["png_base64"], by_name["result"]["png_base64"]);
+
+        let by_idx = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "schematic",
+                    "sheet": "2",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(by_idx["ok"], true, "sheet by index failed: {by_idx}");
+        assert_eq!(by_idx["result"]["sheet_name"], "Power");
+        assert_eq!(by_idx["result"]["sheet_index"], 2);
+        assert_eq!(by_idx["result"]["png_base64"], by_name["result"]["png_base64"]);
+
+        let bad = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "schematic",
+                    "sheet": "Nope",
+                    "width_px": 320,
+                    "height_px": 240
+                }
+            }),
+        );
+        assert_eq!(bad["ok"], false, "unknown sheet must fail: {bad}");
+        assert_eq!(bad["error"]["code"], "view.unknown_object");
         Ok(())
     }
 }

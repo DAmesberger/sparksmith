@@ -200,92 +200,13 @@ fn run() -> Result<()> {
     match command {
         "ci" | "ci-native" => {
             cargo(&["fmt", "--all", "--", "--check"])?;
-            layers::check()?;
-            core_modules::check()?;
-            connectivity::check()?;
-            route_space::check()?;
-            copper_source::check()?;
-            f64_lengths::check()?;
-            feature_audit::check()?;
-            licences::check()?;
-            brand_crates::check()?;
-            clean_room::check()?;
-            no_builtin_data::check()?;
-            generic_terms::check()?;
-            ui_containers::check()?;
-            ui_forms::check()?;
-            raw_keys::check()?;
-            test_frames::check()?;
-            help::check_offline()?;
-            cargo(&[
-                "clippy",
-                "--locked",
-                "--workspace",
-                "--all-targets",
-                "--profile",
-                "ci",
-                "--",
-                "-D",
-                "warnings",
-            ])?;
-            // The shipped binaries alone, without dev-dependencies: test
-            // fixtures (`sparksmith-core/test-fixtures`) never build into them.
-            cargo(&[
-                "check",
-                "--locked",
-                "-p",
-                "sparksmith",
-                "-p",
-                "sparksmith-cli",
-                "--bins",
-                "--profile",
-                "ci",
-            ])?;
-            // Every test binary runs, so one CI run reports all failures.
-            run_workspace_tests()?;
-            // Reuse the unified `--workspace --profile ci` test binaries (zero
-            // recompilation) to explicitly assert the lock and help-registry
-            // checks ran and passed, and to execute the ignored board-parity test.
-            let bins = WorkspaceTestBins::load()?;
-            bins.run_exact(
-                "sparksmith-automation",
-                TargetKind::Lib,
-                "sparksmith-automation",
-                "session::surface::tests::the_lock_holds",
-                &["SPARKSMITH_SURFACE_UPDATE"],
-                "surface --check",
-            )?;
-            bins.run_exact(
-                "sparksmith-automation",
-                TargetKind::Lib,
-                "sparksmith-automation",
-                "workflow::lock::tests::the_lock_holds",
-                &["SPARKSMITH_WORKFLOWS_UPDATE"],
-                "workflows --check",
-            )?;
-            bins.run_exact(
-                "sparksmith",
-                TargetKind::Bin,
-                "sparksmith-desktop",
-                help::COMMANDS_REGISTRY_TEST,
-                &["SPARKSMITH_UPDATE_HELP"],
-                "help commands registry",
-            )?;
-            bins.run_exact(
-                "sparksmith-automation",
-                TargetKind::Lib,
-                "sparksmith-automation",
-                help::ENTRIES_REGISTRY_TEST,
-                &["SPARKSMITH_UPDATE_HELP"],
-                "help entries registry",
-            )?;
-            board_parity_with_bins(&bins)?;
-            if command == "ci" {
-                wasm()?;
-                generators::check_with_bins(&bins)?;
-            }
-            Ok(())
+            run_static_gates()?;
+            run_clippy_and_bins()?;
+            run_ci_tests(command == "ci")
         }
+        "static-gates" => run_static_gates(),
+        "ci-tests" => run_ci_tests(true),
+        "ci-tests-native" => run_ci_tests(false),
         "board-parity" => board_parity(),
         "wasm" => wasm(),
         "wasm-footprint" => wasm_tests("sparksmith-solidcraft", "footprint::tests", "footprint"),
@@ -305,11 +226,188 @@ fn run() -> Result<()> {
         "raw-keys" => raw_keys::check(),
         "test-frames" => test_frames::check(),
         _ => Err(
-            "usage: cargo xtask agent-bench ARGS | route-grade <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] [--reroute] [--save-import PATH] [--save-rerouted PATH] [--profile ID] [--strict-exit] | route-dataset [--boards N] [--out PATH] [--seed S] [--threads T] [--real-board PATH]... | route-bench [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
+            "usage: cargo xtask agent-bench ARGS | route-grade <board.sparksmith|board.kicad_pcb> [--out-dir DIR] [--json PATH] [--reroute] [--save-import PATH] [--save-rerouted PATH] [--profile ID] [--strict-exit] | route-dataset [--boards N] [--out PATH] [--seed S] [--threads T] [--real-board PATH]... | route-bench [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | static-gates | ci-tests | ci-tests-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
              | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH] | record-website [--shot <slug|view-toggle|all>] [--out <dir>] [--contact-sheet-only] [--list]"
                 .into(),
         ),
+    }
+}
+
+type StaticGate = (&'static str, fn() -> Result<()>);
+
+fn collect_gate_failures(checks: &[StaticGate]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (name, check) in checks {
+        if let Err(err) = check() {
+            eprintln!("static-gates: FAIL {name}: {err}");
+            failures.push(format!("{name}: {err}"));
+        } else {
+            eprintln!("static-gates: ok   {name}");
+        }
+    }
+    failures
+}
+
+/// Run every fast static gate (no workspace test compilation), collecting all
+/// failures instead of short-circuiting on the first error.
+fn run_static_gates() -> Result<()> {
+    let checks: &[StaticGate] = &[
+        ("layers", layers::check),
+        ("core-modules", core_modules::check),
+        ("connectivity", connectivity::check),
+        ("route-space", route_space::check),
+        ("copper-source", copper_source::check),
+        ("f64-lengths", f64_lengths::check),
+        ("feature-audit", feature_audit::check),
+        ("licences", licences::check),
+        ("brand-crates", brand_crates::check),
+        ("clean-room", clean_room::check),
+        ("no-builtin-data", no_builtin_data::check),
+        ("generic-terms", generic_terms::check),
+        ("ui-containers", ui_containers::check),
+        ("ui-forms", ui_forms::check),
+        ("raw-keys", raw_keys::check),
+        ("test-frames", test_frames::check),
+        ("help-offline", help::check_offline),
+    ];
+    let failures = collect_gate_failures(checks);
+    if failures.is_empty() {
+        eprintln!("static-gates: all {} gate(s) passed", checks.len());
+        Ok(())
+    } else {
+        Err(format!(
+            "static-gates: {} of {} gate(s) failed:\n  - {}",
+            failures.len(),
+            checks.len(),
+            failures.join("\n  - ")
+        )
+        .into())
+    }
+}
+
+fn run_clippy_and_bins() -> Result<()> {
+    cargo(&[
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--profile",
+        "ci",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    // The shipped binaries alone, without dev-dependencies: test
+    // fixtures (`sparksmith-core/test-fixtures`) never build into them.
+    cargo(&[
+        "check",
+        "--locked",
+        "-p",
+        "sparksmith",
+        "-p",
+        "sparksmith-cli",
+        "--bins",
+        "--profile",
+        "ci",
+    ])
+}
+
+fn record_ci_test_failure(failures: &mut Vec<String>, label: &str, result: Result<()>) {
+    if let Err(err) = result {
+        eprintln!("ci-tests: FAIL {label}: {err}");
+        failures.push(format!("{label}: {err}"));
+    } else {
+        eprintln!("ci-tests: ok   {label}");
+    }
+}
+
+/// Run workspace tests, lock/help-registry checks, board parity, and (when
+/// `include_wasm` is true) WASM compilation and generator verification.
+/// Collects all failures so one CI run reports every broken check.
+fn run_ci_tests(include_wasm: bool) -> Result<()> {
+    let mut failures = Vec::new();
+    // Every test binary runs, so one CI run reports all failures.
+    record_ci_test_failure(&mut failures, "workspace-tests", run_workspace_tests());
+    // Reuse the unified `--workspace --profile ci` test binaries (zero
+    // recompilation) to explicitly assert the lock and help-registry
+    // checks ran and passed, and to execute the ignored board-parity test.
+    match WorkspaceTestBins::load() {
+        Ok(bins) => {
+            record_ci_test_failure(
+                &mut failures,
+                "surface --check",
+                bins.run_exact(
+                    "sparksmith-automation",
+                    TargetKind::Lib,
+                    "sparksmith-automation",
+                    "session::surface::tests::the_lock_holds",
+                    &["SPARKSMITH_SURFACE_UPDATE"],
+                    "surface --check",
+                ),
+            );
+            record_ci_test_failure(
+                &mut failures,
+                "workflows --check",
+                bins.run_exact(
+                    "sparksmith-automation",
+                    TargetKind::Lib,
+                    "sparksmith-automation",
+                    "workflow::lock::tests::the_lock_holds",
+                    &["SPARKSMITH_WORKFLOWS_UPDATE"],
+                    "workflows --check",
+                ),
+            );
+            record_ci_test_failure(
+                &mut failures,
+                "help commands registry",
+                bins.run_exact(
+                    "sparksmith",
+                    TargetKind::Bin,
+                    "sparksmith-desktop",
+                    help::COMMANDS_REGISTRY_TEST,
+                    &["SPARKSMITH_UPDATE_HELP"],
+                    "help commands registry",
+                ),
+            );
+            record_ci_test_failure(
+                &mut failures,
+                "help entries registry",
+                bins.run_exact(
+                    "sparksmith-automation",
+                    TargetKind::Lib,
+                    "sparksmith-automation",
+                    help::ENTRIES_REGISTRY_TEST,
+                    &["SPARKSMITH_UPDATE_HELP"],
+                    "help entries registry",
+                ),
+            );
+            record_ci_test_failure(&mut failures, "board-parity", board_parity_with_bins(&bins));
+            if include_wasm {
+                record_ci_test_failure(&mut failures, "wasm", wasm());
+                record_ci_test_failure(
+                    &mut failures,
+                    "generators",
+                    generators::check_with_bins(&bins),
+                );
+            }
+        }
+        Err(err) => {
+            record_ci_test_failure(&mut failures, "workspace-test-bins", Err(err));
+            if include_wasm {
+                record_ci_test_failure(&mut failures, "wasm", wasm());
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ci-tests: {} check(s) failed:\n  - {}",
+            failures.len(),
+            failures.join("\n  - ")
+        )
+        .into())
     }
 }
 
@@ -885,6 +983,32 @@ mod main_tests {
                 ))
                 .map(|b| b.executable.as_path()),
             Some(std::path::Path::new("/t/desktop-bin"))
+        );
+    }
+
+    #[test]
+    fn collect_gate_failures_runs_every_gate_without_short_circuiting() {
+        fn ok_gate() -> super::Result<()> {
+            Ok(())
+        }
+        fn fail_first() -> super::Result<()> {
+            Err("first boom".into())
+        }
+        fn fail_second() -> super::Result<()> {
+            Err("second boom".into())
+        }
+
+        let failures = super::collect_gate_failures(&[
+            ("first", fail_first),
+            ("passing", ok_gate),
+            ("second", fail_second),
+        ]);
+        assert_eq!(
+            failures,
+            vec![
+                "first: first boom".to_owned(),
+                "second: second boom".to_owned(),
+            ]
         );
     }
 }

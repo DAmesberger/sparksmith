@@ -2,7 +2,7 @@
   {
     "id": "workflow/build-board",
     "title": "Build board",
-    "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
+    "summary": "Design a complete PCB end to end: data collection, requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "workflow"

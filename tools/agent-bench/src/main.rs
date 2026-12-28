@@ -529,7 +529,7 @@ fn main() -> Result<()> {
         return measure(Path::new(dir));
     }
     let [kind, name, dir, rest @ ..] = args.as_slice() else {
-        return Err("usage: cargo xtask agent-bench measure NEW_DIR | compare-drc NEW_DIR | scripted TASK NEW_DIR [line|input|full] | replay TASK NEW_DIR TRACE [line|input|full] | openai TASK NEW_DIR BASE_URL MODEL KEY_VAR [line|input|full]".into());
+        return Err("usage: cargo xtask agent-bench measure NEW_DIR | compare-drc NEW_DIR | scripted TASK NEW_DIR [line|input|full] | replay TASK NEW_DIR TRACE [line|input|full] | openai TASK NEW_DIR BASE_URL MODEL KEY_VAR [line|input|full] | workflow-live BRIEF_FILE OUT_DIR MODE [MAX_REQUESTS] [--record] [--context-dir DIR]... [--guided] [--answers-file JSON] [--kv-preflight] [--sovereign-max-output-tokens N] [--max-reasoning-tokens N] [--frontier-after-phase-turns PHASE=N,...]".into());
     };
     let task = Task::load(name)?;
     let (recording, rest) = match (kind.as_str(), rest) {

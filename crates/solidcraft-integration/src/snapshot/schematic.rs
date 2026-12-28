@@ -4,12 +4,14 @@
 //! `sparksmith_core::schematic::scene::sheet_scene_in` onto an offscreen RGBA
 //! canvas with EDA colour coding and crisp bitmap labels — requiring no GPU,
 //! display server, or interactive window.
+use super::SchematicSnapshotOutput;
 use crate::{Error, Result};
-use sparksmith_core::Project;
 use sparksmith_core::geometry::{Point, Shape};
 use sparksmith_core::library::{Fill, HAlign, Justify, VAlign};
 use sparksmith_core::model::LabelKind;
+use sparksmith_core::model::sheet::SheetPath;
 use sparksmith_core::schematic::scene::{self, Drawing, PlacedText, SheetScene};
+use sparksmith_core::{Project, SheetId};
 
 const SCHEMATIC_CHORD_MM: f64 = 0.15;
 const SCHEMATIC_DOT_MM: f64 = 0.45;
@@ -357,17 +359,97 @@ fn draw_drawing(
     }
 }
 
-pub(super) fn render_schematic_png(
+fn parse_sheet_id_selector(query: &str) -> Option<u32> {
+    let trimmed = query.trim();
+    let numeric = trimmed
+        .strip_prefix("id:")
+        .or_else(|| trimmed.strip_prefix("ID:"))
+        .or_else(|| trimmed.strip_prefix("sheet:"))
+        .or_else(|| trimmed.strip_prefix("SHEET:"))
+        .or_else(|| trimmed.strip_prefix('#'))
+        .unwrap_or(trimmed);
+    numeric.parse::<u32>().ok()
+}
+
+fn select_sheet<'a>(
+    project: &'a Project,
+    selector: Option<&str>,
+) -> Result<(SheetId, Option<&'a SheetPath>, String, usize, usize)> {
+    let pages = project.printed_pages();
+    if pages.is_empty() {
+        let first = project.sheets.first();
+        let name = project
+            .sheet(first)
+            .map_or_else(|| "Sheet 1".to_owned(), |s| s.name.clone());
+        if let Some(raw) = selector {
+            let query = raw.trim();
+            let id_match = parse_sheet_id_selector(query).is_some_and(|id| id == first.0);
+            if !query.eq_ignore_ascii_case(&name) && query != "1" && !id_match {
+                return Err(Error::Invalid(format!(
+                    "unknown schematic sheet '{raw}'; available sheets (1): 1: {name:?} (id={})",
+                    first.0
+                )));
+            }
+        }
+        return Ok((first, None, name, 1, 1));
+    }
+
+    let count = pages.len();
+    let Some(raw) = selector else {
+        let (sheet, path) = pages[0];
+        return Ok((sheet.id, path, sheet.name.clone(), 1, count));
+    };
+
+    let query = raw.trim();
+    if !query.is_empty() {
+        // 1. Exact case-insensitive sheet name match.
+        if let Some((idx, &(sheet, path))) = pages
+            .iter()
+            .enumerate()
+            .find(|(_, (s, _))| s.name.eq_ignore_ascii_case(query))
+        {
+            return Ok((sheet.id, path, sheet.name.clone(), idx + 1, count));
+        }
+
+        // 2. 1-based printed page index (e.g. "1", "2").
+        if let Ok(page_num) = query.parse::<usize>()
+            && page_num >= 1
+            && page_num <= count
+        {
+            let (sheet, path) = pages[page_num - 1];
+            return Ok((sheet.id, path, sheet.name.clone(), page_num, count));
+        }
+
+        // 3. Sheet ID (e.g. "5", "id:5", "sheet:5", "#5").
+        if let Some(target_id) = parse_sheet_id_selector(query)
+            && let Some((idx, &(sheet, path))) = pages
+                .iter()
+                .enumerate()
+                .find(|(_, (s, _))| s.id.0 == target_id)
+        {
+            return Ok((sheet.id, path, sheet.name.clone(), idx + 1, count));
+        }
+    }
+
+    let available = pages
+        .iter()
+        .enumerate()
+        .map(|(i, (s, _))| format!("{}: {:?} (id={})", i + 1, s.name, s.id.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::Invalid(format!(
+        "unknown schematic sheet '{raw}'; available sheets ({count}): {available}"
+    )))
+}
+
+pub(super) fn render_schematic_snapshot(
     project: &Project,
+    sheet: Option<&str>,
     width_px: u32,
     height_px: u32,
-) -> Result<Vec<u8>> {
-    let pages = project.printed_pages();
-    let (sheet_id, sheet_path) = if let Some((sheet, path)) = pages.first() {
-        (sheet.id, *path)
-    } else {
-        (project.sheets.first(), None)
-    };
+) -> Result<SchematicSnapshotOutput> {
+    let (sheet_id, sheet_path, sheet_name, sheet_index, sheet_count) =
+        select_sheet(project, sheet)?;
     let scene = scene::sheet_scene_in(project, sheet_id, sheet_path);
     let vp = SheetViewport::fit(&scene, width_px, height_px);
     let mut canvas = SchematicCanvas::new(width_px as usize, height_px as usize, PAPER_BG);
@@ -483,7 +565,13 @@ pub(super) fn render_schematic_png(
         canvas.draw_segment(c[0], c[1], d[0], d[1], nc_w, NO_CONNECT_COL);
     }
 
-    canvas.encode_png()
+    let png = canvas.encode_png()?;
+    Ok(SchematicSnapshotOutput {
+        png,
+        sheet_name,
+        sheet_index,
+        sheet_count,
+    })
 }
 
 /// Compact 5x7 uppercase/ASCII bitmap glyph table for crisp schematic text.

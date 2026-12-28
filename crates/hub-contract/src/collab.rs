@@ -63,6 +63,10 @@ pub struct CollabJoinRequest {
     /// The project revision SHA-256 the client holds, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_revision: Option<ContentHash>,
+    /// Optional explicit room identifier carried from a Co-op invite link so
+    /// the Hub can verify the caller joins the intended room (`APP-P0-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
     /// Optional guest or collaborator invite token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite_token: Option<Token>,
@@ -209,4 +213,34 @@ pub enum CollabWsFrame<P = serde_json::Value> {
     Leave { session_id: String },
     /// Server -> client structured refusal without tearing down the stream.
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collab_join_request_room_id_is_backward_compatible() -> Result<(), serde_json::Error> {
+        // Legacy JSON without `room_id` deserializes cleanly with `room_id: None`.
+        let legacy: CollabJoinRequest =
+            serde_json::from_str(r#"{"client_name":"Sparksmith desktop"}"#)?;
+        assert_eq!(legacy.room_id, None);
+        let serialized_legacy = serde_json::to_string(&legacy)?;
+        assert!(
+            !serialized_legacy.contains("room_id"),
+            "room_id: None must be omitted from JSON: {serialized_legacy}"
+        );
+
+        // Request with `room_id: Some(...)` round-trips cleanly.
+        let with_room = CollabJoinRequest {
+            room_id: Some("room-42".into()),
+            client_name: "Sparksmith desktop".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_room)?;
+        assert!(json.contains("\"room_id\":\"room-42\""), "got {json}");
+        let decoded: CollabJoinRequest = serde_json::from_str(&json)?;
+        assert_eq!(decoded, with_room);
+        Ok(())
+    }
 }

@@ -751,6 +751,10 @@ pub(crate) struct AiPage {
     ai_prefs: Option<account::AccountAiPreferences>,
     /// Newly chosen AI privacy mode to persist to Hub (claimed by the host).
     pending_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
+    /// AI privacy mode currently being saved to Sparksmith Hub (kept separate
+    /// from `ai_prefs.ai_mode` so relaxing a mode never displays as active
+    /// before Hub confirms, `AUT-01-a`).
+    saving_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     /// Default assistant workflow mode (`Guided` | `Full auto`), mirrored live
     /// with `App.assistant.conversation.mode`.
     default_mode: AssistantMode,
@@ -797,6 +801,7 @@ impl Default for AiPage {
             account: AccountSnapshot::default(),
             ai_prefs: None,
             pending_ai_mode: None,
+            saving_ai_mode: None,
             default_mode: AssistantMode::Guided,
             pending_default_mode: None,
             ai_prefs_asked: false,
@@ -829,6 +834,7 @@ impl AiPage {
     pub fn set_ai_preferences(&mut self, prefs: Option<account::AccountAiPreferences>) {
         self.ai_prefs_failed = false;
         self.ai_mode_error = None;
+        self.saving_ai_mode = None;
         self.ai_prefs = prefs;
     }
 
@@ -844,6 +850,7 @@ impl AiPage {
         committed: sparksmith_assist::model::AiPrivacyMode,
         error: String,
     ) {
+        self.saving_ai_mode = None;
         if let Some(prefs) = self.ai_prefs.as_mut() {
             prefs.ai_mode = committed;
         }
@@ -853,6 +860,32 @@ impl AiPage {
     #[cfg(test)]
     pub(crate) fn shown_ai_mode(&self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
         self.ai_prefs.as_ref().map(|p| p.ai_mode)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saving_ai_mode(&self) -> Option<sparksmith_assist::model::AiPrivacyMode> {
+        self.saving_ai_mode
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_mode_error(&self) -> Option<&str> {
+        self.ai_mode_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_ai_mode_selection(
+        &mut self,
+        chosen: sparksmith_assist::model::AiPrivacyMode,
+        signed_in: bool,
+    ) {
+        apply_ai_mode_selection_fields(
+            &mut self.ai_prefs,
+            &mut self.pending_ai_mode,
+            &mut self.saving_ai_mode,
+            &mut self.ai_mode_error,
+            chosen,
+            signed_in,
+        );
     }
 
     /// Whether the host should ask the Hub for the account's AI mode
@@ -871,6 +904,12 @@ impl AiPage {
     /// than reading on.
     pub fn ai_preferences_unavailable(&mut self) {
         self.ai_prefs_failed = self.ai_prefs_asked && self.ai_prefs.is_none();
+        if let Some(pending) = self.saving_ai_mode.take() {
+            self.ai_mode_error = Some(format!(
+                "Could not save AI mode ({}): Sparksmith Hub is unavailable.",
+                ai_mode_label(pending)
+            ));
+        }
     }
 
     /// Show AI mode, opened and in view, when the page next draws.
@@ -946,6 +985,8 @@ impl AiPage {
             self.credit = AccountCredit::Idle;
             // Another account, or none: its AI mode is read again.
             self.ai_prefs = None;
+            self.pending_ai_mode = None;
+            self.saving_ai_mode = None;
             self.ai_prefs_asked = false;
             self.ai_prefs_failed = false;
             self.ai_mode_error = None;
@@ -1225,6 +1266,7 @@ impl AiPage {
                         account_action,
                         &mut self.ai_prefs,
                         self.ai_prefs_failed,
+                        self.saving_ai_mode,
                         self.ai_mode_error.as_deref(),
                         ai_mode_focus,
                         &mut chosen_mode,
@@ -1258,6 +1300,7 @@ impl AiPage {
                     self.ai_prefs.as_ref(),
                     account_signed_in,
                     self.ai_prefs_failed,
+                    self.saving_ai_mode,
                     self.ai_mode_error.as_deref(),
                 );
                 ui.add_space(4.0);
@@ -1266,11 +1309,15 @@ impl AiPage {
             });
         }
         if let Some(chosen) = chosen_mode {
-            if let Some(prefs) = self.ai_prefs.as_mut() {
-                prefs.ai_mode = chosen;
-            }
-            self.ai_mode_error = None;
-            self.pending_ai_mode = Some(chosen);
+            let signed_in = account_signed_in || keyring.has_account(&account.registry_url);
+            apply_ai_mode_selection_fields(
+                &mut self.ai_prefs,
+                &mut self.pending_ai_mode,
+                &mut self.saving_ai_mode,
+                &mut self.ai_mode_error,
+                chosen,
+                signed_in,
+            );
         }
 
         // 2. Behaviour card — all settings here apply live immediately.
@@ -1439,6 +1486,70 @@ impl AiPage {
     }
 }
 
+fn ai_mode_strictness(mode: sparksmith_assist::model::AiPrivacyMode) -> u8 {
+    use sparksmith_assist::model::AiPrivacyMode;
+    match mode {
+        AiPrivacyMode::Frontier => 0,
+        AiPrivacyMode::EuHybrid => 1,
+        AiPrivacyMode::EuSovereign => 2,
+    }
+}
+
+fn is_stricter_ai_mode(
+    new_mode: sparksmith_assist::model::AiPrivacyMode,
+    current_mode: sparksmith_assist::model::AiPrivacyMode,
+) -> bool {
+    ai_mode_strictness(new_mode) > ai_mode_strictness(current_mode)
+}
+
+/// Apply a user click on the AI mode selector (`AUT-01-a`):
+/// - Rejects changes cleanly if signed out (never mutating displayed prefs).
+/// - Applies a **stricter** choice locally at once while saving to Hub.
+/// - Never displays a **relaxed** mode as active before Hub confirms: keeps
+///   the stricter active mode selected and records `saving_ai_mode` so the UI
+///   shows a `"Saving…"` status until Hub confirms or fails.
+fn apply_ai_mode_selection_fields(
+    ai_prefs: &mut Option<account::AccountAiPreferences>,
+    pending_ai_mode: &mut Option<sparksmith_assist::model::AiPrivacyMode>,
+    saving_ai_mode: &mut Option<sparksmith_assist::model::AiPrivacyMode>,
+    ai_mode_error: &mut Option<String>,
+    chosen: sparksmith_assist::model::AiPrivacyMode,
+    signed_in: bool,
+) {
+    use sparksmith_assist::model::AiPrivacyMode;
+    if !signed_in {
+        *saving_ai_mode = None;
+        *pending_ai_mode = None;
+        *ai_mode_error = Some("Sign in to your Sparksmith account to change AI mode.".into());
+        return;
+    }
+    let Some(prefs) = ai_prefs.as_mut() else {
+        return;
+    };
+    if !prefs.is_mode_allowed(chosen) {
+        return;
+    }
+    let current = if prefs.plan_locked_sovereign {
+        AiPrivacyMode::EuSovereign
+    } else {
+        prefs.ai_mode
+    };
+    if chosen == current {
+        if saving_ai_mode.is_some() {
+            *saving_ai_mode = None;
+            *ai_mode_error = None;
+            *pending_ai_mode = Some(chosen);
+        }
+        return;
+    }
+    if is_stricter_ai_mode(chosen, current) {
+        prefs.ai_mode = chosen;
+    }
+    *saving_ai_mode = Some(chosen);
+    *ai_mode_error = None;
+    *pending_ai_mode = Some(chosen);
+}
+
 /// Clean card row for AI mode (`EU Sovereign | EU Hybrid | Frontier`) used both
 /// inside the Account-led card and as a standalone card when using an own key.
 fn ai_mode_card_row(
@@ -1446,6 +1557,7 @@ fn ai_mode_card_row(
     prefs: Option<&account::AccountAiPreferences>,
     signed_in: bool,
     failed: bool,
+    saving_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     save_error: Option<&str>,
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
     use sparksmith_assist::model::AiPrivacyMode;
@@ -1486,6 +1598,19 @@ fn ai_mode_card_row(
             );
             kit::note(ui, AI_MODE_CREDIT_NOTE);
             ui.add_space(4.0);
+            if let Some(saving) = saving_mode {
+                let pending_note = if saving != active_mode {
+                    format!(
+                        "Saving {}… {} remains active until Sparksmith Hub confirms.",
+                        ai_mode_label(saving),
+                        ai_mode_label(active_mode)
+                    )
+                } else {
+                    format!("Saving {} to Sparksmith Hub…", ai_mode_label(saving))
+                };
+                kit::status(ui, &pending_note, kit::Tone::Note);
+                ui.add_space(4.0);
+            }
             if let Some(err) = save_error {
                 kit::status(ui, err, kit::Tone::Error);
                 ui.add_space(4.0);
@@ -1542,7 +1667,7 @@ pub(crate) fn ai_mode_selector_ui(
     ui: &mut egui::Ui,
     prefs: &account::AccountAiPreferences,
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
-    ai_mode_card_row(ui, Some(prefs), true, false, None)
+    ai_mode_card_row(ui, Some(prefs), true, false, None, None)
 }
 
 /// AI mode's section id.
@@ -1649,6 +1774,7 @@ fn sparksmith_account_card(
     account_action: &mut Option<AccountAction>,
     ai_prefs: &mut Option<account::AccountAiPreferences>,
     ai_prefs_failed: bool,
+    saving_ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     ai_mode_error: Option<&str>,
     ai_mode_focus: bool,
     chosen_mode: &mut Option<sparksmith_assist::model::AiPrivacyMode>,
@@ -1694,8 +1820,14 @@ fn sparksmith_account_card(
         if ai_mode_focus {
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
-        *chosen_mode =
-            ai_mode_card_row(ui, ai_prefs.as_ref(), false, ai_prefs_failed, ai_mode_error);
+        *chosen_mode = ai_mode_card_row(
+            ui,
+            ai_prefs.as_ref(),
+            false,
+            ai_prefs_failed,
+            saving_ai_mode,
+            ai_mode_error,
+        );
         kit::note(ui, AI_MODE_SCOPE);
         ui.add_space(6.0);
         return false;
@@ -1825,7 +1957,14 @@ fn sparksmith_account_card(
     if ai_mode_focus {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
-    *chosen_mode = ai_mode_card_row(ui, ai_prefs.as_ref(), true, ai_prefs_failed, ai_mode_error);
+    *chosen_mode = ai_mode_card_row(
+        ui,
+        ai_prefs.as_ref(),
+        true,
+        ai_prefs_failed,
+        saving_ai_mode,
+        ai_mode_error,
+    );
 
     if matches!(credit, AccountCredit::Ready(_)) {
         sc::divider(ui);
@@ -3471,6 +3610,111 @@ mod track_d_keychain_tests {
             byok_probes(),
             0,
             "Quick::read while signed in must not probe BYOK keychain"
+        );
+    }
+
+    #[test]
+    fn aut01a_relaxing_mode_stays_pending_until_confirmed_and_guards_signed_out_and_offline() {
+        use sparksmith_assist::model::AiPrivacyMode;
+
+        let mut page = AiPage::default();
+        page.set_ai_preferences(Some(account::AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuSovereign,
+            plan_locked_sovereign: false,
+            allowed_modes: vec![
+                "eu-sovereign".into(),
+                "eu-hybrid".into(),
+                "frontier".into(),
+            ],
+        }));
+
+        // 1. Relaxing EU Sovereign -> Frontier must NOT display Frontier as active
+        //    before Hub confirms; stricter mode stays active while `saving_ai_mode`
+        //    records the pending request.
+        page.apply_ai_mode_selection(AiPrivacyMode::Frontier, true);
+        assert_eq!(
+            page.shown_ai_mode(),
+            Some(AiPrivacyMode::EuSovereign),
+            "relaxing ai_mode must keep stricter mode displayed until Hub confirms"
+        );
+        assert_eq!(page.saving_ai_mode(), Some(AiPrivacyMode::Frontier));
+        assert_eq!(page.take_ai_mode_change(), Some(AiPrivacyMode::Frontier));
+        assert!(page.ai_mode_error().is_none());
+
+        // 2. If Hub fails (e.g. network error), active mode stays EU Sovereign,
+        //    pending clears, and an explicit error is shown.
+        page.restore_ai_mode_after_error(
+            AiPrivacyMode::EuSovereign,
+            "Could not save AI mode: offline".into(),
+        );
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.saving_ai_mode(), None);
+        assert_eq!(page.ai_mode_error(), Some("Could not save AI mode: offline"));
+
+        // 3. Relaxing EU Sovereign -> EU Hybrid while Hub is unavailable (`ai_preferences_unavailable`)
+        //    clears pending and shows an explicit offline error without relaxing displayed mode.
+        page.apply_ai_mode_selection(AiPrivacyMode::EuHybrid, true);
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.saving_ai_mode(), Some(AiPrivacyMode::EuHybrid));
+        assert_eq!(page.take_ai_mode_change(), Some(AiPrivacyMode::EuHybrid));
+        page.ai_preferences_unavailable();
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.saving_ai_mode(), None);
+        assert!(
+            page.ai_mode_error()
+                .is_some_and(|e| e.contains("EU Hybrid") && e.contains("unavailable")),
+            "expected unavailable error, got: {:?}",
+            page.ai_mode_error()
+        );
+
+        // 4. Clicking back to active stricter mode cancels a pending relaxing save.
+        page.apply_ai_mode_selection(AiPrivacyMode::Frontier, true);
+        assert_eq!(page.saving_ai_mode(), Some(AiPrivacyMode::Frontier));
+        let _ = page.take_ai_mode_change();
+        page.apply_ai_mode_selection(AiPrivacyMode::EuSovereign, true);
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.saving_ai_mode(), None);
+        assert_eq!(page.take_ai_mode_change(), Some(AiPrivacyMode::EuSovereign));
+
+        // 5. Once Hub confirms via `set_ai_preferences`, the relaxed mode becomes active.
+        page.apply_ai_mode_selection(AiPrivacyMode::Frontier, true);
+        let _ = page.take_ai_mode_change();
+        page.set_ai_preferences(Some(account::AccountAiPreferences {
+            ai_mode: AiPrivacyMode::Frontier,
+            plan_locked_sovereign: false,
+            allowed_modes: vec![
+                "eu-sovereign".into(),
+                "eu-hybrid".into(),
+                "frontier".into(),
+            ],
+        }));
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::Frontier));
+        assert_eq!(page.saving_ai_mode(), None);
+        assert!(page.ai_mode_error().is_none());
+
+        // 6. Tightening Frontier -> EU Sovereign STILL applies locally immediately,
+        //    and rolls back cleanly on error.
+        page.apply_ai_mode_selection(AiPrivacyMode::EuSovereign, true);
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.saving_ai_mode(), Some(AiPrivacyMode::EuSovereign));
+        assert_eq!(page.take_ai_mode_change(), Some(AiPrivacyMode::EuSovereign));
+        page.restore_ai_mode_after_error(
+            AiPrivacyMode::Frontier,
+            "Could not save AI mode: 503".into(),
+        );
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::Frontier));
+        assert_eq!(page.saving_ai_mode(), None);
+
+        // 7. Signed-out clicks must never mutate displayed mode or enqueue a Hub request.
+        page.apply_ai_mode_selection(AiPrivacyMode::EuSovereign, false);
+        assert_eq!(page.shown_ai_mode(), Some(AiPrivacyMode::Frontier));
+        assert_eq!(page.saving_ai_mode(), None);
+        assert_eq!(page.take_ai_mode_change(), None);
+        assert!(
+            page.ai_mode_error()
+                .is_some_and(|e| e.contains("Sign in")),
+            "expected sign-in error, got: {:?}",
+            page.ai_mode_error()
         );
     }
 }

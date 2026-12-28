@@ -269,8 +269,8 @@ pub struct ExplicitPose {
     /// Rotation in degrees counter-clockwise (default `0.0`).
     #[serde(default)]
     pub rotation_deg: f64,
-    /// Board side (`top` or `bottom`, default `top`).
-    #[serde(default = "default_top_layer")]
+    /// Board side (`top` or `bottom`, default `top`). Also accepts `"layer"`.
+    #[serde(default = "default_top_layer", alias = "layer")]
     pub side: Layer,
 }
 
@@ -305,7 +305,14 @@ pub struct PlanPlaceParams {
 pub struct PlanApplyOptionParams {
     /// The document revision this request was prepared against.
     pub expected_revision: u64,
+    /// Option identifier from the cached `plan.sample_placements` result at
+    /// `expected_revision` (e.g. `"option_a"`, `"option_b"`, `"option_c"`, or
+    /// `"Option A"`). When set, resolves the option's complete verified poses
+    /// server-side without needing to copy `poses` back through MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
     /// Exact verified poses from a sampled placement option to commit atomically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poses: Vec<ExplicitPose>,
     /// When true, validates the poses without modifying the board.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -538,6 +545,7 @@ impl Session {
                 actual: self.engine.revision(),
             }));
         }
+        let requested_instances = params.instances.clone();
         let plan = {
             let _context = self.engine.enter_context();
             plan_legal_placement(
@@ -549,6 +557,53 @@ impl Session {
                 },
             )?
         };
+        if !params.dry_run && plan.operations.is_empty() && plan.placed.is_empty() {
+            let project = self.engine.project();
+            let unplaced: Vec<String> = if requested_instances.is_empty() {
+                project
+                    .instances
+                    .iter()
+                    .filter(|inst| {
+                        project.placement_of(inst.id).is_none()
+                            && board_placeable(project, inst.id)
+                    })
+                    .map(|inst| inst.designator.clone())
+                    .collect()
+            } else {
+                requested_instances
+                    .iter()
+                    .filter(|&&id| {
+                        project.placement_of(id).is_none() && board_placeable(project, id)
+                    })
+                    .filter_map(|&id| project.instance(id).map(|inst| inst.designator.clone()))
+                    .collect()
+            };
+            if !unplaced.is_empty() {
+                let shown: Vec<&str> = unplaced.iter().take(8).map(String::as_str).collect();
+                let sample = if unplaced.len() > 8 {
+                    format!("{} (+{} more)", shown.join(", "), unplaced.len() - 8)
+                } else {
+                    shown.join(", ")
+                };
+                let unplaceable_note = if !plan.unplaceable.is_empty() {
+                    let details: Vec<String> = plan
+                        .unplaceable
+                        .iter()
+                        .take(5)
+                        .map(|u| format!("{}: {}", u.designator, u.reason))
+                        .collect();
+                    format!(" Unplaceable: {}.", details.join("; "))
+                } else {
+                    String::new()
+                };
+                return Err(crate::Error::Document(sparksmith_core::Error::Conflict(
+                    format!(
+                        "plan.place made zero progress while {} board-placeable component(s) remain unplaced ({sample}).{unplaceable_note} Add rough positions/intents (plan.rough_place / plan.intent_set), pass explicit `instances`, or run plan.sample_placements and commit with plan.apply_option {{\"option_id\": \"option_a\"}}.",
+                        unplaced.len(),
+                    ),
+                )));
+            }
+        }
         if !params.dry_run && !plan.operations.is_empty() {
             let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
             self.engine.apply_all_hosted(rev, ops, super::hosted())?;
@@ -563,7 +618,80 @@ impl Session {
     }
 
     pub(super) fn plan_apply_option(&mut self, params: PlanApplyOptionParams) -> Result<Value> {
-        self.apply_explicit_poses(params.expected_revision, params.poses, params.dry_run)
+        if params.expected_revision != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: params.expected_revision,
+                actual: self.engine.revision(),
+            }));
+        }
+        let poses = if let Some(raw_id) = params.option_id.as_deref() {
+            let Some((cached_rev, cached)) = self.last_sampled_placements.as_ref() else {
+                return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                    format!(
+                        "plan.apply_option: no cached plan.sample_placements result for revision {}; run plan.sample_placements first",
+                        params.expected_revision
+                    ),
+                )));
+            };
+            if *cached_rev != params.expected_revision {
+                return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                    format!(
+                        "plan.apply_option: cached plan.sample_placements result is for revision {cached_rev}, not {}; re-run plan.sample_placements first",
+                        params.expected_revision
+                    ),
+                )));
+            }
+            let normalize = |s: &str| {
+                s.trim()
+                    .to_ascii_lowercase()
+                    .replace([' ', '-'], "_")
+            };
+            let wanted = normalize(raw_id);
+            let wanted_short = match wanted.as_str() {
+                "a" => Some("option_a"),
+                "b" => Some("option_b"),
+                "c" => Some("option_c"),
+                _ => None,
+            };
+            let Some(option) = cached.options.iter().find(|opt| {
+                let oid = normalize(&opt.id);
+                let olabel = normalize(&opt.label);
+                oid == wanted
+                    || olabel == wanted
+                    || wanted_short.is_some_and(|short| oid == short)
+            }) else {
+                let available: Vec<&str> =
+                    cached.options.iter().map(|o| o.id.as_str()).collect();
+                return Err(crate::Error::Document(sparksmith_core::Error::NotFound(
+                    format!(
+                        "plan.apply_option: unknown option_id `{raw_id}`; available cached options: [{}]",
+                        available.join(", ")
+                    ),
+                )));
+            };
+            if option.plan.placed.is_empty() {
+                return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
+                    format!(
+                        "plan.apply_option: cached option `{}` contains 0 placement poses",
+                        option.id
+                    ),
+                )));
+            }
+            option
+                .plan
+                .placed
+                .iter()
+                .map(|p| ExplicitPose {
+                    instance: p.instance,
+                    position: p.position.to_mm_f64(),
+                    rotation_deg: p.rotation.to_degrees_f64(),
+                    side: p.side,
+                })
+                .collect()
+        } else {
+            params.poses
+        };
+        self.apply_explicit_poses(params.expected_revision, poses, params.dry_run)
     }
 
     fn apply_explicit_poses(
@@ -580,7 +708,7 @@ impl Session {
         }
         if poses.is_empty() {
             return Err(crate::Error::Document(sparksmith_core::Error::Invalid(
-                "plan.apply_option requires at least one pose".into(),
+                "plan.apply_option requires either `option_id` (from plan.sample_placements) or at least one pose".into(),
             )));
         }
 

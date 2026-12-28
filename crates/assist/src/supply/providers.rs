@@ -25,43 +25,185 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum JSON response body size accepted from a supply provider (4 MiB).
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Parse a decimal currency string (e.g. `"$0.0125"`, `"1,234.50"`, `"0.0045"`)
-/// into exact integer micros (`1_000_000` micros = 1.00 major unit) using pure
-/// integer base-10 arithmetic (zero floating-point rounding).
-pub fn parse_price_to_micros(raw: &str) -> Option<u64> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if cleaned.is_empty() {
+fn is_group_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{00A0}' | '\u{202F}')
+}
+
+fn parse_thousands_int(s: &str, sep: char) -> Option<u64> {
+    if s.is_empty() {
         return None;
     }
-    let mut parts = cleaned.split('.');
-    let whole_str = parts.next()?;
-    let frac_str = parts.next();
-    if parts.next().is_some() {
+    let mut parts = s.split(sep);
+    let first = parts.next()?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let whole: u64 = if whole_str.is_empty() {
-        0
+    let mut digits = String::with_capacity(s.len());
+    digits.push_str(first);
+    let mut has_rest = false;
+    for part in parts {
+        has_rest = true;
+        if part.len() != 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.push_str(part);
+    }
+    if has_rest && (first.len() > 3 || first.starts_with('0')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_whole_part(s: &str, group_sep: Option<char>) -> Option<u64> {
+    if s.is_empty() {
+        return Some(0);
+    }
+    if let Some(sep) = group_sep {
+        return parse_thousands_int(s, sep);
+    }
+    let has_apos = s.contains('\'');
+    let has_space = s.chars().any(is_group_space);
+    if has_apos && has_space {
+        return None;
+    }
+    if has_apos {
+        parse_thousands_int(s, '\'')
+    } else if has_space {
+        let normalized: String = s
+            .chars()
+            .map(|c| if is_group_space(c) { ' ' } else { c })
+            .collect();
+        parse_thousands_int(&normalized, ' ')
+    } else if s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
     } else {
-        whole_str.parse().ok()?
+        None
+    }
+}
+
+/// Parse a decimal currency string in either US (`"$0.0125"`, `"1,234.50"`) or
+/// EU (`"0,45 €"`, `"1.234,50 €"`, `"1 234,50 €"`) notation into exact integer
+/// micros (`1_000_000` micros = 1.00 major unit) using pure integer base-10
+/// arithmetic (zero floating-point rounding). Ambiguous or malformed inputs
+/// (e.g. `"1,250"`, `"1.2.3"`, negative values) return `None`.
+pub fn parse_price_to_micros(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('-') {
+        return None;
+    }
+
+    let first_digit = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let last_digit = trimmed.rfind(|c: char| c.is_ascii_digit())?;
+    let mut start = first_digit;
+    if first_digit > 0 {
+        let prefix = &trimmed[..first_digit];
+        if let Some(prev) = prefix.chars().next_back()
+            && matches!(prev, '.' | ',')
+        {
+            let before_prev = prefix[..prefix.len() - prev.len_utf8()].chars().next_back();
+            if before_prev.is_some_and(|c| matches!(c, '.' | ',')) {
+                return None;
+            }
+            if before_prev.is_none_or(|c| !c.is_ascii_alphabetic()) {
+                start = first_digit - prev.len_utf8();
+            }
+        }
+    }
+    let num = &trimmed[start..=last_digit];
+
+    if !num
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '\'') || is_group_space(c))
+    {
+        return None;
+    }
+
+    let dot_count = num.bytes().filter(|&b| b == b'.').count();
+    let comma_count = num.bytes().filter(|&b| b == b',').count();
+    let has_other_group = num.chars().any(|c| c == '\'' || is_group_space(c));
+
+    let (whole, frac_str): (u64, Option<&str>) = match (dot_count, comma_count) {
+        (0, 0) => (parse_whole_part(num, None)?, None),
+        (1, 0) => {
+            let (whole_s, frac_s) = num.split_once('.')?;
+            if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (parse_whole_part(whole_s, None)?, Some(frac_s))
+        }
+        (d, 0) if d > 1 => {
+            if has_other_group {
+                return None;
+            }
+            (parse_thousands_int(num, '.')?, None)
+        }
+        (0, 1) => {
+            let (whole_s, frac_s) = num.split_once(',')?;
+            if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // A single comma with 1..=3 non-zero digits before and exactly 3 digits
+            // after (and no other grouping separator), e.g. "1,250", is ambiguous
+            // between US thousands (1250) and EU 3-decimal (1.250): refuse it.
+            let ambiguous_thousands = !has_other_group
+                && frac_s.len() == 3
+                && (1..=3).contains(&whole_s.len())
+                && whole_s.bytes().all(|b| b.is_ascii_digit())
+                && !whole_s.starts_with('0');
+            if ambiguous_thousands {
+                return None;
+            }
+            (parse_whole_part(whole_s, None)?, Some(frac_s))
+        }
+        (0, c) if c > 1 => {
+            if has_other_group {
+                return None;
+            }
+            (parse_thousands_int(num, ',')?, None)
+        }
+        _ => {
+            if has_other_group {
+                return None;
+            }
+            let last_dot = num.rfind('.')?;
+            let last_comma = num.rfind(',')?;
+            if last_dot > last_comma {
+                if dot_count != 1 {
+                    return None;
+                }
+                let (whole_s, frac_s) = num.split_once('.')?;
+                if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (parse_thousands_int(whole_s, ',')?, Some(frac_s))
+            } else {
+                if comma_count != 1 {
+                    return None;
+                }
+                let (whole_s, frac_s) = num.split_once(',')?;
+                if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (parse_thousands_int(whole_s, '.')?, Some(frac_s))
+            }
+        }
     };
+
     let mut frac_micros: u64 = 0;
     if let Some(frac) = frac_str {
-        let digits: Vec<u8> = frac
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .map(|b| b - b'0')
-            .collect();
         let mut scale: u64 = 100_000;
-        for &d in digits.iter().take(6) {
-            frac_micros = frac_micros.checked_add(u64::from(d).checked_mul(scale)?)?;
-            scale /= 10;
-        }
-        // Round half-up on the 7th fractional digit if present.
-        if digits.get(6).is_some_and(|&seventh| seventh >= 5) {
-            frac_micros = frac_micros.checked_add(1)?;
+        for (idx, b) in frac.bytes().enumerate() {
+            let d = u64::from(b - b'0');
+            if idx < 6 {
+                frac_micros = frac_micros.checked_add(d.checked_mul(scale)?)?;
+                scale /= 10;
+            } else if idx == 6 {
+                // Round half-up on the 7th fractional digit if present.
+                if d >= 5 {
+                    frac_micros = frac_micros.checked_add(1)?;
+                }
+                break;
+            }
         }
     }
     whole
@@ -1225,5 +1367,84 @@ mod security_tests {
             "proxy bearer token leaked: {msg}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn parse_price_handles_us_eu_thousands_currencies_and_rejects_ambiguous() {
+        // US formats
+        assert_eq!(parse_price_to_micros("0.10"), Some(100_000));
+        assert_eq!(parse_price_to_micros("$0.0045"), Some(4_500));
+        assert_eq!(parse_price_to_micros("1,234.56"), Some(1_234_560_000));
+        assert_eq!(parse_price_to_micros("$1,234,567.89"), Some(1_234_567_890_000));
+        assert_eq!(parse_price_to_micros("€1,234.5678"), Some(1_234_567_800));
+        assert_eq!(parse_price_to_micros(".50"), Some(500_000));
+        assert_eq!(parse_price_to_micros("$.50"), Some(500_000));
+
+        // EU comma-decimal and dot/space thousands formats
+        assert_eq!(parse_price_to_micros("0,45 €"), Some(450_000));
+        assert_eq!(parse_price_to_micros("6,85 €"), Some(6_850_000));
+        assert_eq!(parse_price_to_micros("0,0045 €"), Some(4_500));
+        assert_eq!(parse_price_to_micros("0,125 €"), Some(125_000));
+        assert_eq!(parse_price_to_micros("1.234,50 €"), Some(1_234_500_000));
+        assert_eq!(parse_price_to_micros("1.234.567,89 €"), Some(1_234_567_890_000));
+        assert_eq!(parse_price_to_micros("1 234,50 €"), Some(1_234_500_000));
+        assert_eq!(parse_price_to_micros("1\u{00A0}234,50 €"), Some(1_234_500_000));
+        assert_eq!(parse_price_to_micros(",45 €"), Some(450_000));
+        assert_eq!(parse_price_to_micros("kr. 6,85"), Some(6_850_000));
+        assert_eq!(parse_price_to_micros("1'234.50 CHF"), Some(1_234_500_000));
+
+        // Integer-only and multi-group thousands
+        assert_eq!(parse_price_to_micros("25"), Some(25_000_000));
+        assert_eq!(parse_price_to_micros("1,234,567"), Some(1_234_567_000_000));
+        assert_eq!(parse_price_to_micros("1.234.567"), Some(1_234_567_000_000));
+
+        // Rounding on 7th fractional digit
+        assert_eq!(parse_price_to_micros("0,0000016 €"), Some(2));
+        assert_eq!(parse_price_to_micros("0.9999995"), Some(1_000_000));
+
+        // Refused ambiguous / malformed / negative inputs
+        assert_eq!(parse_price_to_micros(""), None);
+        assert_eq!(parse_price_to_micros("   "), None);
+        assert_eq!(parse_price_to_micros("1.2.3"), None);
+        assert_eq!(parse_price_to_micros("1,2,3"), None);
+        assert_eq!(parse_price_to_micros("1,250"), None);
+        assert_eq!(parse_price_to_micros("1,23.45"), None);
+        assert_eq!(parse_price_to_micros("1.23,45"), None);
+        assert_eq!(parse_price_to_micros("1,234.56.78"), None);
+        assert_eq!(parse_price_to_micros("1.234,56,78"), None);
+        assert_eq!(parse_price_to_micros("-0.50"), None);
+        assert_eq!(parse_price_to_micros("$1.00 - $2.00"), None);
+        assert_eq!(parse_price_to_micros("10 USD 20"), None);
+        assert_eq!(parse_price_to_micros("..50"), None);
+    }
+
+    #[test]
+    fn mouser_eu_decimal_comma_reply_parses_exact_eur_micros() {
+        let eu_mouser = json!({
+            "SearchResults": {
+                "Parts": [{
+                    "ManufacturerPartNumber": "STM32G431CBU6",
+                    "MouserPartNumber": "511-STM32G431CBU6",
+                    "Manufacturer": "STMicroelectronics",
+                    "AvailabilityInStock": "4.250",
+                    "Min": "1",
+                    "LifecycleStatus": "Active",
+                    "PriceBreaks": [
+                        { "Quantity": 1, "Price": "6,85 €", "Currency": "EUR" },
+                        { "Quantity": 100, "Price": "0,45 €", "Currency": "EUR" },
+                        { "Quantity": 1000, "Price": "0,0045 €", "Currency": "EUR" },
+                        { "Quantity": 10000, "Price": "1.234,50 €", "Currency": "EUR" }
+                    ]
+                }]
+            }
+        });
+        let offers = parse_mouser_response(&eu_mouser, "STM32G431CBU6", 1_700_000_000);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].breaks.len(), 4);
+        assert_eq!(offers[0].breaks[0].currency, Currency::Eur);
+        assert_eq!(offers[0].breaks[0].unit_price_micros, 6_850_000);
+        assert_eq!(offers[0].breaks[1].unit_price_micros, 450_000);
+        assert_eq!(offers[0].breaks[2].unit_price_micros, 4_500);
+        assert_eq!(offers[0].breaks[3].unit_price_micros, 1_234_500_000);
     }
 }

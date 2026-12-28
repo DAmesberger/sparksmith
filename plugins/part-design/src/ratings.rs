@@ -622,13 +622,7 @@ fn segment_prefix_matches(t: &str, m: &str) -> bool {
     matches_wildcard_family(t, m)
 }
 
-/// Whether `token` matches `mpn` or is a variant-preserving prefix/family code
-/// of `mpn` (e.g. `AP2112-3.3` for `AP2112K-3.3TRG1`, `TL43xxI` for
-/// `TL431BIDBZR`, `MCP7383X-2` for `MCP73831T-2ACI/OT`, while rejecting
-/// `EXR-5` for `EXR-6`, `MCP7383X-3` for `MCP73831T-2ACI/OT`, `-2` for `-20`,
-/// and `AP2112-1.8` for `AP2112K-3.3TRG1`).
-fn matches_mpn(token: &str, mpn: &str) -> bool {
-    let clean = token.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+fn matches_mpn_plain(clean: &str, mpn: &str) -> bool {
     if clean.is_empty() || mpn.is_empty() {
         return false;
     }
@@ -652,6 +646,66 @@ fn matches_mpn(token: &str, mpn: &str) -> bool {
             .all(|(t, m)| segment_prefix_matches(t, m))
     {
         return true;
+    }
+    false
+}
+
+/// Whether `token` matches `mpn` or is a variant-preserving prefix/family code
+/// of `mpn` (e.g. `AP2112-3.3` for `AP2112K-3.3TRG1`, `TL43xxI` for
+/// `TL431BIDBZR`, `MCP7383X-2` for `MCP73831T-2ACI/OT`, `B240/A` for
+/// `B240-13-F` / `B240A-13-F`, `B520C/B530C/B540C` for `B540C-13-F-N`, while
+/// rejecting `EXR-5` for `EXR-6`, `MCP7383X-3` for `MCP73831T-2ACI/OT`, `-2`
+/// for `-20`, `B240/A` for `B240B-13-F`, and `AP2112-1.8` for
+/// `AP2112K-3.3TRG1`).
+fn matches_mpn(token: &str, mpn: &str) -> bool {
+    let clean = token.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+    if clean.is_empty() || mpn.is_empty() {
+        return false;
+    }
+    if matches_mpn_plain(clean, mpn) {
+        return true;
+    }
+    if clean.contains('/') {
+        // 1. Shorthand `PREFIX/SUFFIX` (e.g. `B240/A` -> `B240` or `B240A*`)
+        //    when PREFIX has >= 3 chars (letter + digit) and SUFFIX is 1-2
+        //    uppercase ASCII letters.
+        if let Some((prefix, suffix)) = clean.split_once('/')
+            && !suffix.contains('/')
+            && prefix.len() >= 3
+            && prefix.bytes().any(|b| b.is_ascii_alphabetic())
+            && prefix.bytes().any(|b| b.is_ascii_digit())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (1..=2).contains(&suffix.len())
+            && suffix.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            if mpn == prefix
+                || mpn
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(['-', '/']))
+            {
+                return true;
+            }
+            let combined = format!("{prefix}{suffix}");
+            if matches_mpn_plain(&combined, mpn) {
+                return true;
+            }
+        }
+        // 2. Slash-separated full part lists (e.g. `B520C/B530C/B540C`).
+        let parts: Vec<&str> = clean.split('/').collect();
+        if parts.len() >= 2
+            && parts.iter().all(|p| {
+                p.len() >= 4
+                    && p.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                    && p.bytes().any(|b| b.is_ascii_digit())
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            })
+            && parts.iter().any(|p| matches_mpn_plain(p, mpn))
+        {
+            return true;
+        }
     }
     false
 }
@@ -927,7 +981,12 @@ fn slash_alternatives_within_range(norm_value: &str, line: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VariantColumns {
     Single,
-    MultiVariant { total: usize, target: usize },
+    MultiVariant {
+        total: usize,
+        target: usize,
+        shared_prefix_groups: usize,
+    },
+    ConditionGroups { total: usize },
     AmbiguousMultiVariant { total: usize },
 }
 
@@ -940,9 +999,221 @@ struct ColumnLayout {
 
 fn is_variant_header_token(tok: &str) -> bool {
     let clean = tok.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
-    clean.len() >= 4
-        && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && clean.chars().any(|c| c.is_ascii_digit())
+    if clean.len() < 4
+        || !clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !clean.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/' | b'.' | b'_'))
+    {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "vcc1"
+            | "vcc2"
+            | "vdd1"
+            | "vdd2"
+            | "vddio2"
+            | "vin1"
+            | "vin2"
+            | "vout1"
+            | "vout2"
+            | "vbus1"
+            | "vbus2"
+            | "rs232"
+            | "rs485"
+    )
+}
+
+/// Group comma-chained variant tokens on a table super-header line
+/// (e.g. `B220/A, B230/A, B240/A  B250/A, B260/A` -> 2 groups,
+/// `SN54HC595  SN74HC595` -> 2 groups). Also returns the token index of the
+/// first variant token so callers can inspect any leading condition prefix
+/// (e.g. `TA = 25°C` before `SN54HC688 SN74HC688`).
+fn parse_header_variant_groups<'a>(tokens: &[&'a str]) -> (Vec<Vec<&'a str>>, Option<usize>) {
+    let mut groups: Vec<Vec<&'a str>> = Vec::new();
+    let mut first_idx = None;
+    let mut chain_next = false;
+    for (i, &raw) in tokens.iter().enumerate() {
+        if raw == "," {
+            if !groups.is_empty() {
+                chain_next = true;
+            }
+            continue;
+        }
+        let trailing_comma = raw.ends_with(',');
+        let clean = raw.trim_matches([',', ':', ';']);
+        if is_variant_header_token(clean) {
+            if first_idx.is_none() {
+                first_idx = Some(i);
+            }
+            if chain_next
+                && let Some(last) = groups.last_mut()
+            {
+                last.push(clean);
+            } else {
+                groups.push(vec![clean]);
+            }
+            chain_next = trailing_comma;
+        } else {
+            chain_next = false;
+        }
+    }
+    (groups, first_idx)
+}
+
+fn has_leading_temp_condition(prefix: &[&str]) -> bool {
+    for (i, &tok) in prefix.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        let clean = lower.trim_matches(['(', ')', ',', ';', ':', '[', ']']);
+        if matches!(clean, "ta" | "tj" | "tc" | "tamb")
+            || clean.starts_with("ta=")
+            || clean.starts_with("tj=")
+            || clean.starts_with("tc=")
+            || clean.contains("°c")
+            || clean.contains('℃')
+        {
+            return true;
+        }
+        if parse_bare_decimal(clean).is_some()
+            && prefix
+                .get(i + 1)
+                .is_some_and(|next| next.contains("°C") || next.contains("°c") || next.contains('℃'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_condition_unit_token(tok: &str) -> bool {
+    let clean = tok.trim_matches([',', ';', ':', ')', ']', '(']);
+    matches!(
+        clean,
+        "V" | "mV" | "°C" | "℃" | "kHz" | "MHz" | "Hz" | "mA" | "A" | "µA" | "μA"
+    )
+}
+
+fn is_condition_numeric_unit_token(tok: &str) -> bool {
+    let after_op = tok
+        .rsplit(['=', '<', '>', '≤', '≥'])
+        .next()
+        .unwrap_or(tok)
+        .trim_matches(['(', ')', '[', ']', ',', ';', ':']);
+    if after_op.is_empty() || !after_op.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let compact: String = after_op
+        .chars()
+        .filter(|&c| !matches!(c, '[' | ']' | '(' | ')'))
+        .collect();
+    if let Some((num, unit)) = split_number_unit(&compact)
+        && !unit.is_empty()
+        && parse_bare_decimal(num).is_some()
+        && is_condition_unit_token(unit)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_header_prose_line(line: &str, words: &[&str]) -> bool {
+    if words.len() > 24 {
+        return true;
+    }
+    if line.ends_with('.') {
+        let last = trim_column_header_word(words.last().copied().unwrap_or(""));
+        if !matches!(
+            last.as_str(),
+            "min"
+                | "minimum"
+                | "typ"
+                | "typical"
+                | "nom"
+                | "nominal"
+                | "max"
+                | "maximum"
+                | "unit"
+                | "units"
+                | "cond"
+                | "sym"
+                | "param"
+        ) {
+            return true;
+        }
+    }
+    words.iter().any(|w| {
+        matches!(
+            w.trim_matches(['(', ')', ',', ';', ':', '.'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "the"
+                | "is"
+                | "are"
+                | "was"
+                | "be"
+                | "that"
+                | "this"
+                | "from"
+                | "with"
+                | "unless"
+                | "apply"
+                | "noted"
+        )
+    })
+}
+
+fn has_condition_column_cues(line: &str, words: &[&str]) -> bool {
+    if is_header_prose_line(line, words) {
+        return false;
+    }
+    let mut value_markers = 0usize;
+    let mut op_markers = 0usize;
+    let mut rail_markers = 0usize;
+    let mut mode_markers = 0usize;
+    for (i, &w) in words.iter().enumerate() {
+        let lower = w.to_ascii_lowercase();
+        let clean = lower.trim_matches(['(', ')', '[', ']', ',', ';', ':']);
+        if clean.is_empty() {
+            continue;
+        }
+        if is_condition_numeric_unit_token(w)
+            || (parse_bare_decimal(clean).is_some()
+                && words
+                    .get(i + 1)
+                    .is_some_and(|next| is_condition_unit_token(next)))
+            || clean.contains("°c")
+            || clean.contains('℃')
+        {
+            value_markers += 1;
+        }
+        if matches!(clean, "=" | "<=" | ">=" | "≤" | "≥" | "<" | ">")
+            || clean.contains(['=', '≤', '≥'])
+            || clean.contains("<=")
+            || clean.contains(">=")
+        {
+            op_markers += 1;
+        }
+        let lhs = clean
+            .split(['=', '<', '>', '≤', '≥'])
+            .next()
+            .unwrap_or(clean);
+        if matches!(
+            lhs,
+            "vcc" | "vdd" | "vin" | "vio" | "vs" | "ta" | "tj" | "tc" | "tamb"
+        ) {
+            rail_markers += 1;
+        }
+        if clean == "mode" || clean.ends_with("-mode") {
+            mode_markers += 1;
+        }
+    }
+    value_markers >= 2 || op_markers >= 2 || rail_markers >= 2 || mode_markers >= 2
 }
 
 fn trim_column_header_word(w: &str) -> String {
@@ -1069,8 +1340,12 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
             };
         }
         // Look at this line and up to 3 preceding non-empty lines for `groups`
-        // ordered variant-code headers.
+        // ordered variant-code headers, leading `TA = 25°C` + variant headers,
+        // or condition-column super-headers (e.g. `VDD = [1.8, 5.5]V ...`,
+        // `Standard-mode Fast-mode Fast-mode Plus`).
         let mut seen_non_empty = 0usize;
+        let mut saw_condition_header = false;
+        let mut saw_competing_variant_below = false;
         for h_idx in (floor..=idx).rev() {
             let h_line = lines[h_idx].trim();
             if h_line.is_empty() {
@@ -1082,15 +1357,12 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
                     break;
                 }
             }
-            let variants: Vec<&str> = h_line
-                .split_whitespace()
-                .map(|t| t.trim_matches([',', ':', ';']))
-                .filter(|t| is_variant_header_token(t))
-                .collect();
-            if variants.len() == groups {
+            let h_tokens: Vec<&str> = h_line.split_whitespace().collect();
+            let (variant_groups, first_var_idx) = parse_header_variant_groups(&h_tokens);
+            let match_variant_groups = |shared_prefix_groups: usize| -> ColumnLayout {
                 let mut matched = None;
-                for (col, variant) in variants.iter().enumerate() {
-                    if matches_mpn(variant, mpn) {
+                for (col, group) in variant_groups.iter().enumerate() {
+                    if group.iter().any(|v| matches_mpn(v, mpn)) {
                         if matched.is_some() {
                             return ColumnLayout {
                                 variants: VariantColumns::AmbiguousMultiVariant { total: groups },
@@ -1102,21 +1374,50 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
                     }
                 }
                 let variants = match matched {
-                    Some(target) => VariantColumns::MultiVariant {
+                    Some(col) => VariantColumns::MultiVariant {
                         total: groups,
-                        target,
+                        target: shared_prefix_groups + col,
+                        shared_prefix_groups,
                     },
                     None => VariantColumns::AmbiguousMultiVariant { total: groups },
                 };
-                return ColumnLayout {
+                ColumnLayout {
                     variants,
                     has_min_max_header: true,
                     has_typ_header,
-                };
+                }
+            };
+            if variant_groups.len() == groups {
+                return match_variant_groups(0);
+            }
+            if variant_groups.len() + 1 == groups
+                && !variant_groups.is_empty()
+                && let Some(first_idx) = first_var_idx
+                && has_leading_temp_condition(&h_tokens[..first_idx])
+            {
+                return match_variant_groups(1);
+            }
+            let has_competing_variant_on_line = variant_groups
+                .iter()
+                .flatten()
+                .any(|v| !matches_mpn(v, mpn));
+            if !saw_competing_variant_below
+                && !has_competing_variant_on_line
+                && has_condition_column_cues(h_line, &h_tokens)
+            {
+                saw_condition_header = true;
+            }
+            if has_competing_variant_on_line {
+                saw_competing_variant_below = true;
             }
         }
+        let variants = if saw_condition_header {
+            VariantColumns::ConditionGroups { total: groups }
+        } else {
+            VariantColumns::AmbiguousMultiVariant { total: groups }
+        };
         return ColumnLayout {
-            variants: VariantColumns::AmbiguousMultiVariant { total: groups },
+            variants,
             has_min_max_header: true,
             has_typ_header,
         };
@@ -1376,17 +1677,140 @@ fn prev_is_note_ref(tokens: &[&str], tok_lines: &[usize], idx: usize) -> bool {
     false
 }
 
-/// Extract numeric column values from `quote_slice` for range-bound and
-/// multi-variant column validation, skipping condition assignments (e.g.
-/// `TA = 25 °C`, `VIN = 4.3 V`), parenthesized footnote markers (`(1)`),
-/// same-line note/table/figure references (`Note 1`, `Note 1, 2`), and bare
-/// numbers belonging to columns with a different unit.
-fn extract_range_row_numbers(
+fn leading_alpha_prefix(s: &str) -> &str {
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+struct InlineVariantGroup {
+    start_tok: usize,
+    end_tok: usize,
+    matches_mpn: bool,
+}
+
+struct InlineVariantLayout {
+    groups: Vec<InlineVariantGroup>,
+    target_group: usize,
+    tok_indices: Vec<usize>,
+}
+
+/// Detect inline device-variant groups printed inside `quote_slice` (e.g.
+/// `B220/A, B230/A, B240/A B250/A, B260/A` or `B520C, B530C, B540C B550C, B560C`).
+/// Returns `Some` only when at least one token matches `mpn` and exactly one
+/// grouped device-variant cluster matches `mpn`.
+fn detect_inline_variant_layout(tokens: &[&str], mpn: &str) -> Option<InlineVariantLayout> {
+    let is_cond_adjacent = |idx: usize| -> bool {
+        idx.checked_sub(1)
+            .and_then(|p| tokens.get(p))
+            .is_some_and(|t| is_condition_operator(t))
+            || tokens
+                .get(idx + 1)
+                .is_some_and(|t| is_condition_operator(t) || t.starts_with('='))
+    };
+
+    let mut matched_prefixes: Vec<&str> = Vec::new();
+    for (i, &raw) in tokens.iter().enumerate() {
+        if is_cond_adjacent(i) {
+            continue;
+        }
+        let clean = raw.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+        if is_variant_header_token(clean) && matches_mpn(clean, mpn) {
+            let pfx = leading_alpha_prefix(clean);
+            if !pfx.is_empty()
+                && !matched_prefixes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(pfx))
+            {
+                matched_prefixes.push(pfx);
+            }
+        }
+    }
+    if matched_prefixes.is_empty() {
+        return None;
+    }
+
+    let mut groups: Vec<InlineVariantGroup> = Vec::new();
+    let mut tok_indices: Vec<usize> = Vec::new();
+    let mut chain_next = false;
+    for (i, &raw) in tokens.iter().enumerate() {
+        if raw == "," {
+            if !groups.is_empty() {
+                chain_next = true;
+            }
+            continue;
+        }
+        if is_cond_adjacent(i) {
+            chain_next = false;
+            continue;
+        }
+        let trailing_comma = raw.ends_with(',');
+        let clean = raw.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+        let is_family_variant = is_variant_header_token(clean)
+            && (matches_mpn(clean, mpn)
+                || matched_prefixes
+                    .iter()
+                    .any(|p| leading_alpha_prefix(clean).eq_ignore_ascii_case(p)));
+        if is_family_variant {
+            let is_match = matches_mpn(clean, mpn);
+            tok_indices.push(i);
+            if chain_next
+                && let Some(last) = groups.last_mut()
+            {
+                last.end_tok = i;
+                last.matches_mpn |= is_match;
+            } else {
+                groups.push(InlineVariantGroup {
+                    start_tok: i,
+                    end_tok: i,
+                    matches_mpn: is_match,
+                });
+            }
+            chain_next = trailing_comma;
+        } else {
+            chain_next = false;
+        }
+    }
+
+    let mut matched_group = None;
+    for (idx, g) in groups.iter().enumerate() {
+        if g.matches_mpn {
+            if matched_group.is_some() {
+                return None;
+            }
+            matched_group = Some(idx);
+        }
+    }
+    let target_group = matched_group?;
+    Some(InlineVariantLayout {
+        groups,
+        target_group,
+        tok_indices,
+    })
+}
+
+struct ColumnCheckCtx<'a> {
+    quote_slice: &'a str,
+    quote_start: usize,
+    line_starts: &'a [(usize, usize)],
+    layout: ColumnLayout,
+    conditions: &'a [String],
+    inline_variants: Option<&'a InlineVariantLayout>,
+}
+
+/// Extract `(token_index, orig_line, value)` numeric column entries from
+/// `quote_slice`, skipping condition assignments (`TA = 25 °C`, `VIN = 4.3 V`),
+/// parenthesized footnote markers (`(1)`), same-line note/table/figure
+/// references (`Note 1`, `Note 1, 2`), and bare numbers belonging to columns
+/// with a different unit.
+fn extract_range_row_numbers_detailed(
     quote_slice: &str,
     quote_start: usize,
     line_starts: &[(usize, usize)],
     unit: &str,
-) -> Vec<Decimal> {
+) -> Vec<(usize, usize, Decimal)> {
     let (tokens, tok_lines) = tokenize_with_lines(quote_slice, quote_start, line_starts);
     let mut out = Vec::new();
     for (i, &raw_tok) in tokens.iter().enumerate() {
@@ -1401,6 +1825,7 @@ fn extract_range_row_numbers(
         if prev_is_cond || next_is_cmp || prev_is_note_ref {
             continue;
         }
+        let orig_line = tok_lines[i];
         let tok = if raw_tok.starts_with("..") {
             raw_tok.trim_start_matches('.')
         } else {
@@ -1411,7 +1836,7 @@ fn extract_range_row_numbers(
                 .get(i + 2)
                 .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
             if !followed_by_cond_unit && bare_number_matches_unit(&tokens, i, unit) {
-                out.push(v);
+                out.push((i, orig_line, v));
             }
             continue;
         }
@@ -1422,8 +1847,8 @@ fn extract_range_row_numbers(
             && (b_unit.is_empty() || unit_matches(b_unit, unit))
             && let (Some(av), Some(bv)) = (parse_bare_decimal(a_num), parse_bare_decimal(b_num))
         {
-            out.push(av);
-            out.push(bv);
+            out.push((i, orig_line, av));
+            out.push((i, orig_line, bv));
             continue;
         }
         if let Some((num, tok_unit)) = split_number_unit(tok)
@@ -1431,31 +1856,93 @@ fn extract_range_row_numbers(
             && unit_matches(tok_unit, unit)
             && let Some(v) = parse_bare_decimal(num)
         {
-            out.push(v);
+            out.push((i, orig_line, v));
         }
     }
     out
+}
+
+/// Extract numeric column values from `quote_slice` for range-bound and
+/// multi-variant column validation.
+fn extract_range_row_numbers(
+    quote_slice: &str,
+    quote_start: usize,
+    line_starts: &[(usize, usize)],
+    unit: &str,
+) -> Vec<Decimal> {
+    extract_range_row_numbers_detailed(quote_slice, quote_start, line_starts, unit)
+        .into_iter()
+        .map(|(_, _, v)| v)
+        .collect()
+}
+
+/// Extract numeric entries for `ctx`, isolating only the matching MPN group's
+/// values when `ctx.inline_variants` contains `>= 2` inline device groups
+/// (either interleaved `GroupA 0.50 V GroupB 0.70 V` or stacked column-parallel
+/// `GroupA\nGroupB VF — — 0.50\n0.70 V`).
+fn extract_numbers_for_ctx(
+    unit: &str,
+    ctx: &ColumnCheckCtx<'_>,
+) -> Option<Vec<(usize, usize, Decimal)>> {
+    let entries =
+        extract_range_row_numbers_detailed(ctx.quote_slice, ctx.quote_start, ctx.line_starts, unit);
+    let Some(iv) = ctx.inline_variants else {
+        return Some(entries);
+    };
+    if iv.groups.len() < 2 {
+        return Some(entries);
+    }
+    let first_end = iv.groups[0].end_tok;
+    let last_start = iv.groups[iv.groups.len() - 1].start_tok;
+    let last_end = iv.groups[iv.groups.len() - 1].end_tok;
+    let interleaved = entries
+        .iter()
+        .any(|&(tok_idx, _, _)| tok_idx > first_end && tok_idx < last_start);
+    if interleaved {
+        let seg_start = iv.groups[iv.target_group].end_tok;
+        let seg_end = iv
+            .groups
+            .get(iv.target_group + 1)
+            .map_or(usize::MAX, |g| g.start_tok);
+        let filtered: Vec<(usize, usize, Decimal)> = entries
+            .into_iter()
+            .filter(|&(tok_idx, _, _)| tok_idx > seg_start && tok_idx < seg_end)
+            .collect();
+        return (!filtered.is_empty()).then_some(filtered);
+    }
+    // Stacked column-parallel layout: all `G` groups appear before the numbers,
+    // and each column lists its `G` group values consecutively (`[c0_g0, c0_g1, ...]`).
+    let g_count = iv.groups.len();
+    let after: Vec<(usize, usize, Decimal)> = entries
+        .into_iter()
+        .filter(|&(tok_idx, _, _)| tok_idx > last_end)
+        .collect();
+    if after.len() < g_count || !after.len().is_multiple_of(g_count) {
+        return None;
+    }
+    let cols = after.len() / g_count;
+    let selected: Vec<(usize, usize, Decimal)> = (0..cols)
+        .map(|c| after[c * g_count + iv.target_group])
+        .collect();
+    Some(selected)
 }
 
 /// Verify that a ranged spec `[lo, hi]` uses the actual outer `[min, max]`
 /// endpoints of its target column group — never an interior `Nom`/`Typ`
 /// column (`2–5 V` on `2 5 6 V`, `1.8–3.3 V` on `1.62 1.8 / 3.3 3.63 V`) and
 /// never another variant's column (`-55 to +125 °C` on SN54 when targeting SN74).
-fn range_bounds_ok(
-    norm_value: &str,
-    quote_slice: &str,
-    quote_start: usize,
-    line_starts: &[(usize, usize)],
-    layout: ColumnLayout,
-) -> bool {
+fn range_bounds_ok(norm_value: &str, ctx: &ColumnCheckCtx<'_>) -> bool {
     let Some((lo, hi, unit)) = parse_range_endpoints(norm_value) else {
         return true;
     };
-    let nums = extract_range_row_numbers(quote_slice, quote_start, line_starts, unit);
+    let Some(entries) = extract_numbers_for_ctx(unit, ctx) else {
+        return false;
+    };
+    let nums: Vec<Decimal> = entries.into_iter().map(|(_, _, v)| v).collect();
     if nums.len() < 2 {
         return false;
     }
-    match layout.variants {
+    match ctx.layout.variants {
         VariantColumns::AmbiguousMultiVariant { total } => {
             if total < 2 || nums.len() < 2 * total || !nums.len().is_multiple_of(total) {
                 return false;
@@ -1468,7 +1955,20 @@ fn range_bounds_ok(
                 && lo == first_slice[0]
                 && hi == first_slice[first_slice.len() - 1]
         }
-        VariantColumns::MultiVariant { total, target } => {
+        VariantColumns::ConditionGroups { total } => {
+            if total >= 2 && nums.len() >= 2 * total && nums.len().is_multiple_of(total) {
+                let chunk = nums.len() / total;
+                return (0..total).any(|g| {
+                    let slice = &nums[g * chunk..(g + 1) * chunk];
+                    slice.len() >= 2
+                        && slice.windows(2).all(|w| w[0] <= w[1])
+                        && lo == slice[0]
+                        && hi == slice[slice.len() - 1]
+                });
+            }
+            false
+        }
+        VariantColumns::MultiVariant { total, target, .. } => {
             if total == 0
                 || target >= total
                 || nums.len() < 2 * total
@@ -1580,65 +2080,33 @@ fn has_blank_middle_column(quote_slice: &str, lo: Decimal, hi: Decimal) -> bool 
     false
 }
 
-/// Verify that a single-value (non-range) rating matches the semantic column
-/// implied by its `meaning` (`exact_nominal`/`typical` -> `Typ`/`Nom` column,
-/// `minimum_rating` -> `Min` column, `maximum_limit` -> `Max` column) and, on
-/// multi-variant tables, belongs to the target MPN's variant column.
-fn single_value_column_ok(
-    norm_value: &str,
+fn conditions_mention_25c(conditions: &[String]) -> bool {
+    conditions.iter().any(|c| {
+        let cc = compact_condition(c);
+        let bytes = cc.as_bytes();
+        for (i, _) in cc.match_indices("25") {
+            let prev_ok = i == 0
+                || (!bytes[i - 1].is_ascii_digit()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'.');
+            let rest = &cc[i + 2..];
+            let next_ok = rest.starts_with("°c") || rest.starts_with('℃');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn single_slice_semantic_ok(
+    slice: &[Decimal],
+    val: Decimal,
     meaning: &str,
+    resolved_kind: &str,
     quote_slice: &str,
-    quote_start: usize,
-    line_starts: &[(usize, usize)],
     layout: ColumnLayout,
 ) -> bool {
-    if parse_range_endpoints(norm_value).is_some() {
-        return true;
-    }
-    let Some((num_str, unit)) = split_number_unit(norm_value) else {
-        return true;
-    };
-    let Some(val) = parse_bare_decimal(num_str) else {
-        return true;
-    };
-    let nums = extract_range_row_numbers(quote_slice, quote_start, line_starts, unit);
-    if !nums.is_empty() && !nums.contains(&val) {
-        return false;
-    }
-    if nums.len() < 2 {
-        return true;
-    }
-    let slice: &[Decimal] = match layout.variants {
-        VariantColumns::AmbiguousMultiVariant { total } => {
-            if total < 2 || nums.len() < total || !nums.len().is_multiple_of(total) {
-                return false;
-            }
-            let chunk = nums.len() / total;
-            let first_slice = &nums[0..chunk];
-            if !(1..total).all(|g| &nums[g * chunk..(g + 1) * chunk] == first_slice)
-                || !first_slice.contains(&val)
-            {
-                return false;
-            }
-            first_slice
-        }
-        VariantColumns::MultiVariant { total, target } => {
-            if total == 0
-                || target >= total
-                || nums.len() < total
-                || !nums.len().is_multiple_of(total)
-            {
-                return false;
-            }
-            let chunk = nums.len() / total;
-            let variant_slice = &nums[target * chunk..(target + 1) * chunk];
-            if !variant_slice.contains(&val) {
-                return false;
-            }
-            variant_slice
-        }
-        VariantColumns::Single => &nums,
-    };
     if slice.len() < 2 {
         return true;
     }
@@ -1655,7 +2123,16 @@ fn single_value_column_ok(
     {
         return match meaning {
             "maximum_limit" => highs.contains(&val),
-            "minimum_rating" => lows.contains(&val),
+            "minimum_rating" => {
+                lows.contains(&val)
+                    || (resolved_kind == "capability"
+                        && lows.iter().zip(highs.iter()).any(|(&lo, &hi)| {
+                            hi == val
+                                && (lo <= Decimal(0)
+                                    || !layout.has_typ_header
+                                    || has_blank_middle_column(quote_slice, lo, hi))
+                        }))
+            }
             "exact_nominal" | "typical" => {
                 layout.has_typ_header
                     && !lows
@@ -1674,6 +2151,242 @@ fn single_value_column_ok(
         return false;
     }
     true
+}
+
+/// Verify that a single-value (non-range) rating matches the semantic column
+/// implied by its `meaning` and resolved `kind` (`exact_nominal`/`typical` ->
+/// `Typ`/`Nom`, `minimum_rating` -> `Min` or upper capability bound on
+/// `0..cap` / pure `Min/Max` / blank-`Typ` rows, `maximum_limit` -> `Max`) and,
+/// on multi-variant tables, belongs to the target MPN's variant column.
+fn single_value_column_ok(
+    norm_value: &str,
+    meaning: &str,
+    resolved_kind: &str,
+    ctx: &ColumnCheckCtx<'_>,
+) -> bool {
+    if parse_range_endpoints(norm_value).is_some() {
+        return true;
+    }
+    let filtered_inline = ctx.inline_variants.is_some_and(|iv| iv.groups.len() >= 2);
+    let Some((num_str, unit)) = split_number_unit(norm_value) else {
+        return !filtered_inline;
+    };
+    let Some(val) = parse_bare_decimal(num_str) else {
+        return !filtered_inline;
+    };
+    let Some(entries) = extract_numbers_for_ctx(unit, ctx) else {
+        return false;
+    };
+    let nums: Vec<Decimal> = entries.iter().map(|&(_, _, v)| v).collect();
+    if filtered_inline && !nums.contains(&val) {
+        return false;
+    }
+    if !nums.is_empty() && !nums.contains(&val) {
+        return false;
+    }
+    if nums.len() < 2 {
+        return true;
+    }
+    match ctx.layout.variants {
+        VariantColumns::AmbiguousMultiVariant { total } => {
+            if total < 2 || nums.len() < total || !nums.len().is_multiple_of(total) {
+                return false;
+            }
+            let chunk = nums.len() / total;
+            let first_slice = &nums[0..chunk];
+            if !(1..total).all(|g| &nums[g * chunk..(g + 1) * chunk] == first_slice)
+                || !first_slice.contains(&val)
+            {
+                return false;
+            }
+            single_slice_semantic_ok(
+                first_slice,
+                val,
+                meaning,
+                resolved_kind,
+                ctx.quote_slice,
+                ctx.layout,
+            )
+        }
+        VariantColumns::ConditionGroups { total } => {
+            if total >= 2 && nums.len() >= total && nums.len().is_multiple_of(total) {
+                let chunk = nums.len() / total;
+                return (0..total).any(|g| {
+                    let group_slice = &nums[g * chunk..(g + 1) * chunk];
+                    group_slice.contains(&val)
+                        && single_slice_semantic_ok(
+                            group_slice,
+                            val,
+                            meaning,
+                            resolved_kind,
+                            ctx.quote_slice,
+                            ctx.layout,
+                        )
+                });
+            }
+            if nums.len() <= 3 {
+                return single_slice_semantic_ok(
+                    &nums,
+                    val,
+                    meaning,
+                    resolved_kind,
+                    ctx.quote_slice,
+                    ctx.layout,
+                );
+            }
+            false
+        }
+        VariantColumns::MultiVariant {
+            total,
+            target,
+            shared_prefix_groups,
+        } => {
+            if total == 0 || target >= total {
+                return false;
+            }
+            // Multi-line row-major subrows (e.g. `4.5 V 21 21 MHz\n6 V 25 25`):
+            // when each line carries a full `total`-multiple of values, evaluate
+            // `target`'s column on each subrow line independently.
+            if shared_prefix_groups == 0 {
+                let mut line_groups: Vec<Vec<Decimal>> = Vec::new();
+                let mut prev_line: Option<usize> = None;
+                for &(_, orig_line, v) in &entries {
+                    if prev_line == Some(orig_line)
+                        && let Some(last) = line_groups.last_mut()
+                    {
+                        last.push(v);
+                    } else {
+                        line_groups.push(vec![v]);
+                        prev_line = Some(orig_line);
+                    }
+                }
+                if line_groups.len() >= 2
+                    && line_groups
+                        .iter()
+                        .all(|lg| lg.len() >= total && lg.len().is_multiple_of(total))
+                {
+                    return line_groups.iter().any(|lg| {
+                        let chunk = lg.len() / total;
+                        let variant_slice = &lg[target * chunk..(target + 1) * chunk];
+                        variant_slice.contains(&val)
+                            && single_slice_semantic_ok(
+                                variant_slice,
+                                val,
+                                meaning,
+                                resolved_kind,
+                                ctx.quote_slice,
+                                ctx.layout,
+                            )
+                    });
+                }
+            }
+            if shared_prefix_groups > 0 {
+                let num_variants = total.saturating_sub(shared_prefix_groups);
+                if num_variants == 0 || target < shared_prefix_groups {
+                    return false;
+                }
+                let variant_idx = target - shared_prefix_groups;
+                let allow_prefix = conditions_mention_25c(ctx.conditions);
+                if nums.len() >= total && nums.len().is_multiple_of(total) {
+                    let chunk = nums.len() / total;
+                    let variant_slice = &nums[target * chunk..(target + 1) * chunk];
+                    if variant_slice.contains(&val)
+                        && single_slice_semantic_ok(
+                            variant_slice,
+                            val,
+                            meaning,
+                            resolved_kind,
+                            ctx.quote_slice,
+                            ctx.layout,
+                        )
+                    {
+                        return true;
+                    }
+                    if allow_prefix {
+                        let prefix_slice = &nums[0..shared_prefix_groups * chunk];
+                        if prefix_slice.contains(&val)
+                            && single_slice_semantic_ok(
+                                prefix_slice,
+                                val,
+                                meaning,
+                                resolved_kind,
+                                ctx.quote_slice,
+                                ctx.layout,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Uneven leading `TA = 25°C` group (e.g. `[typ, max, sn54, sn74]`):
+                // take the last `per_variant * num_variants` entries for the variants
+                // and the leading `prefix_len` entries for `TA = 25°C`.
+                for per_variant in [1usize, 2, 3] {
+                    if let Some(prefix_len) = nums.len().checked_sub(per_variant * num_variants)
+                        && (1..=3 * shared_prefix_groups).contains(&prefix_len)
+                        && prefix_len >= per_variant * shared_prefix_groups
+                    {
+                        let v_start = prefix_len + variant_idx * per_variant;
+                        let variant_slice = &nums[v_start..v_start + per_variant];
+                        if variant_slice.contains(&val)
+                            && single_slice_semantic_ok(
+                                variant_slice,
+                                val,
+                                meaning,
+                                resolved_kind,
+                                ctx.quote_slice,
+                                ctx.layout,
+                            )
+                        {
+                            return true;
+                        }
+                        if allow_prefix {
+                            let prefix_slice = &nums[0..prefix_len];
+                            if prefix_slice.contains(&val)
+                                && single_slice_semantic_ok(
+                                    prefix_slice,
+                                    val,
+                                    meaning,
+                                    resolved_kind,
+                                    ctx.quote_slice,
+                                    ctx.layout,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+                return false;
+            }
+            if nums.len() < total || !nums.len().is_multiple_of(total) {
+                return false;
+            }
+            let chunk = nums.len() / total;
+            let variant_slice = &nums[target * chunk..(target + 1) * chunk];
+            if !variant_slice.contains(&val) {
+                return false;
+            }
+            single_slice_semantic_ok(
+                variant_slice,
+                val,
+                meaning,
+                resolved_kind,
+                ctx.quote_slice,
+                ctx.layout,
+            )
+        }
+        VariantColumns::Single => single_slice_semantic_ok(
+            &nums,
+            val,
+            meaning,
+            resolved_kind,
+            ctx.quote_slice,
+            ctx.layout,
+        ),
+    }
 }
 
 /// True when `left` ends with a condition assignment (`<SYM> =` or `<SYM> @`,
@@ -2432,9 +3145,9 @@ fn cite_check_normalized(
     let norm_label = normalize_evidence(&row.label);
     let norm_value = normalize_evidence(&row.value);
     let norm_quote = normalize_evidence(&row.quote);
-    if allowed_field(&row.field, &row.meaning, &row.kind, &row.label).is_none() {
+    let Some(resolved_kind) = allowed_field(&row.field, &row.meaning, &row.kind, &row.label) else {
         return Err("unsupported field/meaning/kind combination");
-    }
+    };
     if norm_label.is_empty()
         || row.field.trim().is_empty()
         || !norm_label.chars().any(char::is_alphabetic)
@@ -2514,23 +3227,33 @@ fn cite_check_normalized(
         let layout = *layout_cache
             .entry((page_num, quote_line))
             .or_insert_with(|| detect_column_layout(page_lines, quote_line, mpn));
-        if !range_bounds_ok(
-            &norm_value,
-            &line[quote_start..quote_end],
+        let quote_slice = &line[quote_start..quote_end];
+        let quote_tokens: Vec<&str> = quote_slice.split_whitespace().collect();
+        let inline_variants = detect_inline_variant_layout(&quote_tokens, mpn);
+        let col_ctx = ColumnCheckCtx {
+            quote_slice,
             quote_start,
-            &buf.line_starts,
+            line_starts: &buf.line_starts,
             layout,
-        ) || !single_value_column_ok(
-            &norm_value,
-            &row.meaning,
-            &line[quote_start..quote_end],
-            quote_start,
-            &buf.line_starts,
-            layout,
-        ) {
+            conditions: &row.conditions,
+            inline_variants: inline_variants.as_ref(),
+        };
+        if !range_bounds_ok(&norm_value, &col_ctx)
+            || !single_value_column_ok(&norm_value, &row.meaning, resolved_kind, &col_ctx)
+        {
             note_fail(3, "value does not match table column or variant");
             return WindowVerdict::BreakRun;
         }
+        let allowed_inline_variants: Vec<&str> = inline_variants
+            .as_ref()
+            .map(|iv| {
+                iv.tok_indices
+                    .iter()
+                    .filter_map(|&idx| quote_tokens.get(idx))
+                    .map(|t| t.trim_matches(['(', ')', ':', ',', ';', '[', ']']))
+                    .collect()
+            })
+            .unwrap_or_default();
         let quote_ctx = QuoteCtx {
             line,
             quote_line_offset,
@@ -2581,6 +3304,10 @@ fn cite_check_normalized(
                     return true;
                 }
                 if inside_quote {
+                    let clean_word = word.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+                    if allowed_inline_variants.contains(&clean_word) {
+                        return true;
+                    }
                     if !word_nums.is_empty()
                         && word_nums
                             .iter()
@@ -5638,5 +6365,493 @@ at 4.5 V, then with the parallel inputs grounded.";
             "Gate Threshold Voltage VGS(th) 0.45 0.7 1.0 V",
         );
         assert!(!cited(&r_0680_bad, page_0680, "PART0680"));
+    }
+
+    #[test]
+    fn h1_class1_and_class2_capability_upper_bounds_and_negative_controls() {
+        // Class 1 (0339): `IOUT Output current 0 500 mA` under `MIN NOM MAX UNIT`.
+        let page_0339 = "\
+5.3 Recommended Operating Conditions
+MIN NOM MAX UNIT
+IOUT Output current 0 500 mA";
+        let mut r_0339 = row(
+            "Rated current",
+            "minimum_rating",
+            "500 mA",
+            "Output current",
+            4,
+            "IOUT Output current 0 500 mA",
+        );
+        r_0339.kind = "capability".into();
+        assert!(
+            cited(&r_0339, page_0339, "TLV75533PDBVR"),
+            "0339: 500 mA capability on `0 500 mA` must pass"
+        );
+
+        // Class 1 (pure `Min Max` table without Typ/Nom header, lo > 0).
+        let page_min_max = "Parameter Min Max Unit\nIOUT Output current 10 500 mA";
+        let mut r_min_max = row(
+            "Rated current",
+            "minimum_rating",
+            "500 mA",
+            "Output current",
+            4,
+            "IOUT Output current 10 500 mA",
+        );
+        r_min_max.kind = "capability".into();
+        assert!(
+            cited(&r_min_max, page_min_max, "LDO500"),
+            "pure Min/Max table capability upper bound must pass"
+        );
+
+        // Class 1 (explicit blank Typ column with dash under `Min Typ Max`).
+        let page_blank_typ = "Parameter Min Typ Max Unit\nIOUT Output current 10 — 500 mA";
+        let mut r_blank_typ = row(
+            "Rated current",
+            "minimum_rating",
+            "500 mA",
+            "Output current",
+            4,
+            "IOUT Output current 10 — 500 mA",
+        );
+        r_blank_typ.kind = "capability".into();
+        assert!(
+            cited(&r_blank_typ, page_blank_typ, "LDO500"),
+            "blank Typ column capability upper bound must pass"
+        );
+
+        // Class 2 (2197, 1606, 1180): signed reverse stand-off voltage (lo <= 0).
+        let page_2197 = "\
+PARAMETER TEST CONDITIONS DEVICE MIN TYP MAX UNIT
+VRWM Reverse stand-off voltage –24 24 V";
+        let mut r_2197 = row(
+            "Rated voltage",
+            "minimum_rating",
+            "24 V",
+            "Reverse stand-off voltage",
+            6,
+            "VRWM Reverse stand-off voltage –24 24 V",
+        );
+        r_2197.kind = "capability".into();
+        assert!(cited(&r_2197, page_2197, "ESD2CAN24-Q1"));
+
+        let page_1606 = "\
+PARAMETER TEST CONDITIONS MIN TYP MAX UNIT
+VRWM Reverse Stand-off Voltage -0.5 22 V";
+        let mut r_1606 = row(
+            "Rated voltage",
+            "minimum_rating",
+            "22 V",
+            "Reverse Stand-off Voltage",
+            5,
+            "VRWM Reverse Stand-off Voltage -0.5 22 V",
+        );
+        r_1606.kind = "capability".into();
+        assert!(cited(&r_1606, page_1606, "TVS2200DRVR"));
+
+        let page_1180 = "\
+PARAMETER TEST CONDITIONS MIN TYP MAX UNIT
+VRWM Reverse stand-off voltage IIO < 10 nA –3.6 3.6 V";
+        let mut r_1180 = row(
+            "Rated voltage",
+            "minimum_rating",
+            "3.6 V",
+            "Reverse stand-off voltage",
+            5,
+            "VRWM Reverse stand-off voltage IIO < 10 nA –3.6 3.6 V",
+        );
+        r_1180.kind = "capability".into();
+        r_1180.conditions = vec!["IIO < 10 nA".into()];
+        assert!(cited(&r_1180, page_1180, "TPD4E02B04DQAR"));
+
+        // Negative controls: `0009`, `0680`, `r_0680_bad_min`, and `Current limit` (`limit`) stay refused!
+        let page_0009 = "Parameter Symbol Min Typ Max Unit\nForward Voltage VF 0.7 1 V";
+        assert!(!cited(
+            &row(
+                "Forward voltage",
+                "maximum_limit",
+                "0.7 V",
+                "Forward Voltage",
+                2,
+                "Forward Voltage VF 0.7 1 V",
+            ),
+            page_0009,
+            "PART0009",
+        ));
+
+        let page_0680 = "Parameter Symbol Min. Typ. Max.\nDropout Voltage VDO 0.45 1.2 V";
+        assert!(!cited(
+            &row(
+                "Dropout voltage",
+                "maximum_limit",
+                "0.45 V",
+                "Dropout Voltage",
+                4,
+                "Dropout Voltage VDO 0.45 1.2 V",
+            ),
+            page_0680,
+            "PART0680",
+        ));
+
+        let page_0680_freq = "Parameter Symbol Min. Typ. Max.\nFrequency fCLK 0.45 1.2 MHz";
+        assert!(
+            !cited(
+                &row(
+                    "Frequency",
+                    "minimum_rating",
+                    "1.2 MHz",
+                    "Frequency",
+                    4,
+                    "Frequency fCLK 0.45 1.2 MHz",
+                ),
+                page_0680_freq,
+                "PART0680",
+            ),
+            "r_0680_bad_min (Min. Typ. Max. with lo=0.45 > 0, no blank dash) must stay refused"
+        );
+
+        let page_clim = "Parameter Min Max Unit\nCurrent limit 900 1500 mA";
+        let mut r_clim_bad = row(
+            "Current limit",
+            "minimum_rating",
+            "1500 mA",
+            "Current limit",
+            4,
+            "Current limit 900 1500 mA",
+        );
+        r_clim_bad.kind = "limit".into();
+        assert!(
+            !cited(&r_clim_bad, page_clim, "LDO500"),
+            "Current limit (kind=limit) must not accept upper bound as minimum_rating"
+        );
+    }
+
+    #[test]
+    fn h1_class3_condition_column_groups_and_multi_diff_negative_control() {
+        // 0670 / 1152 / 1410 / 1509 / 1551 / 2335 / 2700 (ATtiny1616 External Clock).
+        let page_0670 = "\
+Table 36-15. External Clock Characteristics
+
+Symbol Description Condition VDD = [1.8, 5.5]V VDD = [2.7, 5.5]V VDD = [4.5, 5.5]V Unit
+
+Min. Max. Min. Max. Min. Max.
+
+fCLCL Frequency 0 5.0 0.0 10.0 0.0 20.0 MHz";
+        let mut r_0670_max = row(
+            "Frequency",
+            "maximum_limit",
+            "20.0 MHz",
+            "Frequency",
+            513,
+            "fCLCL Frequency 0 5.0 0.0 10.0 0.0 20.0 MHz",
+        );
+        r_0670_max.kind = "limit".into();
+        assert!(cited(&r_0670_max, page_0670, "ATtiny1616-MNR"));
+
+        let mut r_0670_cap = r_0670_max.clone();
+        r_0670_cap.meaning = "minimum_rating".into();
+        r_0670_cap.kind = "capability".into();
+        assert!(cited(&r_0670_cap, page_0670, "ATtiny1616-MNR"));
+
+        let mut r_0670_10 = r_0670_max.clone();
+        r_0670_10.value = "10.0 MHz".into();
+        assert!(cited(&r_0670_10, page_0670, "ATtiny1616-MNR"));
+
+        // Wrong column on ConditionGroups: `0 MHz` claimed as maximum_limit must stay refused!
+        let mut r_0670_bad = r_0670_max.clone();
+        r_0670_bad.value = "0 MHz".into();
+        assert!(!cited(&r_0670_bad, page_0670, "ATtiny1616-MNR"));
+
+        // 0726 (Sensirion I2C modes).
+        let page_0726 = "\
+Parameter Symbol Conditions Standard-mode Fast-mode Fast-mode Plus Units
+Min. Max. Min. Max. Min. Max.
+SCL clock frequency fSCL - 0 100 0 400 0 1000 kHz";
+        let mut r_0726 = row(
+            "Frequency",
+            "maximum_limit",
+            "1000 kHz",
+            "SCL clock frequency",
+            5,
+            "SCL clock frequency fSCL - 0 100 0 400 0 1000 kHz",
+        );
+        r_0726.kind = "limit".into();
+        assert!(cited(&r_0726, page_0726, "3.000.047"));
+
+        let mut r_0726_bad = r_0726.clone();
+        r_0726_bad.value = "0 kHz".into();
+        assert!(!cited(&r_0726_bad, page_0726, "3.000.047"));
+
+        // 0644 (SN74HC164 multi-line row-major MultiVariant subrows).
+        let page_0644 = "\
+7.9 Timing Requirements, TA = –55°C to 125°C
+SN54HC164 SN74HC164 PARAMETER VCC UNIT
+MIN NOM MAX MIN NOM MAX
+2 V 4.2 4.2
+fclock Clock frequency 4.5 V 21 21 MHz
+6 V 25 25";
+        let mut r_0644_25 = row(
+            "Frequency",
+            "maximum_limit",
+            "25 MHz",
+            "Clock frequency",
+            9,
+            "fclock Clock frequency 4.5 V 21 21 MHz 6 V 25 25",
+        );
+        r_0644_25.kind = "limit".into();
+        assert!(cited(&r_0644_25, page_0644, "SN74HC164DR"));
+
+        let mut r_0644_21 = r_0644_25.clone();
+        r_0644_21.value = "21 MHz".into();
+        assert!(cited(&r_0644_21, page_0644, "SN74HC164DR"));
+
+        // Negative control: `VariantA VariantB` (`multi_diff`) has no condition cues -> strictly refused!
+        let multi_diff = "\
+VariantA VariantB
+MIN TYP MAX MIN TYP MAX UNIT
+Quiescent current 2 5 mA";
+        let mut iq_diff = row(
+            "Quiescent current",
+            "typical",
+            "2 mA",
+            "Quiescent current",
+            5,
+            "Quiescent current 2 5 mA",
+        );
+        iq_diff.kind = "typical".into();
+        assert!(
+            !cited(&iq_diff, multi_diff, "EXR-1980"),
+            "VariantA VariantB (multi_diff) must remain strictly refused"
+        );
+    }
+
+    #[test]
+    fn h1_class4_diodes_two_group_tables_and_wrong_variant_refusals() {
+        // Slash-shorthand and slash-list `matches_mpn` checks.
+        assert!(matches_mpn("B240/A", "B240"));
+        assert!(matches_mpn("B240/A", "B240-13-F"));
+        assert!(matches_mpn("B240/A", "B240A"));
+        assert!(matches_mpn("B240/A", "B240A-13-F"));
+        assert!(!matches_mpn("B240/A", "B240B-13-F"));
+        assert!(!matches_mpn("B240/A", "B2400-13-F"));
+        assert!(!matches_mpn("B250/A", "B240A-13-F"));
+        assert!(matches_mpn("B520C/B530C/B540C", "B540C-13-F-N"));
+        assert!(!matches_mpn("B550C/B560C", "B540C-13-F-N"));
+
+        // 2788 (B240A-13-F): exact stacked Diodes Electrical Characteristics table.
+        let page_2788 = "\
+Electrical Characteristics (@TA = +25°C, unless otherwise specified.)
+
+Characteristic Symbol Min Typ Max Unit Test Condition
+Forward Voltage Drop B220/A, B230/A, B240/A
+B250/A, B260/A VF — — 0.50
+0.70 V IF = 2.0A, TA = +25°C";
+        let mut r_2788_ok = row(
+            "Forward voltage",
+            "maximum_limit",
+            "0.50 V",
+            "Forward Voltage Drop",
+            2,
+            "Forward Voltage Drop B220/A, B230/A, B240/A B250/A, B260/A VF — — 0.50 0.70 V IF = 2.0A, TA = +25°C",
+        );
+        r_2788_ok.kind = "limit".into();
+        r_2788_ok.conditions = vec!["IF = 2.0A".into(), "TA = +25°C".into()];
+        assert!(
+            cited(&r_2788_ok, page_2788, "B240A-13-F"),
+            "2788: 0.50 V must pass for B240A-13-F"
+        );
+
+        // Negative control: wrong-variant `0.70 V` for B240A-13-F must stay strictly refused!
+        let mut r_2788_bad = r_2788_ok.clone();
+        r_2788_bad.value = "0.70 V".into();
+        assert!(
+            !cited(&r_2788_bad, page_2788, "B240A-13-F"),
+            "2788: wrong-variant 0.70 V must be refused for B240A-13-F"
+        );
+        assert!(
+            cited(&r_2788_bad, page_2788, "B260A-13-F"),
+            "2788: 0.70 V must pass for B260A-13-F"
+        );
+        assert!(
+            !cited(&r_2788_ok, page_2788, "B260A-13-F"),
+            "2788: 0.50 V must be refused for B260A-13-F"
+        );
+
+        // 2788 interleaved variant-group layout.
+        let page_2788_inline = "\
+Characteristic Symbol Min Typ Max Unit
+Forward Voltage Drop B220/A, B230/A, B240/A 0.50 V B250/A, B260/A 0.70 V";
+        let mut r_2788_il = row(
+            "Forward voltage",
+            "maximum_limit",
+            "0.50 V",
+            "Forward Voltage Drop",
+            2,
+            "Forward Voltage Drop B220/A, B230/A, B240/A 0.50 V B250/A, B260/A 0.70 V",
+        );
+        r_2788_il.kind = "limit".into();
+        assert!(cited(&r_2788_il, page_2788_inline, "B240A-13-F"));
+        let mut r_2788_il_bad = r_2788_il.clone();
+        r_2788_il_bad.value = "0.70 V".into();
+        assert!(!cited(&r_2788_il_bad, page_2788_inline, "B240A-13-F"));
+
+        // 2788 comma-chained 2-group column header layout.
+        let page_2788_hdr = "\
+B220/A, B230/A, B240/A B250/A, B260/A
+Min Typ Max Min Typ Max Unit
+Forward Voltage Drop VF — — 0.50 — — 0.70 V";
+        let mut r_2788_hdr = row(
+            "Forward voltage",
+            "maximum_limit",
+            "0.50 V",
+            "Forward Voltage Drop",
+            2,
+            "Forward Voltage Drop VF — — 0.50 — — 0.70 V",
+        );
+        r_2788_hdr.kind = "limit".into();
+        assert!(cited(&r_2788_hdr, page_2788_hdr, "B240A-13-F"));
+        let mut r_2788_hdr_bad = r_2788_hdr.clone();
+        r_2788_hdr_bad.value = "0.70 V".into();
+        assert!(!cited(&r_2788_hdr_bad, page_2788_hdr, "B240A-13-F"));
+
+        // 1387 (B540C-13-F-N): exact stacked 2-col Diodes table (Typ + Max for 2 groups).
+        let page_1387 = "\
+Electrical Characteristics (@TA = +25°C, unless otherwise specified.)
+
+Characteristic Symbol Min Typ Max Unit Test Condition
+Forward Voltage Drop B520C, B530C, B540C
+B550C, B560C VF —
+—
+0.475
+0.575
+0.55
+0.70 V IF = 5.0A, TA = +25°C";
+        let mut r_1387_ok = row(
+            "Forward voltage",
+            "maximum_limit",
+            "0.55 V",
+            "Forward Voltage Drop",
+            2,
+            "Forward Voltage Drop B520C, B530C, B540C B550C, B560C VF — — 0.475 0.575 0.55 0.70 V IF = 5.0A, TA = +25°C",
+        );
+        r_1387_ok.kind = "limit".into();
+        r_1387_ok.conditions = vec!["IF = 5.0A".into(), "TA = +25°C".into()];
+        assert!(
+            cited(&r_1387_ok, page_1387, "B540C-13-F-N"),
+            "1387: 0.55 V max must pass for B540C-13-F-N"
+        );
+
+        let mut r_1387_typ = r_1387_ok.clone();
+        r_1387_typ.meaning = "typical".into();
+        r_1387_typ.kind = "typical".into();
+        r_1387_typ.value = "0.475 V".into();
+        assert!(cited(&r_1387_typ, page_1387, "B540C-13-F-N"));
+
+        // Negative controls for 1387: wrong variant (0.70 V) and wrong column (0.475 V as max) refused!
+        let mut r_1387_bad_var = r_1387_ok.clone();
+        r_1387_bad_var.value = "0.70 V".into();
+        assert!(!cited(&r_1387_bad_var, page_1387, "B540C-13-F-N"));
+        let mut r_1387_bad_col = r_1387_ok.clone();
+        r_1387_bad_col.value = "0.475 V".into();
+        assert!(!cited(&r_1387_bad_col, page_1387, "B540C-13-F-N"));
+    }
+
+    #[test]
+    fn h1_class5_sn54_sn74_shared_ta25_prefix_column_and_refusals() {
+        // 1323 (SN74HC688DWR): exact TI Electrical Characteristics header with leading TA = 25°C.
+        let page_1323 = "\
+5.4 Electrical Characteristics
+over recommended operating free-air temperature range (unless otherwise noted)
+PARAMETER TEST CONDITIONS VCC
+TA = 25°C SN54HC688 SN74HC688
+UNIT
+MIN TYP MAX MIN MAX MIN MAX
+
+ICC VI = VCC or 0, IO = 0 6 V 8 160 80 µA";
+        let mut r_1323_ok = row(
+            "Quiescent current",
+            "maximum_limit",
+            "80 µA",
+            "ICC",
+            5,
+            "ICC VI = VCC or 0, IO = 0 6 V 8 160 80 µA",
+        );
+        r_1323_ok.kind = "limit".into();
+        r_1323_ok.conditions = vec!["VI = VCC or 0".into(), "IO = 0".into(), "6 V".into()];
+        assert!(
+            cited(&r_1323_ok, page_1323, "SN74HC688DWR"),
+            "1323: 80 µA must pass for SN74HC688DWR"
+        );
+
+        // Negative controls: SN54HC688 column (160 µA) and unconditioned TA=25°C column (8 µA) refused!
+        let mut r_1323_sn54 = r_1323_ok.clone();
+        r_1323_sn54.value = "160 µA".into();
+        assert!(
+            !cited(&r_1323_sn54, page_1323, "SN74HC688DWR"),
+            "1323: 160 µA (SN54HC688) must be refused for SN74HC688DWR"
+        );
+        assert!(
+            cited(&r_1323_sn54, page_1323, "SN54HC688J"),
+            "1323: 160 µA must pass for SN54HC688J"
+        );
+        assert!(
+            !cited(&r_1323_ok, page_1323, "SN54HC688J"),
+            "1323: 80 µA (SN74HC688) must be refused for SN54HC688J"
+        );
+
+        let mut r_1323_25c_uncond = r_1323_ok.clone();
+        r_1323_25c_uncond.value = "8 µA".into();
+        assert!(
+            !cited(&r_1323_25c_uncond, page_1323, "SN74HC688DWR"),
+            "1323: 8 µA without TA = 25 °C condition must be refused"
+        );
+
+        // `8 µA` is accepted ONLY when `TA = 25 °C` is explicitly in `conditions`.
+        let lines_1323: Vec<&str> = page_1323.lines().collect();
+        let layout_1323 = detect_column_layout(&lines_1323, 7, "SN74HC688DWR");
+        assert_eq!(
+            layout_1323.variants,
+            VariantColumns::MultiVariant {
+                total: 3,
+                target: 2,
+                shared_prefix_groups: 1,
+            }
+        );
+        let cond_25c = vec!["TA = 25 °C".to_string(), "6 V".to_string()];
+        let ctx_25c = ColumnCheckCtx {
+            quote_slice: "ICC VI = VCC or 0, IO = 0 6 V 8 160 80 µA",
+            quote_start: 0,
+            line_starts: &[(0, 7)],
+            layout: layout_1323,
+            conditions: &cond_25c,
+            inline_variants: None,
+        };
+        assert!(single_value_column_ok("8 µA", "maximum_limit", "limit", &ctx_25c));
+        assert!(!single_value_column_ok("160 µA", "maximum_limit", "limit", &ctx_25c));
+
+        // Uneven 4-entry row `[typ, max, sn54, sn74]` under `TA = 25°C | SN54HC688 | SN74HC688`.
+        let page_1323_uneven = "\
+TA = 25°C SN54HC688 SN74HC688
+UNIT
+MIN TYP MAX MIN MAX MIN MAX
+
+ICC VI = VCC or 0, IO = 0 6 V 2 8 160 80 µA";
+        let mut r_uneven_ok = row(
+            "Quiescent current",
+            "maximum_limit",
+            "80 µA",
+            "ICC",
+            5,
+            "ICC VI = VCC or 0, IO = 0 6 V 2 8 160 80 µA",
+        );
+        r_uneven_ok.kind = "limit".into();
+        r_uneven_ok.conditions = vec!["VI = VCC or 0".into(), "IO = 0".into(), "6 V".into()];
+        assert!(cited(&r_uneven_ok, page_1323_uneven, "SN74HC688DWR"));
+
+        let mut r_uneven_sn54 = r_uneven_ok.clone();
+        r_uneven_sn54.value = "160 µA".into();
+        assert!(!cited(&r_uneven_sn54, page_1323_uneven, "SN74HC688DWR"));
+        assert!(cited(&r_uneven_sn54, page_1323_uneven, "SN54HC688J"));
+        assert!(!cited(&r_uneven_ok, page_1323_uneven, "SN54HC688J"));
     }
 }

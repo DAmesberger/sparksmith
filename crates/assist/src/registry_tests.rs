@@ -1096,6 +1096,7 @@ fn publishing_vectors(
                 base_revision: Some(latest.sha256),
                 invite_token: None,
                 client_name: "Sparksmith on bench".into(),
+                room_id: None,
             }),
         ),
         (

@@ -9,6 +9,7 @@
 //! [`sparksmith_core::model::Project`]s with zero SolidCraft, filesystem, or UI
 //! dependencies.
 pub mod bom;
+pub mod commands;
 pub mod compat;
 pub mod erc;
 pub mod ffc;
@@ -25,6 +26,12 @@ pub mod solver;
 pub use bom::{
     BomItemKind, UnifiedAssemblyBom, UnifiedBomLine, UnifiedBomRow, build_unified_bom,
     build_unified_bom_with_resolved, build_unified_bom_with_solver,
+};
+pub use commands::{
+    AssemblyCommand, AssemblyCommandResult, ConnectionBuildSpec, DEFAULT_FFC_MIN_BEND_RADIUS_NM,
+    DEFAULT_FFC_SLACK_NM, DEFAULT_FFC_THICKNESS_NM, DEFAULT_HARNESS_EXTRA_TERM_NM,
+    SolvedCommandResult, apply_command, compatible_modes_for_pair, execute_command_with,
+    parse_port_ref,
 };
 pub use compat::{
     CompatibilityIssue, CompatibilityMode, CompatibilityReport, DEFAULT_CONTACT_MATCH_TOLERANCE_MM,

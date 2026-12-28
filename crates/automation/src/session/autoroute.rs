@@ -22,7 +22,6 @@ use sparksmith_core::layout::autoroute::{
     UnrouteReport, UnrouteRequest, plan_fanout, plan_route_connect, plan_tune_pairs,
     route_report_diagnosed, unroute,
 };
-use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::layout::router::RouteMode;
 use sparksmith_core::model::CopperLayer;
 use sparksmith_core::rules::signal::{DiffPairId, RoutingStage};
@@ -523,39 +522,19 @@ impl Session {
             }
         };
 
-        if !params.dry_run {
-            let mut ops: Vec<Operation> = Vec::new();
-            for request in plan.pin_swaps {
-                ops.push(Operation::Layout(LayoutCommand::PinSwap { request }));
-            }
-            if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
-                ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
-                    objects: plan.removed_vias,
-                }));
-            }
-            let has_edits = !plan.edits.add.is_empty()
-                || !plan.edits.replace.is_empty()
-                || !plan.edits.remove.is_empty()
-                || !plan.edits.vias.is_empty()
-                || !plan.edits.move_vias.is_empty();
-            if has_edits {
-                ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
-                    edits: plan.edits,
-                }));
-            }
-            if plan.refill_pours && !self.engine.project().fills.is_empty() {
-                ops.push(Operation::Fill(FillCommand::Refill {
-                    target: RefillTarget::Stale,
-                }));
-            }
-            if !ops.is_empty() {
-                self.engine.apply_all_hosted(rev, ops, Default::default())?;
-            }
+        let (ops, report) = if params.dry_run {
+            (Vec::new(), plan.report)
+        } else {
+            let refill_stale = plan.refill_pours && !self.engine.project().fills.is_empty();
+            plan.into_operations_with_report(refill_stale)
+        };
+        if !ops.is_empty() {
+            self.engine.apply_all_hosted(rev, ops, Default::default())?;
         }
 
         Ok(serde_json::to_value(AutorouteReply {
             revision: self.engine.revision(),
-            report: plan.report,
+            report,
             dry_run: params.dry_run,
         })?)
     }

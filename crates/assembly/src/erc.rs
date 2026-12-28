@@ -246,8 +246,37 @@ pub fn check_assembly_with_options(
     mechanical_meshes: &[MechanicalSolidMesh],
     options: AssemblyCheckOptions,
 ) -> Result<AssemblyCheckReport, String> {
+    check_assembly_with_mechanical_state(
+        spec,
+        projects,
+        solver,
+        mechanical_meshes,
+        &BTreeMap::new(),
+        options,
+    )
+}
+
+/// Run full parametric mate solving via `solver` and full ERC with solid
+/// mechanical meshes, any linked mechanical load failures
+/// (`unavailable_mechanicals`, keyed by `LinkedMechanicalRef::id`), and
+/// explicit [`AssemblyCheckOptions`].
+pub fn check_assembly_with_mechanical_state(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    solver: &dyn AssemblySolver,
+    mechanical_meshes: &[MechanicalSolidMesh],
+    unavailable_mechanicals: &BTreeMap<String, String>,
+    options: AssemblyCheckOptions,
+) -> Result<AssemblyCheckReport, String> {
     let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
-    check_resolved_assembly_with_options(spec, &resolved, projects, mechanical_meshes, options)
+    check_resolved_assembly_with_mechanical_state(
+        spec,
+        &resolved,
+        projects,
+        mechanical_meshes,
+        unavailable_mechanicals,
+        options,
+    )
 }
 
 /// Run all ERC, continuity, and 3D collision checks against an already-solved
@@ -257,11 +286,12 @@ pub fn check_resolved_assembly(
     resolved: &ResolvedAssembly,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
-    check_resolved_assembly_with_options(
+    check_resolved_assembly_with_mechanical_state(
         spec,
         resolved,
         projects,
         &[],
+        &BTreeMap::new(),
         AssemblyCheckOptions::default(),
     )
 }
@@ -274,11 +304,12 @@ pub fn check_resolved_assembly_with_mechanical_meshes(
     projects: &BTreeMap<String, &Project>,
     mechanical_meshes: &[MechanicalSolidMesh],
 ) -> Result<AssemblyCheckReport, String> {
-    check_resolved_assembly_with_options(
+    check_resolved_assembly_with_mechanical_state(
         spec,
         resolved,
         projects,
         mechanical_meshes,
+        &BTreeMap::new(),
         AssemblyCheckOptions::default(),
     )
 }
@@ -291,6 +322,28 @@ pub fn check_resolved_assembly_with_options(
     resolved: &ResolvedAssembly,
     projects: &BTreeMap<String, &Project>,
     mechanical_meshes: &[MechanicalSolidMesh],
+    options: AssemblyCheckOptions,
+) -> Result<AssemblyCheckReport, String> {
+    check_resolved_assembly_with_mechanical_state(
+        spec,
+        resolved,
+        projects,
+        mechanical_meshes,
+        &BTreeMap::new(),
+        options,
+    )
+}
+
+/// Run all ERC, continuity, 3D collision, solid-mesh enclosure interference /
+/// opening-clearance, unavailable-mechanical geometry checks, and optional
+/// mating-plug overmold collision checks against an already-solved
+/// [`ResolvedAssembly`].
+pub fn check_resolved_assembly_with_mechanical_state(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+    mechanical_meshes: &[MechanicalSolidMesh],
+    unavailable_mechanicals: &BTreeMap<String, String>,
     options: AssemblyCheckOptions,
 ) -> Result<AssemblyCheckReport, String> {
     let mut findings: Vec<AssemblyFinding> = Vec::new();
@@ -606,6 +659,7 @@ pub fn check_resolved_assembly_with_options(
         projects,
         min_clearance_mm,
         mechanical_meshes,
+        unavailable_mechanicals,
         options,
         &mut findings,
     );
@@ -977,6 +1031,7 @@ fn check_3d_collisions_and_clearance(
     projects: &BTreeMap<String, &Project>,
     min_clearance_mm: f64,
     mechanical_meshes: &[MechanicalSolidMesh],
+    unavailable_mechanicals: &BTreeMap<String, String>,
     options: AssemblyCheckOptions,
     findings: &mut Vec<AssemblyFinding>,
 ) {
@@ -1344,6 +1399,39 @@ fn check_3d_collisions_and_clearance(
                 });
             }
         }
+    }
+
+    // D2. Unloadable / missing linked mechanical geometry (`assembly.geometry_unavailable`):
+    //     Emit an error finding for every linked mechanical entry that failed to load,
+    //     even when `mechanical_meshes` is empty so a missing/corrupt enclosure never
+    //     produces a falsely clean collision report.
+    for (mech_id, reason) in unavailable_mechanicals {
+        let mech_label = spec
+            .linked_mechanicals
+            .iter()
+            .find(|lm| lm.id == *mech_id)
+            .map(|lm| match lm.name.as_deref().filter(|s| !s.is_empty()) {
+                Some(name) if name != lm.id => format!("{name} ({})", lm.id),
+                _ => lm.id.clone(),
+            })
+            .unwrap_or_else(|| mech_id.clone());
+        findings.push(AssemblyFinding {
+            code: "assembly.geometry_unavailable".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "Linked mechanical geometry for '{mech_label}' could not be loaded: {reason}"
+            ),
+            hint: Some(
+                "Verify the linked .sc / .solidcraft file exists, is readable, and contains valid SolidCraft geometry so 3D collision checks can run."
+                    .into(),
+            ),
+            boards: Vec::new(),
+            interconnect: None,
+            at_mm: resolved
+                .mechanicals
+                .get(mech_id)
+                .map(|rm| rm.transform.translation),
+        });
     }
 
     // E, F & G. Real 3D Solid-Mesh Enclosure Interference, Opening-Clearance, and
@@ -1744,5 +1832,114 @@ fn check_solid_mechanical_interference(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BoardEntry, BoardSubstrate, LinkedMechanicalRef, TransformSpec};
+    use sparksmith_core::Engine;
+
+    #[test]
+    fn unavailable_mechanical_emits_error_even_when_meshes_empty() -> Result<(), String> {
+        let proj = Engine::demo().map_err(|e| e.to_string())?.project().clone();
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &proj);
+
+        let mut spec = AssemblySpec::new(
+            "missing-enclosure-erc",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: None,
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        let mut lm = LinkedMechanicalRef::new("enclosure", "missing.sc");
+        lm.name = Some("Outer Shell".into());
+        spec.linked_mechanicals.push(lm);
+
+        let mut unavailable = BTreeMap::new();
+        unavailable.insert(
+            "enclosure".to_owned(),
+            "external mechanical file 'missing.sc' was not found".to_owned(),
+        );
+
+        let report = check_assembly_with_mechanical_state(
+            &spec,
+            &projects,
+            &AcyclicTreeSolver,
+            &[],
+            &unavailable,
+            AssemblyCheckOptions::default(),
+        )?;
+        assert!(
+            !report.passed(),
+            "assembly ERC must fail when a linked mechanical design cannot be loaded"
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "assembly.geometry_unavailable")
+            .ok_or_else(|| {
+                format!(
+                    "expected assembly.geometry_unavailable, got {:?}",
+                    report.findings
+                )
+            })?;
+        assert_eq!(finding.severity, FindingSeverity::Error);
+        assert!(
+            finding.message.contains("Outer Shell (enclosure)"),
+            "unexpected message: {}",
+            finding.message
+        );
+        assert!(
+            finding.message.contains("missing.sc"),
+            "expected failure detail in message: {}",
+            finding.message
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_unavailable_mechanicals_emits_no_geometry_unavailable_finding() -> Result<(), String> {
+        let proj = Engine::demo().map_err(|e| e.to_string())?.project().clone();
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &proj);
+
+        let spec = AssemblySpec::new(
+            "clean-no-mechanical",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: None,
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+
+        let report = check_assembly_with_mechanical_state(
+            &spec,
+            &projects,
+            &AcyclicTreeSolver,
+            &[],
+            &BTreeMap::new(),
+            AssemblyCheckOptions::default(),
+        )?;
+        assert!(report.passed());
+        assert!(!report.has_code("assembly.geometry_unavailable"));
+        Ok(())
     }
 }

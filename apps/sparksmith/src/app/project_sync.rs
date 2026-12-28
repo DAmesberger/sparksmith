@@ -53,7 +53,7 @@ use std::sync::mpsc::{self, Receiver};
 /// Standardized `sparksmith://` deep-link parser and arrival queue.
 pub(crate) mod deep_link {
     use sparksmith_assist::project_sync::{
-        SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug,
+        SyncBoardSlug, SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug,
     };
     use sparksmith_core::library::generated::GeneratorParams;
     use std::sync::{Mutex, OnceLock, PoisonError};
@@ -75,11 +75,12 @@ pub(crate) mod deep_link {
     /// Standardized `sparksmith://` deep-link actions agreed with `sparksmith-hub`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum DeepLink {
-        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&room={room_id}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
+        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&room={room_id}&board={slug}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
         OpenProject {
             project: SyncProjectRef,
             revision: Option<SyncHash>,
             room: Option<String>,
+            board: Option<SyncBoardSlug>,
             note: Option<u64>,
             view: Option<String>,
             x_nm: Option<i64>,
@@ -212,6 +213,13 @@ pub(crate) mod deep_link {
                     Some(raw) => Some(validate_room_id(raw)?),
                     None => None,
                 };
+                let board = match query_value(&query, "board") {
+                    Some(raw) => Some(
+                        SyncBoardSlug::parse(raw)
+                            .ok_or_else(|| format!("invalid board parameter '{raw}'"))?,
+                    ),
+                    None => None,
+                };
                 let note = match query_value(&query, "note") {
                     Some(raw) => Some(parse_note_id(raw)?),
                     None => None,
@@ -236,6 +244,7 @@ pub(crate) mod deep_link {
                     project,
                     revision,
                     room,
+                    board,
                     note,
                     view,
                     x_nm,
@@ -539,12 +548,13 @@ struct SpatialJumpTarget {
     refdes: Option<String>,
 }
 
-/// Pending Co-op Room join requested by a `sparksmith://open/project/...?room=...`
+/// Pending Co-op Room join requested by a `sparksmith://open/project/...?room=...&board=...`
 /// deep link, held until the opened project finishes loading into the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCoopRoomJoin {
     project: SyncProjectRef,
     room_id: String,
+    board: Option<SyncBoardSlug>,
     awaiting_path: Option<PathBuf>,
 }
 
@@ -639,7 +649,7 @@ enum ProgramJobDone {
 /// Copy-once Recovery Key modal shown immediately when initializing a fresh
 /// X25519 E2EE account keypair for the first time.
 #[derive(Clone, Debug)]
-pub(super) struct RecoveryKeyModal {
+pub(crate) struct RecoveryKeyModal {
     pub fingerprint: String,
     pub phrase_24_words: String,
     pub hex_key: String,
@@ -687,6 +697,7 @@ enum JobDone {
         revisions: Vec<SyncOwnerRevision>,
         account_copy: Option<PathBuf>,
         account_copy_record: Option<LocalSyncRecord>,
+        generated_recovery: Option<RecoveryKeyModal>,
     },
     Restored {
         path: PathBuf,
@@ -706,8 +717,21 @@ enum JobDone {
     FailedAfterClaim {
         claimed_publisher: String,
         error: String,
+        generated_recovery: Option<RecoveryKeyModal>,
     },
-    Failed(String),
+    Failed {
+        error: String,
+        generated_recovery: Option<RecoveryKeyModal>,
+    },
+}
+
+impl JobDone {
+    fn failed(error: impl Into<String>) -> Self {
+        Self::Failed {
+            error: error.into(),
+            generated_recovery: None,
+        }
+    }
 }
 
 /// Result of a background Hub browsing / open / remix job.
@@ -1233,6 +1257,8 @@ pub(super) struct ProjectSyncWindow {
     handle_override: Option<Option<String>>,
     #[cfg(test)]
     store_path_override: Option<PathBuf>,
+    #[cfg(test)]
+    last_coop_join_request: Option<CollabJoinRequest>,
 }
 
 impl ProjectSyncWindow {
@@ -1614,6 +1640,7 @@ impl App {
                 project,
                 revision,
                 room,
+                board,
                 note,
                 view,
                 x_nm,
@@ -1643,11 +1670,12 @@ impl App {
                 self.project_sync.pending_coop_room = room.map(|room_id| PendingCoopRoomJoin {
                     project: project.clone(),
                     room_id,
+                    board: board.clone(),
                     awaiting_path: None,
                 });
                 self.project_sync.tab = SyncTab::BrowseHub;
                 self.project_sync.open = true;
-                self.start_deep_link_open_project(ctx, project, revision);
+                self.start_deep_link_open_project(ctx, project, revision, board);
             }
             deep_link::DeepLink::RemixProject { project, revision } => {
                 self.project_sync.tab = SyncTab::BrowseHub;
@@ -2967,7 +2995,7 @@ impl App {
             project, revision, ..
         } = action
         {
-            self.start_deep_link_open_project(ctx, project, revision);
+            self.start_deep_link_open_project(ctx, project, revision, None);
             return;
         }
         let mut saving_ai_mode = None;
@@ -3093,7 +3121,7 @@ impl App {
         let closed = ui_kit::Window::new(
             modal_id,
             "export",
-            "Save Your E2EE Recovery Key (Shown Once)",
+            "Save Your E2EE Recovery Key",
         )
         .show_body(ctx, |ui| {
             ctx.move_to_top(ui.layer_id());
@@ -3277,6 +3305,7 @@ impl App {
         ctx: &egui::Context,
         project: SyncProjectRef,
         revision: Option<SyncHash>,
+        board: Option<SyncBoardSlug>,
     ) {
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
@@ -3296,22 +3325,37 @@ impl App {
         std::thread::spawn(move || {
             let outcome = match default_hub_downloads_dir() {
                 Ok(dir) => {
-                    // Try authenticated owner/member download first when signed in; fall back to
-                    // public share download so public Hub links work with zero account.
-                    let owner_try = ProjectSyncClient::from_keychain(&registry_url).and_then(|c| {
-                        run_deep_link_open_authenticated_with_client(
-                            &c,
+                    // Try authenticated owner/member download first when signed in; preserve
+                    // explicit board-selection errors instead of swallowing them into a public
+                    // fallback, and fall back to public share download for signed-out / non-member
+                    // visitors.
+                    match ProjectSyncClient::from_keychain(&registry_url) {
+                        Ok(client) => match run_deep_link_open_authenticated_with_client(
+                            &client,
                             &project,
                             revision,
+                            board.as_ref(),
                             &dir,
                             store_path.as_deref(),
-                        )
-                    });
-                    match owner_try {
-                        Ok((path, record)) => HubJobDone::OpenedProject {
-                            label,
-                            path,
-                            record,
+                        ) {
+                            Ok((path, record)) => HubJobDone::OpenedProject {
+                                label,
+                                path,
+                                record,
+                            },
+                            Err(SyncError::Config(msg)) if board.is_some() || msg.contains("Multi-board") => {
+                                HubJobDone::Failed(msg)
+                            }
+                            Err(_) => {
+                                match download_public_project(&registry_url, &project, revision, &dir) {
+                                    Ok(dl) => HubJobDone::OpenedProject {
+                                        label,
+                                        path: dl.path,
+                                        record: None,
+                                    },
+                                    Err(e) => HubJobDone::Failed(e.to_string()),
+                                }
+                            }
                         },
                         Err(_) => {
                             match download_public_project(&registry_url, &project, revision, &dir) {
@@ -3449,7 +3493,7 @@ impl App {
                         },
                     }
                 }
-                Err(e) => JobDone::Failed(e.to_string()),
+                Err(e) => JobDone::failed(e.to_string()),
             };
             let _ = tx.send(outcome);
             wake.request_repaint();
@@ -3508,10 +3552,10 @@ impl App {
                             opening_epoch,
                             tag: created,
                         },
-                        Err(e) => JobDone::Failed(e.to_string()),
+                        Err(e) => JobDone::failed(e.to_string()),
                     }
                 }
-                Err(e) => JobDone::Failed(e.to_string()),
+                Err(e) => JobDone::failed(e.to_string()),
             };
             let _ = tx.send(done);
             wake.request_repaint();
@@ -3666,7 +3710,7 @@ impl App {
                     existing_record.as_ref(),
                     store_path.as_deref(),
                 ),
-                Err(e) => JobDone::Failed(e.to_string()),
+                Err(e) => JobDone::failed(e.to_string()),
             };
             let _ = tx.send(done);
             wake.request_repaint();
@@ -3798,10 +3842,10 @@ impl App {
                                 share_url,
                             }
                         }
-                        Err(e) => JobDone::Failed(e.to_string()),
+                        Err(e) => JobDone::failed(e.to_string()),
                     }
                 }
-                Err(e) => JobDone::Failed(e.to_string()),
+                Err(e) => JobDone::failed(e.to_string()),
             };
             let _ = tx.send(done);
             wake.request_repaint();
@@ -3901,15 +3945,35 @@ impl App {
             if self.project_sync.record.is_none() {
                 self.project_sync.reset_for(Some(target_path));
             }
-            let already_in_room = matches!(
-                &self.project_sync.coop.status,
-                LiveSessionStatus::Connected { room_id, .. } if room_id == &pending.room_id
-            );
-            if !already_in_room {
-                self.start_coop_room(ctx);
-                if self.project_sync.coop.error.is_none() {
-                    self.project_sync.coop.note =
-                        Some(format!("Joining Co-op Room {}…", pending.room_id));
+            let mut board_ready = true;
+            if let Some(target_board) = pending.board.as_ref()
+                && self.project_workspace.active_board_id() != target_board.as_str()
+            {
+                if self.project_workspace.boards.contains_key(target_board.as_str()) {
+                    self.switch_board(target_board.as_str());
+                    self.project_sync.last_observed_board_id =
+                        self.project_workspace.active_board_id().to_owned();
+                    self.project_sync.last_observed_opening = self.engine.opening();
+                } else if self.project_workspace.is_multi_board() {
+                    board_ready = false;
+                    self.project_sync.coop.error = Some(format!(
+                        "Board '{}' was not found in this project; cannot join Co-op Room '{}'.",
+                        target_board.as_str(),
+                        pending.room_id
+                    ));
+                }
+            }
+            if board_ready {
+                let already_in_room = matches!(
+                    &self.project_sync.coop.status,
+                    LiveSessionStatus::Connected { room_id, .. } if room_id == &pending.room_id
+                );
+                if !already_in_room {
+                    self.start_coop_room_for(ctx, Some(pending.room_id.clone()));
+                    if self.project_sync.coop.error.is_none() {
+                        self.project_sync.coop.note =
+                            Some(format!("Joining Co-op Room {}…", pending.room_id));
+                    }
                 }
             }
         }
@@ -4149,7 +4213,11 @@ impl App {
                     revisions,
                     account_copy,
                     account_copy_record,
+                    generated_recovery,
                 } => {
+                    if let Some(modal) = generated_recovery {
+                        self.project_sync.show_recovery_modal(modal);
+                    }
                     if let (Some(copy_path), Some(copy_record)) =
                         (&account_copy, &account_copy_record)
                     {
@@ -4208,7 +4276,11 @@ impl App {
                 JobDone::FailedAfterClaim {
                     claimed_publisher,
                     error,
+                    generated_recovery,
                 } => {
+                    if let Some(modal) = generated_recovery {
+                        self.project_sync.show_recovery_modal(modal);
+                    }
                     self.project_sync.account_publisher = Some(claimed_publisher);
                     self.project_sync.account_publisher_known = true;
                     self.project_sync.claim_handle_input.clear();
@@ -4217,7 +4289,13 @@ impl App {
                     }
                     self.project_sync.error = Some(error);
                 }
-                JobDone::Failed(why) => {
+                JobDone::Failed {
+                    error: why,
+                    generated_recovery,
+                } => {
+                    if let Some(modal) = generated_recovery {
+                        self.project_sync.show_recovery_modal(modal);
+                    }
                     if let Some(rec) = &self.project_sync.record {
                         self.project_sync.visibility =
                             Some(VisibilityChoice::from_sync(rec.visibility));
@@ -4287,10 +4365,17 @@ impl App {
                             {
                                 self.project_sync.tab = SyncTab::CurrentProject;
                                 self.project_sync.open = true;
-                                self.project_sync.coop.error = Some(format!(
-                                    "Sign in to Sparksmith Hub to join Co-op Room '{}'.",
-                                    pending.room_id
-                                ));
+                                self.project_sync.coop.error = Some(if self.is_canvas_review_signed_in() {
+                                    format!(
+                                        "You are viewing this public project as a guest. Ask the project owner to add you as a collaborator to join Co-op Room '{}'.",
+                                        pending.room_id
+                                    )
+                                } else {
+                                    format!(
+                                        "Sign in to Sparksmith Hub to join Co-op Room '{}'.",
+                                        pending.room_id
+                                    )
+                                });
                             } else {
                                 self.project_sync.close();
                             }
@@ -4954,6 +5039,10 @@ impl App {
     /// Start or join a Co-op Room off the UI thread via [`CollabSessionHandle`]
     /// (C1: live WebSocket frame relay bridged directly onto the visible `Engine`).
     fn start_coop_room(&mut self, ctx: &egui::Context) {
+        self.start_coop_room_for(ctx, None);
+    }
+
+    fn start_coop_room_for(&mut self, ctx: &egui::Context, expected_room_id: Option<String>) {
         if self.project_sync.is_e2ee_active() {
             self.leave_coop_room();
             self.project_sync.coop.error = Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE.into());
@@ -4981,12 +5070,27 @@ impl App {
             ));
             return;
         };
-        #[cfg(test)]
-        if self.project_sync.is_test_offline_override() {
+        // `SYNC-04`: verify the currently open board's canonical hash matches
+        // the synced `base_sha` before connecting so peers can never diverge silently.
+        let actual_sha = match canonical_board_hash(&self.engine.to_file(), &board_slug) {
+            Ok(sha) => sha,
+            Err(msg) => {
+                self.project_sync.coop.error = Some(msg);
+                return;
+            }
+        };
+        if actual_sha != base_sha {
+            let actual_short = &actual_sha.to_string()[..8];
+            let base_short = &base_sha.to_string()[..8];
+            let msg = format!(
+                "Local board '{}' ({actual_short}) differs from the synced Co-op base revision ({base_short}). Sync your changes or Resync from Hub to open the base revision before joining a Co-op Room.",
+                board_slug.as_str()
+            );
+            self.project_sync.coop.error = Some(msg.clone());
+            self.project_sync.coop.resync_banner = Some(msg.clone());
+            self.say(Level::Warning, msg);
             return;
         }
-        let binding = self.current_coop_binding(rec.project.clone(), board_slug.clone(), base_sha);
-        let registry_url = self.sources.registry_setting().url;
         let client_name = self
             .signed_in_handle()
             .unwrap_or_else(|| "desktop".to_owned());
@@ -5000,9 +5104,19 @@ impl App {
         };
         let join_req = CollabJoinRequest {
             base_revision: Some(base_sha),
+            room_id: expected_room_id,
             invite_token,
             client_name,
         };
+        #[cfg(test)]
+        {
+            self.project_sync.last_coop_join_request = Some(join_req.clone());
+            if self.project_sync.is_test_offline_override() {
+                return;
+            }
+        }
+        let binding = self.current_coop_binding(rec.project.clone(), board_slug.clone(), base_sha);
+        let registry_url = self.sources.registry_setting().url;
         let (tx, rx) = mpsc::channel::<CoopConnectResult>();
         let wake = ctx.clone();
 
@@ -5028,11 +5142,10 @@ impl App {
                 match CollabSessionHandle::connect(http, rec.project.clone(), board_slug, join_req)
                 {
                     Ok(handle) => {
-                        let invite_url = format!(
-                            "sparksmith://open/project/{}/{}?room={}",
-                            rec.project.publisher.as_str(),
-                            rec.project.project.as_str(),
+                        let invite_url = format_coop_invite_url(
+                            &rec.project,
                             handle.room_id(),
+                            handle.board(),
                         );
                         let _ = tx.send(CoopConnectResult::Connected {
                             handle: Box::new(handle),
@@ -5251,11 +5364,68 @@ impl App {
     }
 
     /// Route an automated/AI edit batch through the exact same authoritative
-    /// [`Self::coop_apply_local_op`] engine path.
+    /// [`Self::coop_apply_local_op`] engine path, validating EVERY operation
+    /// sequentially on a forked `Engine` BEFORE broadcasting ANY operation to
+    /// the Co-op Room so a mid-batch failure never broadcasts partial ops (`AUI-7`).
     pub(super) fn coop_apply_automated_ops(
         &mut self,
         operations: Vec<sparksmith_core::Operation>,
     ) -> Result<Vec<sparksmith_core::Outcome>, CollabError> {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return Err(CollabError::E2eeUnsupported {
+                message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
+        let _ = self.ensure_coop_binding_current();
+        if operations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let evaluators = Self::coop_evaluators();
+        if let Some(handle) = self.project_sync.coop.handle.as_ref() {
+            if !handle.role().can_edit() {
+                let err = CollabError::ReadOnly {
+                    message: "Viewers have read-only access in this Co-op Room.".into(),
+                };
+                self.handle_coop_error(&err);
+                return Err(err);
+            }
+            if !self.project_sync.coop.is_editing_live() {
+                let err = CollabError::Offline(
+                    "Co-op Room is paused or not live; batch was not applied.".into(),
+                );
+                self.handle_coop_error(&err);
+                return Err(err);
+            }
+        }
+        // Atomic fork preflight: validate EVERY operation in order against a
+        // fork of `self.engine` before mutating the room or broadcasting ANY op.
+        let mut fork = self.engine.fork();
+        for op in &operations {
+            let mut candidate = op.clone();
+            if let sparksmith_core::Operation::Update(update) = &mut candidate {
+                if !fork.still_at(update.expected_revision) {
+                    return Err(CollabError::Core(sparksmith_core::Error::Stale {
+                        expected: update.expected_revision,
+                        actual: fork.revision(),
+                    }));
+                }
+                update.expected_revision = fork.revision();
+            }
+            let rev = fork.revision();
+            fork.apply_hosted(rev, candidate, evaluators)
+                .map_err(CollabError::Core)?;
+        }
+        if self.project_sync.coop.handle.is_none() {
+            let rev = self.engine.revision();
+            let outcomes = self
+                .engine
+                .apply_all_hosted(rev, operations, evaluators)
+                .map_err(CollabError::Core)?;
+            self.project_workspace.observe_active(&self.engine);
+            self.files.observe(&self.engine, self.now);
+            return Ok(outcomes);
+        }
         let mut outcomes = Vec::with_capacity(operations.len());
         for op in operations {
             outcomes.push(self.coop_apply_local_op(op)?);
@@ -5390,6 +5560,17 @@ impl App {
                         || handle.board() != &binding.board_id
                     {
                         handle.disconnect();
+                        return;
+                    }
+                    // `SYNC-04`: verify the room's base revision matches the open board's base revision.
+                    if handle.base_revision() != binding.base_revision {
+                        let local_short = &binding.base_revision.to_string()[..8];
+                        let room_short = &handle.base_revision().to_string()[..8];
+                        handle.disconnect();
+                        let banner = format!(
+                            "Co-op Room is anchored on revision {room_short}, while your open board is at {local_short}. Resync from Hub to open the room's base revision before joining."
+                        );
+                        self.pause_coop_for_resync(banner);
                         return;
                     }
                     self.project_sync.coop.error = None;
@@ -5731,6 +5912,32 @@ fn should_bind_opened_hub_project(detail: &ProjectDetail) -> bool {
     detail.role.can_review() || detail.visibility == SyncVisibility::Private
 }
 
+/// Format a desktop Co-op Room invite URL including the explicit board slug (`APP-P0-3`).
+fn format_coop_invite_url(
+    project: &SyncProjectRef,
+    room_id: &str,
+    board: &SyncBoardSlug,
+) -> String {
+    format!(
+        "sparksmith://open/project/{}/{}?room={}&board={}",
+        project.publisher.as_str(),
+        project.project.as_str(),
+        room_id,
+        board.as_str(),
+    )
+}
+
+/// Compute the canonical Hub revision SHA-256 of an open board document using
+/// the exact same deterministic container encoding as [`run_upload_job`] (`SYNC-04`).
+fn canonical_board_hash(
+    editor_file: &EditorFile,
+    board_slug: &SyncBoardSlug,
+) -> Result<SyncHash, String> {
+    let bytes = sparksmith_io::encode_board_container_bytes(editor_file, board_slug.as_str())
+        .map_err(|e| format!("Could not hash board '{}': {e}", board_slug.as_str()))?;
+    Ok(sparksmith_hub_contract::hash::bytes_hash(&bytes))
+}
+
 /// Resolve the explicit `(detail, board, revision_sha, uploaded_at)` to download
 /// from a Hub project using the authoritative `ProjectDetail.boards` manifest
 /// (never implicitly assuming `"main"`).
@@ -5738,6 +5945,7 @@ fn resolve_remote_board_for_project(
     client: &ProjectSyncClient,
     project: &SyncProjectRef,
     requested_sha: Option<SyncHash>,
+    requested_board: Option<&SyncBoardSlug>,
 ) -> Result<(ProjectDetail, SyncBoardSlug, SyncHash, u64), SyncError> {
     let detail = client.get_project_detail(project)?.ok_or_else(|| {
         SyncError::Config(format!(
@@ -5746,6 +5954,35 @@ fn resolve_remote_board_for_project(
             project.project.as_str(),
         ))
     })?;
+    if let Some(board_slug) = requested_board {
+        let Some(entry) = detail.boards.iter().find(|b| &b.board == board_slug) else {
+            return Err(SyncError::Config(format!(
+                "Board '{}' was not found in project {}/{} on Sparksmith Hub.",
+                board_slug.as_str(),
+                project.publisher.as_str(),
+                project.project.as_str(),
+            )));
+        };
+        let (sha, uploaded_at) = match requested_sha.or(entry.latest_sha256) {
+            Some(sha) => (sha, entry.latest_uploaded_at.unwrap_or(detail.updated_at)),
+            None => client
+                .list_board_revisions(project, &entry.board, SyncPage::default())
+                .ok()
+                .and_then(|l| {
+                    l.revisions
+                        .first()
+                        .map(|r| (r.revision.sha256, r.revision.uploaded_at))
+                })
+                .ok_or_else(|| {
+                    SyncError::Config(format!(
+                        "Board '{}' has no synced revisions yet.",
+                        board_slug.as_str()
+                    ))
+                })?,
+        };
+        let board = entry.board.clone();
+        return Ok((detail, board, sha, uploaded_at));
+    }
     if let Some(sha) = requested_sha {
         let matched: Vec<&sparksmith_hub_contract::project::BoardSummary> = detail
             .boards
@@ -5824,7 +6061,7 @@ fn run_open_account_project_with_client(
         project.publisher.as_str(),
         project.project.as_str()
     );
-    match resolve_remote_board_for_project(client, project, Some(sha256)) {
+    match resolve_remote_board_for_project(client, project, Some(sha256), None) {
         Ok((detail, board, resolved_sha, uploaded_at)) => match client
             .download_board_to_dir_decrypted(project, &board, resolved_sha, None, dir, "hub")
         {
@@ -5855,11 +6092,12 @@ fn run_deep_link_open_authenticated_with_client(
     client: &ProjectSyncClient,
     project: &SyncProjectRef,
     revision: Option<SyncHash>,
+    board: Option<&SyncBoardSlug>,
     dir: &Path,
     store_path: Option<&Path>,
 ) -> Result<(PathBuf, Option<LocalSyncRecord>), SyncError> {
     let (detail, board, sha, uploaded_at) =
-        resolve_remote_board_for_project(client, project, revision)?;
+        resolve_remote_board_for_project(client, project, revision, board)?;
     let path = client.download_board_to_dir_decrypted(project, &board, sha, None, dir, "hub")?;
     let record = if should_bind_opened_hub_project(&detail) {
         let rec = build_downloaded_sync_record(
@@ -5912,7 +6150,7 @@ fn run_restore_job_with_client(
                 record,
             }
         }
-        Err(e) => JobDone::Failed(e.to_string()),
+        Err(e) => JobDone::failed(e.to_string()),
     }
 }
 
@@ -6369,24 +6607,31 @@ fn run_upload_job(
 ) -> JobDone {
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
-        Err(e) => return JobDone::Failed(e.to_string()),
+        Err(e) => return JobDone::failed(e.to_string()),
     };
     let is_new_project = existing.is_none();
     let mut claimed_publisher: Option<String> = None;
-    let fail = |msg: String, claimed: &Option<String>| -> JobDone {
-        match claimed {
-            Some(slug) => JobDone::FailedAfterClaim {
-                claimed_publisher: slug.clone(),
-                error: msg,
-            },
-            None => JobDone::Failed(msg),
-        }
-    };
+    let fail =
+        |msg: String, claimed: &Option<String>, recovery: Option<RecoveryKeyModal>| -> JobDone {
+            let generated_recovery =
+                super::e2ee_rotation::preserve_first_push_recovery_on_error(recovery);
+            match claimed {
+                Some(slug) => JobDone::FailedAfterClaim {
+                    claimed_publisher: slug.clone(),
+                    error: msg,
+                    generated_recovery,
+                },
+                None => JobDone::Failed {
+                    error: msg,
+                    generated_recovery,
+                },
+            }
+        };
     let (pref, parent) = match existing.as_ref() {
         Some(rec) => (rec.project.clone(), rec.parent_for_board(board_slug)),
         None => {
             let Some(project) = SyncEntryName::parse(slug_raw) else {
-                return JobDone::Failed(format!(
+                return JobDone::failed(format!(
                     "Invalid project name '{slug_raw}' (use lowercase letters, digits, and hyphens)."
                 ));
             };
@@ -6394,7 +6639,7 @@ fn run_upload_job(
                 // Organization workspace sync uses `<org-slug>/<project>` directly —
                 // never requires or blocks on a personal publisher handle.
                 let Some(org_pub) = SyncPublisherSlug::parse(org.as_str()) else {
-                    return JobDone::Failed(format!(
+                    return JobDone::failed(format!(
                         "Organization slug '{}' cannot be used as a Hub project namespace.",
                         org.as_str()
                     ));
@@ -6403,7 +6648,7 @@ fn run_upload_job(
             } else {
                 let account = match client.fetch_account() {
                     Ok(a) => a,
-                    Err(e) => return JobDone::Failed(e.to_string()),
+                    Err(e) => return JobDone::failed(e.to_string()),
                 };
                 if let Some(publisher) = account.publisher.map(|p| p.slug) {
                     publisher
@@ -6413,12 +6658,11 @@ fn run_upload_job(
                             claimed_publisher = Some(claimed.slug.as_str().to_owned());
                             claimed.slug
                         }
-                        Err(e) => return JobDone::Failed(e.to_string()),
+                        Err(e) => return JobDone::failed(e.to_string()),
                     }
                 } else {
-                    return JobDone::Failed(
-                        "Enter a Sparksmith handle in the Sync window before syncing a personal project, or select an organization workspace."
-                            .into(),
+                    return JobDone::failed(
+                        "Enter a Sparksmith handle in the Sync window before syncing a personal project, or select an organization workspace.",
                     );
                 }
             };
@@ -6433,6 +6677,7 @@ fn run_upload_job(
                 return fail(
                     format!("Could not encode board container: {e}"),
                     &claimed_publisher,
+                    None,
                 );
             }
         };
@@ -6445,12 +6690,13 @@ fn run_upload_job(
             return fail(
                 format!("Could not build board previews: {e}"),
                 &claimed_publisher,
+                None,
             );
         }
     };
     let bom = match build_contract_bom(&editor_file.project) {
         Ok(b) => b,
-        Err(e) => return fail(e.to_string(), &claimed_publisher),
+        Err(e) => return fail(e.to_string(), &claimed_publisher, None),
     };
     let remix_of = if parent.is_none() {
         pending_remix.or_else(|| {
@@ -6483,10 +6729,10 @@ fn run_upload_job(
             Ok(None) => {
                 let kp = match AccountKeypair::generate() {
                     Ok(k) => k,
-                    Err(e) => return fail(e.to_string(), &claimed_publisher),
+                    Err(e) => return fail(e.to_string(), &claimed_publisher, None),
                 };
                 if let Err(e) = keychain_store_keypair(registry_url, &kp) {
-                    return fail(e.to_string(), &claimed_publisher);
+                    return fail(e.to_string(), &claimed_publisher, None);
                 }
                 let rk = kp.export_recovery_key();
                 generated_recovery = Some(RecoveryKeyModal {
@@ -6497,7 +6743,7 @@ fn run_upload_job(
                 });
                 Some(kp)
             }
-            Err(e) => return fail(e.to_string(), &claimed_publisher),
+            Err(e) => return fail(e.to_string(), &claimed_publisher, None),
         }
     } else {
         None
@@ -6620,9 +6866,12 @@ fn run_upload_job(
                 revisions,
                 account_copy,
                 account_copy_record,
+                generated_recovery: super::e2ee_rotation::preserve_first_push_recovery_on_error(
+                    generated_recovery,
+                ),
             }
         }
-        Err(e) => fail(e.to_string(), &claimed_publisher),
+        Err(e) => fail(e.to_string(), &claimed_publisher, generated_recovery),
     }
 }
 
@@ -6798,6 +7047,7 @@ mod tests {
                 },
                 revision: None,
                 room: None,
+                board: None,
                 note: None,
                 view: None,
                 x_nm: None,
@@ -6818,6 +7068,7 @@ mod tests {
                 },
                 revision: Some(expected_sha),
                 room: None,
+                board: None,
                 note: None,
                 view: None,
                 x_nm: None,
@@ -6938,6 +7189,7 @@ mod tests {
                 },
                 revision: Some(expected_sha),
                 room: None,
+                board: None,
                 note: Some(42),
                 view: Some("layout".into()),
                 x_nm: Some(12_500_000),
@@ -6957,6 +7209,7 @@ mod tests {
                 },
                 revision: None,
                 room: None,
+                board: None,
                 note: Some(7),
                 view: Some("3d".into()),
                 x_nm: None,
@@ -6982,6 +7235,7 @@ mod tests {
                 project: pref.clone(),
                 revision: None,
                 room: Some("room-42".into()),
+                board: None,
                 note: None,
                 view: None,
                 x_nm: None,
@@ -6999,6 +7253,7 @@ mod tests {
                 project: pref.clone(),
                 revision: Some(expected_sha),
                 room: Some("room_abc.1".into()),
+                board: None,
                 note: Some(7),
                 view: Some("layout".into()),
                 x_nm: None,
@@ -7018,6 +7273,7 @@ mod tests {
             Some(PendingCoopRoomJoin {
                 project: pref.clone(),
                 room_id: "room-42".into(),
+                board: None,
                 awaiting_path: None,
             })
         );
@@ -7026,6 +7282,7 @@ mod tests {
         let unauth_path = tmp.path().join("esp32-unauth.sparksmith");
         let auth_path = tmp.path().join("esp32-auth.sparksmith");
         let ef = ax.app.engine.to_file();
+        let canonical_main_sha = canonical_board_hash(&ef, &SyncBoardSlug::main())?;
         sparksmith_io::write_project(&unauth_path, &ef)?;
         sparksmith_io::write_project(&auth_path, &ef)?;
 
@@ -7061,12 +7318,13 @@ mod tests {
         ax.app.project_sync.pending_coop_room = Some(PendingCoopRoomJoin {
             project: pref.clone(),
             room_id: "room-42".into(),
+            board: None,
             awaiting_path: None,
         });
         let rec = LocalSyncRecord::new_for_board(
             pref,
             SyncBoardSlug::main(),
-            expected_sha,
+            canonical_main_sha,
             SyncVisibility::Private,
             None,
             false,
@@ -9255,7 +9513,7 @@ mod tests {
             other => {
                 return Err(format!(
                     "expected JobDone::Restored, got unexpected variant (path check failed: {})",
-                    matches!(other, JobDone::Failed(_))
+                    matches!(other, JobDone::Failed { .. })
                 )
                 .into());
             }
@@ -9534,6 +9792,7 @@ mod tests {
             &client,
             &pref,
             Some(remote_head_sha),
+            None,
             &downloads_dir,
             Some(&store_path),
         )?;
@@ -9554,6 +9813,7 @@ mod tests {
             &client,
             &public_pref,
             Some(remote_head_sha),
+            None,
             &downloads_dir,
             Some(&store_path),
         )?;
@@ -9853,6 +10113,7 @@ mod tests {
                 path: path_b.clone(),
                 identity: DiskIdentity(sparksmith_core::ids::ContentHash([9; 32])),
                 revision: ax.app.engine.revision(),
+                multi_board: None,
             }],
             true,
         );
@@ -10014,6 +10275,319 @@ mod tests {
             ax.texts.iter().any(|t| t.contains("Hub unreachable")),
             "AUT-01-a: failed AI mode save must show an explicit error in Settings: {:?}",
             ax.texts
+        );
+        Ok(())
+    }
+
+    /// `AUI-7`: `coop_apply_automated_ops` must preflight the entire batch on a
+    /// forked `Engine` BEFORE broadcasting any operation, so a mid-batch failure
+    /// broadcasts ZERO ops and leaves `self.engine` untouched.
+    #[test]
+    fn coop_apply_automated_ops_atomic_fork_preflight_broadcasts_zero_ops_on_partial_failure()
+    -> Fallible {
+        use sparksmith_assist::collab_client::{CollabSessionHandle, CollabWsFrame};
+        use sparksmith_core::Operation;
+        use sparksmith_core::collab::CollabRole;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("coop-atomic").ok_or("proj")?,
+        };
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            base_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+        let (handle, _ops_tx, _events_tx, out_rx) = CollabSessionHandle::for_test(
+            "room-atomic",
+            "sess-alice",
+            CollabRole::Owner,
+            base_sha,
+            0,
+        );
+        ax.app
+            .attach_test_coop_room(handle, pref, SyncBoardSlug::main(), base_sha);
+        ax.settle();
+
+        let rev_before = ax.app.engine.revision();
+        let name_before = ax.app.engine.project().name.clone();
+
+        // Batch: op 0 is valid (rename), op 1 is invalid (empty project name).
+        let err = ax
+            .app
+            .coop_apply_automated_ops(vec![
+                Operation::Schematic(SchematicCommand::RenameProject {
+                    name: "Partial Op Must Never Broadcast".into(),
+                }),
+                Operation::Schematic(SchematicCommand::RenameProject {
+                    name: String::new(),
+                }),
+            ])
+            .err()
+            .ok_or("expected mid-batch invalid op to fail")?;
+        assert!(
+            matches!(err, CollabError::Core(_)),
+            "expected core validation error, got {err:?}"
+        );
+        assert_eq!(
+            ax.app.engine.revision(),
+            rev_before,
+            "failed batch must not mutate engine revision"
+        );
+        assert_eq!(
+            ax.app.engine.project().name,
+            name_before,
+            "failed batch must not apply earlier valid op"
+        );
+        assert!(
+            out_rx.try_recv().is_err(),
+            "failed batch must broadcast ZERO Co-op frames"
+        );
+        assert!(
+            matches!(
+                ax.app.project_sync.coop.status,
+                LiveSessionStatus::Connected {
+                    pending_ops: 0,
+                    ..
+                }
+            ),
+            "pending_ops must remain 0 after failed atomic batch, got {:?}",
+            ax.app.project_sync.coop.status
+        );
+
+        // A fully valid multi-op batch succeeds and broadcasts both ops.
+        let outcomes = ax.app.coop_apply_automated_ops(vec![
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Step One".into(),
+            }),
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Step Two".into(),
+            }),
+        ])?;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(ax.app.engine.project().name, "Step Two");
+        assert!(matches!(out_rx.try_recv(), Ok(CollabWsFrame::Op(_))));
+        assert!(matches!(out_rx.try_recv(), Ok(CollabWsFrame::Op(_))));
+        Ok(())
+    }
+
+    /// `APP-P0-3`: Co-op invite URLs include `&board={slug}`, `deep_link::parse`
+    /// round-trips it, `PendingCoopRoomJoin` switches the workspace to that
+    /// board before joining, `CollabJoinRequest` carries `room_id: Some(...)`,
+    /// and signed-in guests on public projects get an accurate guest message.
+    #[test]
+    fn coop_invite_url_board_round_trip_switches_board_and_sends_room_id_and_guest_message()
+    -> Fallible {
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("multi-node").ok_or("proj")?,
+        };
+        let sensor_slug = SyncBoardSlug::parse("sensor").ok_or("sensor slug")?;
+        let url = format_coop_invite_url(&pref, "room-sensor-7", &sensor_slug);
+        assert_eq!(
+            url,
+            "sparksmith://open/project/alice/multi-node?room=room-sensor-7&board=sensor"
+        );
+        let parsed = deep_link::parse(&url)?;
+        assert_eq!(
+            parsed,
+            deep_link::DeepLink::OpenProject {
+                project: pref.clone(),
+                revision: None,
+                room: Some("room-sensor-7".into()),
+                board: Some(sensor_slug.clone()),
+                note: None,
+                view: None,
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
+            }
+        );
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+
+        // 1. Signed-in guest opening a public project with `?room=` gets a guest
+        //    message (NOT "Sign in to Sparksmith Hub").
+        let tmp = tempfile::tempdir()?;
+        let pub_path = tmp.path().join("public-guest.sparksmith");
+        let ef_base = ax.app.engine.to_file();
+        sparksmith_io::write_project(&pub_path, &ef_base)?;
+        ax.app.project_sync.pending_coop_room = Some(PendingCoopRoomJoin {
+            project: pref.clone(),
+            room_id: "room-sensor-7".into(),
+            board: Some(sensor_slug.clone()),
+            awaiting_path: None,
+        });
+        let (tx_g, rx_g) = mpsc::channel();
+        tx_g.send(HubJobDone::OpenedProject {
+            label: "alice/multi-node".into(),
+            path: pub_path,
+            record: None,
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx_g));
+        ax.app.poll_project_sync(&ax.ctx);
+        let guest_err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected guest message")?;
+        assert!(
+            guest_err.contains("guest") && guest_err.contains("room-sensor-7"),
+            "signed-in guest must see guest message, got: {guest_err}"
+        );
+        assert!(
+            !guest_err.contains("Sign in"),
+            "signed-in guest must not be told to sign in: {guest_err}"
+        );
+
+        // 2. Multi-board workspace: PendingCoopRoomJoin with board=sensor switches
+        //    active board from `main` to `sensor` before joining and sends `room_id`.
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        let sensor_sha = canonical_board_hash(&ax.app.engine.to_file(), &sensor_slug)?;
+        ax.app.switch_board("main");
+        assert_eq!(ax.app.project_workspace.active_board_id(), "main");
+
+        let project_path = tmp.path().join("multi-node.sparksmith");
+        ax.app
+            .files
+            .adopt(&ax.app.engine, Some(project_path.clone()), None, false)?;
+        let mut rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            canonical_board_hash(&ax.app.engine.to_file(), &SyncBoardSlug::main())?,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        rec.record_board_push(sensor_slug.clone(), sensor_sha, 1_765_000_001);
+        ax.app.project_sync.for_path = Some(project_path.clone());
+        ax.app.project_sync.record = Some(rec);
+        ax.app.project_sync.coop.error = None;
+        ax.app.project_sync.last_coop_join_request = None;
+        ax.app.project_sync.pending_coop_room = Some(PendingCoopRoomJoin {
+            project: pref,
+            room_id: "room-sensor-7".into(),
+            board: Some(sensor_slug),
+            awaiting_path: Some(project_path),
+        });
+
+        ax.app.sync_active_board_and_review_target(&ax.ctx);
+        assert_eq!(
+            ax.app.project_workspace.active_board_id(),
+            "sensor",
+            "pending Co-op join must switch workspace to the invite's target board"
+        );
+        assert!(
+            ax.app.project_sync.coop.error.is_none(),
+            "unexpected coop error: {:?}",
+            ax.app.project_sync.coop.error
+        );
+        let sent_req = ax
+            .app
+            .project_sync
+            .last_coop_join_request
+            .as_ref()
+            .ok_or("expected recorded CollabJoinRequest")?;
+        assert_eq!(sent_req.room_id.as_deref(), Some("room-sensor-7"));
+        assert_eq!(sent_req.base_revision, Some(sensor_sha));
+        Ok(())
+    }
+
+    /// `SYNC-04`: Joining a Co-op Room must verify the open document's canonical
+    /// hash matches the synced `base_sha`, refusing silently connecting on
+    /// mismatch and surfacing a resync banner offering to sync or open the base.
+    #[test]
+    fn coop_join_refuses_mismatched_base_sha_and_prompts_resync() -> Fallible {
+        use sparksmith_core::Operation;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("sync04-guard").ok_or("proj")?,
+        };
+        let synced_sha = canonical_board_hash(&ax.app.engine.to_file(), &SyncBoardSlug::main())?;
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref,
+            SyncBoardSlug::main(),
+            synced_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+
+        // 1. Cleanly synced document passes SYNC-04 verification.
+        ax.app.project_sync.last_coop_join_request = None;
+        ax.app.start_coop_room(&ax.ctx);
+        assert!(
+            ax.app.project_sync.coop.error.is_none(),
+            "matching base_sha must be allowed to join: {:?}",
+            ax.app.project_sync.coop.error
+        );
+        assert_eq!(
+            ax.app
+                .project_sync
+                .last_coop_join_request
+                .as_ref()
+                .and_then(|r| r.base_revision),
+            Some(synced_sha)
+        );
+
+        // 2. Make an unsynced local edit -> canonical hash differs from `synced_sha`.
+        ax.app.engine.apply(
+            ax.app.engine.revision(),
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Unsynced Local Edit".into(),
+            }),
+        )?;
+        ax.app.project_sync.last_coop_join_request = None;
+        ax.app.start_coop_room(&ax.ctx);
+        assert!(
+            ax.app.project_sync.last_coop_join_request.is_none(),
+            "mismatched base_sha must refuse before sending a join request"
+        );
+        assert!(!ax.app.project_sync.coop.busy);
+        let err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected SYNC-04 mismatch error")?;
+        assert!(
+            err.contains("differs from the synced Co-op base revision")
+                && err.contains("Resync from Hub"),
+            "expected actionable SYNC-04 prompt, got: {err}"
+        );
+        assert!(
+            ax.app.project_sync.coop.resync_banner.is_some(),
+            "mismatched base_sha must surface the Resync from Hub banner"
         );
         Ok(())
     }

@@ -20,6 +20,18 @@ pub(super) fn document_page(cx: &mut Builder) -> Value {
     cx.typed::<super::super::assist::DocumentPageReply>()
 }
 
+pub(super) fn folder_list(cx: &mut Builder) -> Value {
+    cx.typed::<super::super::folder_tools::FolderListReply>()
+}
+
+pub(super) fn folder_search(cx: &mut Builder) -> Value {
+    cx.typed::<super::super::folder_tools::FolderSearchReply>()
+}
+
+pub(super) fn file_read(cx: &mut Builder) -> Value {
+    cx.typed::<super::super::folder_tools::FileReadReply>()
+}
+
 pub(super) fn pinout_edit(cx: &mut Builder) -> Value {
     cx.typed::<super::super::assist::PinoutEditReply>()
 }

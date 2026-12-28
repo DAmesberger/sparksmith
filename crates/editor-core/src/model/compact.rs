@@ -18,26 +18,22 @@ pub struct CompactReport {
     pub freed_asset_bytes: u64,
 }
 
-/// Remove every published library revision and packed asset not reachable from
-/// the project's instances, sheet locals, assembly variants, model traces or
-/// open drafts, together with stale origins, generated records and reviews.
-pub fn compact(project: &mut Project, drafts: &Drafts) -> CompactReport {
-    let mut keep: BTreeSet<DefinitionRef> = BTreeSet::new();
-    let mut stack: Vec<DefinitionRef> = Vec::new();
-    let mut keep_assets: BTreeSet<ContentHash> = BTreeSet::new();
-
-    let push_ref = |r: DefinitionRef, stack: &mut Vec<DefinitionRef>| {
-        stack.push(r);
-    };
-
+/// Collect all direct [`DefinitionRef`] roots and packed asset hashes reachable
+/// from one board [`Project`] and its open [`Drafts`].
+pub fn collect_project_roots(
+    project: &Project,
+    drafts: &Drafts,
+    stack: &mut Vec<DefinitionRef>,
+    keep_assets: &mut BTreeSet<ContentHash>,
+) {
     // 1. Roots from instances and repeated-sheet locals.
     for inst in project.instances.iter().chain(project.sheets.locals.iter()) {
-        push_ref(inst.component.erased(), &mut stack);
+        stack.push(inst.component.erased());
         if let Some(part) = inst.part {
-            push_ref(part.erased(), &mut stack);
+            stack.push(part.erased());
         }
         for alt in &inst.alternates {
-            push_ref(alt.erased(), &mut stack);
+            stack.push(alt.erased());
         }
         // Instance-level marking replacement artwork.
         if let Some(spec) = &inst.marking.replace {
@@ -49,37 +45,34 @@ pub fn compact(project: &mut Project, drafts: &Drafts) -> CompactReport {
     for variant in &project.variants.list {
         for ov in variant.overrides.values() {
             if let Some(part) = ov.part {
-                push_ref(part.erased(), &mut stack);
+                stack.push(part.erased());
             }
         }
         for review in variant.reviews.values() {
-            push_ref(review.part.erased(), &mut stack);
+            stack.push(review.part.erased());
         }
     }
 
     // 3. Roots from model traces.
     for trace in project.model_traces.iter() {
         if let Some(pkg) = trace.package {
-            push_ref(pkg.erased(), &mut stack);
+            stack.push(pkg.erased());
         }
     }
 
     // 4. Roots from open drafts (their base revision, exact references, and assets).
     for draft in &drafts.items {
         if let Some(base) = draft.base {
-            push_ref(
-                DefinitionRef {
-                    kind: draft.definition.kind(),
-                    id: draft.id,
-                    revision: base,
-                },
-                &mut stack,
-            );
+            stack.push(DefinitionRef {
+                kind: draft.definition.kind(),
+                id: draft.id,
+                revision: base,
+            });
         }
         if let Ok(sites) = references(&draft.definition) {
             for site in sites {
                 if let RefSite::Exact { target } = site {
-                    push_ref(target, &mut stack);
+                    stack.push(target);
                 }
             }
         }
@@ -87,6 +80,32 @@ pub fn compact(project: &mut Project, drafts: &Drafts) -> CompactReport {
             keep_assets.extend(assets);
         }
     }
+}
+
+/// Remove every published library revision and packed asset not reachable from
+/// the project's instances, sheet locals, assembly variants, model traces or
+/// open drafts, together with stale origins, generated records and reviews.
+pub fn compact(project: &mut Project, drafts: &Drafts) -> CompactReport {
+    compact_with_extra_roots(project, drafts, [], [])
+}
+
+/// Remove every published library revision and packed asset not reachable from
+/// `project`, `drafts`, `extra_roots` (for example sibling boards in a
+/// multi-board container), or `extra_assets`, together with stale origins,
+/// generated records and reviews.
+pub fn compact_with_extra_roots(
+    project: &mut Project,
+    drafts: &Drafts,
+    extra_roots: impl IntoIterator<Item = DefinitionRef>,
+    extra_assets: impl IntoIterator<Item = ContentHash>,
+) -> CompactReport {
+    let mut keep: BTreeSet<DefinitionRef> = BTreeSet::new();
+    let mut stack: Vec<DefinitionRef> = Vec::new();
+    let mut keep_assets: BTreeSet<ContentHash> = BTreeSet::new();
+
+    collect_project_roots(project, drafts, &mut stack, &mut keep_assets);
+    stack.extend(extra_roots);
+    keep_assets.extend(extra_assets);
 
     // 5. Transitive closure through published revisions.
     while let Some(r) = stack.pop() {
@@ -175,5 +194,109 @@ pub fn compact(project: &mut Project, drafts: &Drafts) -> CompactReport {
         removed_revisions,
         removed_assets,
         freed_asset_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{LibraryCommand, Outcome};
+    use crate::diagnostics::{Error, Result};
+    use crate::fields::QuantityKind;
+    use crate::library::DefinitionMeta;
+    use crate::quantity::{UnitOfMeasure, UnitSet};
+    use crate::{Engine, NewBoard, Operation};
+
+    #[test]
+    fn compact_with_extra_roots_preserves_sibling_board_closure_and_prunes_unused() -> Result<()> {
+        let mut sibling_engine = Engine::demo()?;
+        let draft_ids: Vec<_> = sibling_engine.drafts().items.iter().map(|d| d.id).collect();
+        for id in draft_ids {
+            sibling_engine.apply(
+                sibling_engine.revision(),
+                Operation::Library(LibraryCommand::DiscardDraft { id }),
+            )?;
+        }
+        let unused_qk = match sibling_engine.apply(
+            sibling_engine.revision(),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: "UnusedMultiBoardKind".into(),
+                    ..Default::default()
+                },
+                definition: Definition::QuantityKind(QuantityKind {
+                    units: UnitSet {
+                        dimension: [0, 0, -1, 0, 0, 0, 0],
+                        units: vec![UnitOfMeasure {
+                            symbol: "Hz".into(),
+                            aliases: Vec::new(),
+                            scale: 1.0,
+                            offset: None,
+                            si_prefixes: true,
+                        }],
+                    },
+                    default_unit: "Hz".into(),
+                }),
+            }),
+        )? {
+            Outcome::DraftCreated { id } => id,
+            other => return Err(Error::Invalid(format!("expected DraftCreated: {other:?}"))),
+        };
+        sibling_engine.apply(
+            sibling_engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![unused_qk],
+                close: true,
+            }),
+        )?;
+
+        let mut sibling_project = sibling_engine.project().clone();
+        assert!(
+            !sibling_project.instances.is_empty(),
+            "demo sibling board must have placed instances"
+        );
+        let sibling_components: BTreeSet<_> = sibling_project
+            .instances
+            .iter()
+            .map(|inst| inst.component)
+            .collect();
+
+        // Active board has NO instances at all, sharing the same library.
+        let mut active_project = Project::new(&NewBoard::fixture());
+        active_project.name = sibling_project.name.clone();
+        active_project.material_table = sibling_project.material_table;
+        active_project.library = sibling_project.library.clone();
+        active_project.next_definition_id = sibling_project.next_definition_id;
+        let drafts = Drafts::default();
+
+        let mut extra_roots = Vec::new();
+        let mut extra_assets = BTreeSet::new();
+        collect_project_roots(&sibling_project, &drafts, &mut extra_roots, &mut extra_assets);
+
+        let report = compact_with_extra_roots(
+            &mut active_project,
+            &drafts,
+            extra_roots,
+            extra_assets,
+        );
+        assert_eq!(report.removed_revisions, 1);
+        assert!(
+            !active_project
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == unused_qk),
+            "truly unused definition must be pruned"
+        );
+        for comp in &sibling_components {
+            assert!(
+                active_project.library.component(*comp).is_some(),
+                "component {comp:?} used only by sibling board must survive compact"
+            );
+        }
+        // Sibling board must still validate cleanly against the compacted library.
+        sibling_project.library = active_project.library.clone();
+        crate::validate::document(&sibling_project, &drafts)?;
+        Ok(())
     }
 }

@@ -314,9 +314,20 @@ pub fn run_workflow(
         )?;
         step_harnesses.insert(step.id.clone(), harness);
     }
-    let lent = desk::with(desk, |session| {
+    let has_files_input = workflow.inputs.values().any(|i| i.ty == InputType::Files);
+    let has_granted_folders = !run.grant.folders.is_empty();
+    let vision = config.profile.capabilities.vision;
+    let lent = desk::with(desk, move |session| {
         session.ensure_generators();
-        (session.attach_documents(None), session.open_step(None))
+        let prev_step = session.open_step(None);
+        let prev_docs = if has_files_input {
+            Some(session.attach_documents(None))
+        } else if !session.has_documents() && has_granted_folders {
+            Some(session.attach_documents(Some(Box::new(crate::documents::PageStore::new(vision)))))
+        } else {
+            None
+        };
+        (prev_docs, prev_step)
     });
     let start = desk::with(desk, |session| session.engine().revision());
     let mut facts = run::run_facts(&config, backend);
@@ -359,10 +370,12 @@ pub fn run_workflow(
         run_id,
         ..
     } = runner;
-    if let Some((documents, opened)) = lent {
+    if let Some((prev_docs, opened)) = lent {
         desk::with(context.desk, move |session| {
             session.open_step(opened);
-            session.attach_documents(documents);
+            if let Some(documents) = prev_docs {
+                session.attach_documents(documents);
+            }
         });
     }
     let end = match (end, closed) {
@@ -1587,7 +1600,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.28");
+        assert_eq!(workflow.version, "1.30");
         let fab = workflow
             .input("fab_profile")
             .ok_or_else(|| Error::Config("missing fab_profile input".into()))?;
@@ -1630,7 +1643,7 @@ mod build_board_tests {
             Need {
                 module: "plan".into(),
                 major: 6,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "layout".into(),
@@ -1655,12 +1668,12 @@ mod build_board_tests {
             Need {
                 module: "assist".into(),
                 major: 1,
-                minor: 2,
+                minor: 3,
             },
             Need {
                 module: "view".into(),
                 major: 1,
-                minor: 1,
+                minor: 2,
             },
         ] {
             assert!(

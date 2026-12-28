@@ -1650,6 +1650,7 @@ impl App {
                 height_px: None,
                 som_overlay: false,
                 highlight_nets: Vec::new(),
+                sheet: None,
             };
             if self.engine_worker.start_snapshot(
                 ctx.clone(),
@@ -1670,33 +1671,106 @@ impl App {
     }
 
     fn mission_generate_fab(&mut self, card_id: u64) {
-        let entry =
-            if sparksmith_automation::session::metadata::find("fabrication.generate").is_some() {
-                "fabrication.generate"
-            } else {
-                "fabrication.preflight"
-            };
-        match self.run_mission_front_door(
-            "Generate fabrication package",
-            vec![(entry.to_owned(), json!({}))],
-        ) {
-            Ok(_) => {
-                let status = format!("Completed {entry} cleanly.");
+        let Some(target_zip) = self.files.path().and_then(Self::next_mission_fab_zip_path) else {
+            self.workspace = crate::shell::Workspace::Pcb;
+            self.pcb.open_production_dialog();
+            let msg = "Save the project first, or choose an export folder in Production Files to generate fabrication outputs. No fabrication files were generated.".to_owned();
+            if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
+                card.status_note = Some(msg.clone());
+            }
+            self.say(Level::Warning, msg.clone());
+            self.assistant.notes.push(msg);
+            return;
+        };
+
+        let export_result = {
+            let _context = self.engine.enter_context();
+            sparksmith_io::fabrication::export(
+                self.engine.project(),
+                self.engine.drafts(),
+                &sparksmith_io::fabrication::ExportRequest {
+                    output: target_zip.clone(),
+                    zip: true,
+                    profile: None,
+                    options: sparksmith_core::fabrication::FabricationOptions::default(),
+                },
+                self.engine.check_settings(),
+                &mut |_| std::ops::ControlFlow::Continue(()),
+            )
+        };
+
+        match export_result {
+            Ok(report) if !report.files.is_empty() && target_zip.is_file() => {
+                let file_count = report.files.len();
+                let noun = if file_count == 1 { "file" } else { "files" };
+                let warn_note = match report.preflight.warnings {
+                    0 => String::new(),
+                    1 => " (1 warning)".to_owned(),
+                    n => format!(" ({n} warnings)"),
+                };
+                let status = format!(
+                    "Exported {file_count} verified fabrication {noun} to {}{warn_note}.",
+                    target_zip.display()
+                );
                 if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
                     card.status_note = Some(status.clone());
                 }
                 self.assistant.conversation.active_phase = Some(DesignPhase::Fabrication);
-                self.assistant
-                    .notes
-                    .push(format!("Fabrication step finished ({status})."));
+                self.say(Level::Ok, status.clone());
+                self.assistant.notes.push(status);
             }
-            Err(why) => {
-                self.say(Level::Warning, format!("Fabrication refused: {why}"));
+            Ok(_) => {
+                self.workspace = crate::shell::Workspace::Pcb;
+                self.pcb.open_production_dialog();
+                let msg = "Fabrication export produced no output files. Opened Production Files to review settings.".to_owned();
+                if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
+                    card.status_note = Some(msg.clone());
+                }
+                self.say(Level::Warning, msg.clone());
+                self.assistant.notes.push(msg);
+            }
+            Err(err) => {
+                let why = err.to_string();
+                self.workspace = crate::shell::Workspace::Pcb;
+                self.pcb.open_production_dialog();
+                let status = format!(
+                    "Fabrication export blocked: {why}. Opened Production Files to review findings."
+                );
+                if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
+                    card.status_note = Some(status.clone());
+                }
+                self.say(Level::Warning, format!("Fabrication export refused: {why}"));
                 self.assistant
                     .notes
-                    .push(format!("Fabrication generation refused: {why}"));
+                    .push(format!("Fabrication export refused: {why}"));
             }
         }
+    }
+
+    /// Pick a fresh, non-existing `<stem>-fab.zip` path beside `project_path`
+    /// so Mission Control fabrication exports never overwrite prior outputs.
+    fn next_mission_fab_zip_path(project_path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let parent = project_path.parent()?;
+        if !parent.is_dir() {
+            return None;
+        }
+        let stem = project_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("board");
+        let first = parent.join(format!("{stem}-fab.zip"));
+        if !first.exists() {
+            return Some(first);
+        }
+        for n in 2..=9999 {
+            let candidate = parent.join(format!("{stem}-fab-{n}.zip"));
+            if !candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Auto-emit an interactive Mechanical Anchor & Lock checkpoint card when
@@ -2981,9 +3055,15 @@ impl App {
                 return;
             }
             let before = self.engine.revision();
+            let from = (before, self.engine.document().clone());
             match self.apply_assistant_request_via_coop(&request) {
                 Ok(outcomes) => {
                     let after = self.engine.revision();
+                    if request.run.is_none()
+                        && let Some(turn) = self.assistant.turn.as_mut()
+                    {
+                        turn.called(from, &self.engine);
+                    }
                     let _ = request.reply.send(Called {
                         envelope: json!({
                             "ok": true,
@@ -3150,9 +3230,15 @@ impl App {
                                 });
                                 return;
                             }
+                            let from = (rev_now, self.engine.document().clone());
                             match self.coop_apply_automated_ops(outcome.coop_ops) {
                                 Ok(_) => {
                                     let after = self.engine.revision();
+                                    if spec.request.run.is_none()
+                                        && let Some(turn) = self.assistant.turn.as_mut()
+                                    {
+                                        turn.called(from, &self.engine);
+                                    }
                                     let mut env = outcome.called.envelope;
                                     if env["ok"] == true
                                         && let Some(obj) = env
@@ -3450,7 +3536,7 @@ impl App {
             .input
             .get("expected_revision")
             .and_then(serde_json::Value::as_u64)
-            && expected != self.engine.revision()
+            && !self.engine.still_at(expected)
         {
             return Err((
                 "document.stale_revision",
@@ -3566,6 +3652,11 @@ impl App {
         turn_id: Option<&str>,
         turn_label: Option<&str>,
     ) -> sparksmith_core::Result<()> {
+        if self.is_coop_room_active() {
+            return Err(sparksmith_core::Error::Conflict(
+                "Co-op Room is active; direct background document adoption is refused.".into(),
+            ));
+        }
         let (group_turn_id, grouped) = if let Some(turn_id) = turn_id
             && let Some((label, mark)) = self.assistant.session.turn_group_state(turn_id)
         {
@@ -6045,6 +6136,120 @@ mod tests {
         assert!(ax.app.assistant.quick_ask_summary_job.is_none());
         assert!(!ax.app.assistant.quick_ask.summarizing);
         assert!(ax.app.assistant.quick_ask.entries.is_empty());
+        Ok(())
+    }
+
+    /// `AUI-5`: Mission card "Generate Fab" must NEVER fall back to
+    /// `fabrication.preflight` and falsely claim fabrication files were
+    /// generated; every catalog entry referenced by mission cards must exist,
+    /// unsaved projects must open Production Files with an explicit message,
+    /// and blocked boards must refuse cleanly without writing a ZIP.
+    #[test]
+    fn mission_generate_fab_never_falsely_succeeds_without_real_export()
+    -> super::super::ax_harness::Fallible {
+        // Real catalog entry exists; fake `fabrication.generate` does not.
+        assert!(
+            sparksmith_automation::session::metadata::find("project.export_fabrication").is_some(),
+            "project.export_fabrication must exist in automation catalog"
+        );
+        assert!(
+            sparksmith_automation::session::metadata::find("fabrication.generate").is_none(),
+            "fabrication.generate is not a real automation entry"
+        );
+
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+
+        // 1. Unsaved project: must refuse cleanly, open Production Files, and
+        //    never claim success or advance phase to Fabrication.
+        let doc = ax.app.engine.to_file();
+        ax.app.replace(doc, None, None, false, None);
+        ax.app
+            .assistant
+            .conversation
+            .upsert_visual_critique(crate::assistant::VisualCritiqueFabCard {
+                id: 42,
+                title: "Visual Self-Critique & Fabrication".to_owned(),
+                snapshot: None,
+                snapshot_caption: String::new(),
+                items: Vec::new(),
+                fab_summary: String::new(),
+                blocking_count: 0,
+                status_note: None,
+            });
+        ax.app.assistant.conversation.active_phase =
+            Some(DesignPhase::VisualCritique);
+
+        ax.app.mission_generate_fab(42);
+        assert!(
+            ax.app.pcb.production_open(),
+            "unsaved mission_generate_fab should open Production Files"
+        );
+        assert_ne!(
+            ax.app.assistant.conversation.active_phase,
+            Some(DesignPhase::Fabrication),
+            "unsaved project must not advance phase to Fabrication"
+        );
+        let note = ax
+            .app
+            .assistant
+            .conversation
+            .visual_critique_fab_mut(42)
+            .and_then(|c| c.status_note.clone())
+            .unwrap_or_default();
+        assert!(
+            note.contains("No fabrication files were generated"),
+            "expected explicit non-generation message, got: {note}"
+        );
+        assert!(
+            !note.contains("fabrication.preflight"),
+            "must never fall back to fabrication.preflight: {note}"
+        );
+
+        // 2. Saved project with blocking fabrication issues: export must fail
+        //    honestly, write no ZIP, and keep active_phase != Fabrication.
+        let dir = tempfile::tempdir()?;
+        let saved_path = dir.path().join("blocked-board.sparksmith");
+        let empty = sparksmith_core::Engine::default().to_file();
+        sparksmith_io::write_project(&saved_path, &empty)?;
+        ax.app
+            .replace(empty, Some(saved_path.clone()), None, false, None);
+        ax.app
+            .assistant
+            .conversation
+            .upsert_visual_critique(crate::assistant::VisualCritiqueFabCard {
+                id: 43,
+                title: "Visual Self-Critique & Fabrication".to_owned(),
+                snapshot: None,
+                snapshot_caption: String::new(),
+                items: Vec::new(),
+                fab_summary: String::new(),
+                blocking_count: 0,
+                status_note: None,
+            });
+        ax.app.assistant.conversation.active_phase =
+            Some(DesignPhase::VisualCritique);
+
+        ax.app.mission_generate_fab(43);
+        assert!(
+            !dir.path().join("blocked-board-fab.zip").exists(),
+            "blocked board must not produce a fab ZIP"
+        );
+        assert_ne!(
+            ax.app.assistant.conversation.active_phase,
+            Some(DesignPhase::Fabrication),
+            "blocked board must not advance phase to Fabrication"
+        );
+        let blocked_note = ax
+            .app
+            .assistant
+            .conversation
+            .visual_critique_fab_mut(43)
+            .and_then(|c| c.status_note.clone())
+            .unwrap_or_default();
+        assert!(
+            blocked_note.contains("blocked") || blocked_note.contains("Production Files"),
+            "expected explicit refusal note, got: {blocked_note}"
+        );
         Ok(())
     }
 }

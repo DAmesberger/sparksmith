@@ -217,6 +217,10 @@ pub(super) struct NetInfo {
     /// Pins that originally carried a label on this sheet (used to pick clean
     /// representative pins for rigid subgroups).
     pub(super) originally_labeled_pins: BTreeSet<Endpoint>,
+    /// Existing per-pin label `(name, kind)` captured on `sheet` before routing,
+    /// so `attach_labels_to_net` and `surgically_demote_nets` preserve exact
+    /// per-pin label semantics (e.g. `Hierarchical` vs `Local` vs `Global` vs `Power`).
+    pub(super) pin_label_semantics: BTreeMap<Endpoint, (String, LabelKind)>,
 }
 
 /// Snapshot of a rigid pre-wired block whose internal layout & wires stay intact.
@@ -536,15 +540,12 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
         &mut report,
     )?;
 
-    if ElectricalSignature::capture(project) != before_sig
-        || connected_partition(project) != before_partition
-    {
-        *project = pre_layout_snapshot;
-        return Err(Error::Invalid(
-            "schematic.auto_layout refused to commit because electrical connectivity changed; schematic left unchanged."
-                .into(),
-        ));
-    }
+    enforce_electrical_equivalence(
+        project,
+        pre_layout_snapshot,
+        &before_sig,
+        &before_partition,
+    )?;
 
     report.verification = Some(drawing_verify::verify_sheets(
         project,
@@ -553,6 +554,26 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
     ));
 
     Ok(report)
+}
+
+/// Hard safety net: refuse to commit `schematic.auto_layout` if electrical
+/// connectivity drifted, restoring `snapshot` unchanged.
+fn enforce_electrical_equivalence(
+    project: &mut Project,
+    snapshot: Project,
+    before_sig: &ElectricalSignature,
+    before_partition: &BTreeSet<BTreeSet<Endpoint>>,
+) -> Result<()> {
+    if ElectricalSignature::capture(project) != *before_sig
+        || connected_partition(project) != *before_partition
+    {
+        *project = snapshot;
+        return Err(Error::Invalid(
+            "schematic.auto_layout refused to commit because electrical connectivity changed; schematic left unchanged."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Commit group poses, rigid block geometry, block frames, channel/river/bus
@@ -1078,15 +1099,12 @@ fn auto_paginate_multi_sheet(
     wiring::tidy(project)?;
     nets::reconcile(project)?;
 
-    if ElectricalSignature::capture(project) != *before_sig
-        || connected_partition(project) != *before_partition
-    {
-        *project = pre_split_project.clone();
-        return Err(Error::Invalid(
-            "schematic.auto_layout refused to commit because electrical connectivity changed; schematic left unchanged."
-                .into(),
-        ));
-    }
+    enforce_electrical_equivalence(
+        project,
+        pre_split_project.clone(),
+        before_sig,
+        before_partition,
+    )?;
 
     let mut all_sheets = vec![root_sheet];
     all_sheets.extend(child_sheets.iter().map(|(s, _, _)| *s));
@@ -2129,8 +2147,59 @@ fn collect_protected_objects(project: &Project, sheet: SheetId) -> ProtectedObje
         }
     }
 
-    // Any wire directly touching a SheetPin or bus label (and connected junctions)
-    // is preserved.
+    // Protect scalar labels, junctions, and free-end wires sitting on 45-degree
+    // bus entry tap points, and mark their nets as bus-connected.
+    for entry in project.bus_entries.iter().filter(|e| e.sheet == sheet) {
+        if let Some(bus) = project.bus(entry.bus) {
+            let taps = nets::bus::entry_tap_points_nm(entry, bus);
+            let near_tap = |p: [i64; 2]| {
+                taps.iter()
+                    .any(|&tap| nets::bus::point_near_point_nm(p, tap, nets::bus::BUS_SNAP_TOL_NM))
+            };
+            for lbl in project
+                .labels
+                .iter()
+                .filter(|l| l.sheet == sheet && l.bus.is_none())
+            {
+                let p = [lbl.position.x_nm.get(), lbl.position.y_nm.get()];
+                if near_tap(p) {
+                    prot.labels.insert(lbl.id);
+                    if let Some(&net_id) = point_nets.get(&WireEnd::label(lbl.id)) {
+                        prot.bus_nets.insert(net_id);
+                    }
+                }
+            }
+            for j in project.junctions.iter().filter(|j| j.sheet == sheet) {
+                let p = [j.position.x_nm.get(), j.position.y_nm.get()];
+                if near_tap(p) {
+                    prot.junctions.insert(j.id);
+                    if let Some(&net_id) = point_nets.get(&WireEnd::junction(j.id)) {
+                        prot.bus_nets.insert(net_id);
+                    }
+                }
+            }
+            for w in project.wires.iter().filter(|w| w.sheet == sheet) {
+                let touches_tap = [w.from, w.to].into_iter().any(|end| {
+                    matches!(
+                        end,
+                        WireEnd::Free(free)
+                            if near_tap([free.free.x_nm.get(), free.free.y_nm.get()])
+                    )
+                });
+                if touches_tap {
+                    prot.wires.insert(w.id);
+                    for end in [w.from, w.to] {
+                        if let Some(&net_id) = point_nets.get(&end) {
+                            prot.bus_nets.insert(net_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Any wire directly touching a SheetPin, bus label, or bus-entry tap
+    // (and connected junctions/labels) is preserved.
     let mut dirty = true;
     while dirty {
         dirty = false;
@@ -2273,33 +2342,69 @@ fn snapshot_nets(
     let point_nets = nets::point_nets(project);
     let prot = collect_protected_objects(project, sheet);
 
-    // Map each net ID to all scalar labels currently on `sheet` and across project.
-    let mut sheet_labels_by_net: BTreeMap<Id, Vec<&Label>> = BTreeMap::new();
-    let mut all_labels_by_net: BTreeMap<Id, Vec<&Label>> = BTreeMap::new();
-    for lbl in &project.labels {
-        if lbl.bus.is_some() {
-            continue;
-        }
-        if let Some(&net_id) = point_nets.get(&WireEnd::label(lbl.id)) {
-            all_labels_by_net.entry(net_id).or_default().push(lbl);
-            if lbl.sheet == sheet {
-                sheet_labels_by_net.entry(net_id).or_default().push(lbl);
-            }
+    let is_reused_sheet = project
+        .sheets
+        .uses
+        .iter()
+        .filter(|u| u.definition == sheet)
+        .count()
+        > 1;
+    let first_use = project.sheets.uses.iter().find(|u| u.definition == sheet);
+    let mut physical_to_local: BTreeMap<Id, Id> = BTreeMap::new();
+    if let Some(u) = first_use {
+        for (&local, &physical) in &u.parts {
+            physical_to_local.insert(physical, local);
         }
     }
 
-    // Track which pins originally had a direct label attached on `sheet`.
-    let mut labeled_pins_by_net: BTreeMap<Id, BTreeSet<Endpoint>> = BTreeMap::new();
-    for lbl in project.labels.iter().filter(|l| l.sheet == sheet) {
+    // Map each net ID to scalar labels currently on `sheet` ONLY.
+    // Never leak labels from other sheets onto `sheet`, which would otherwise
+    // overwrite child Hierarchical ports with parent Power ports or promote
+    // Local labels on reused/hierarchical sheets into Global labels.
+    let mut sheet_labels_by_net: BTreeMap<Id, Vec<&Label>> = BTreeMap::new();
+    for lbl in project
+        .labels
+        .iter()
+        .filter(|l| l.sheet == sheet && l.bus.is_none())
+    {
         if let Some(&net_id) = point_nets.get(&WireEnd::label(lbl.id)) {
-            if let Some(ep) = labels::attached_pin(project, lbl) {
+            sheet_labels_by_net.entry(net_id).or_default().push(lbl);
+        }
+    }
+
+    // Track which pins originally had a direct label attached on `sheet` and
+    // preserve their exact `(name, LabelKind)` semantics.
+    let mut labeled_pins_by_net: BTreeMap<Id, BTreeSet<Endpoint>> = BTreeMap::new();
+    let mut pin_labels_by_net: BTreeMap<Id, BTreeMap<Endpoint, (String, LabelKind)>> =
+        BTreeMap::new();
+    for lbl in project
+        .labels
+        .iter()
+        .filter(|l| l.sheet == sheet && l.bus.is_none())
+    {
+        if let Some(&net_id) = point_nets.get(&WireEnd::label(lbl.id)) {
+            let mut record = |ep: Endpoint| {
                 labeled_pins_by_net.entry(net_id).or_default().insert(ep);
+                let entry = pin_labels_by_net.entry(net_id).or_default();
+                let replace = match entry.get(&ep) {
+                    None => true,
+                    Some((_, existing_kind)) => {
+                        matches!(lbl.kind, LabelKind::Hierarchical { .. })
+                            && !matches!(existing_kind, LabelKind::Hierarchical { .. })
+                    }
+                };
+                if replace {
+                    entry.insert(ep, (lbl.name.clone(), lbl.kind));
+                }
+            };
+            if let Some(ep) = labels::attached_pin(project, lbl) {
+                record(ep);
             } else {
                 let end = WireEnd::label(lbl.id);
                 for w in project.wires_at(end) {
                     let other = if w.from == end { w.to } else { w.from };
                     if let WireEnd::Terminal(ep) = other {
-                        labeled_pins_by_net.entry(net_id).or_default().insert(ep);
+                        record(ep);
                     }
                 }
             }
@@ -2324,69 +2429,100 @@ fn snapshot_nets(
         let mut sheet_terms: Vec<Endpoint> = net
             .terminals
             .iter()
-            .copied()
-            .filter(|ep| sheet_instances.contains(&ep.instance) && on_sheet_terminals.contains(ep))
+            .filter_map(|ep| {
+                let local_inst = if let Some(&local) = physical_to_local.get(&ep.instance) {
+                    local
+                } else if first_use.is_none() && sheet_instances.contains(&ep.instance) {
+                    ep.instance
+                } else {
+                    return None;
+                };
+                let local_ep = Endpoint {
+                    instance: local_inst,
+                    terminal: ep.terminal,
+                };
+                (sheet_instances.contains(&local_inst) && on_sheet_terminals.contains(&local_ep))
+                    .then_some(local_ep)
+            })
             .collect();
         if sheet_terms.is_empty() {
             continue;
         }
         sheet_terms.sort();
+        sheet_terms.dedup();
         let has_external_terminals = sheet_terms.len() < net.terminals.len();
+        let has_sheet_pin = prot.sheet_pin_nets.contains(&net.id);
+        let has_bus = prot.bus_nets.contains(&net.id);
 
         let sheet_lbls = sheet_labels_by_net
             .get(&net.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let all_lbls = all_labels_by_net
-            .get(&net.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
 
-        let existing_power_style = all_lbls.iter().find_map(|l| match l.kind {
-            LabelKind::Power { style } => Some(style),
-            _ => None,
-        });
         let existing_hier = sheet_lbls.iter().find_map(|l| match l.kind {
-            LabelKind::Hierarchical { shape } => Some(shape),
+            LabelKind::Hierarchical { shape } => Some((l.name.clone(), shape)),
             _ => None,
         });
-        let existing_global = all_lbls.iter().find_map(|l| match l.kind {
-            LabelKind::Global { shape } => Some(shape),
+        let protected_sheet_lbl = sheet_lbls
+            .iter()
+            .find(|l| prot.labels.contains(&l.id))
+            .copied();
+        let existing_sheet_power = sheet_lbls.iter().find_map(|l| match l.kind {
+            LabelKind::Power { style } => Some((l.name.clone(), style)),
+            _ => None,
+        });
+        let existing_sheet_global = sheet_lbls.iter().find_map(|l| match l.kind {
+            LabelKind::Global { shape } => Some((l.name.clone(), shape)),
+            _ => None,
+        });
+        let existing_sheet_local = sheet_lbls.iter().find_map(|l| match l.kind {
+            LabelKind::Local => Some(l.name.clone()),
             _ => None,
         });
 
-        let label_name = sheet_lbls
-            .first()
-            .or_else(|| all_lbls.first())
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| net.name.clone());
-
-        let is_ground = is_ground_name(&label_name)
-            || is_ground_name(&net.name)
-            || existing_power_style == Some(PowerStyle::Ground);
-        let is_power = existing_power_style.is_some()
-            || is_ground
-            || is_supply_name(&label_name)
-            || is_supply_name(&net.name);
-
-        let preferred_kind = if is_power {
-            let style = existing_power_style.unwrap_or(if is_ground {
-                PowerStyle::Ground
-            } else {
-                PowerStyle::Bar
-            });
-            LabelKind::Power { style }
-        } else if let Some(shape) = existing_hier {
-            LabelKind::Hierarchical { shape }
-        } else if let Some(shape) = existing_global {
-            LabelKind::Global { shape }
-        } else if has_external_terminals {
-            LabelKind::Global {
-                shape: PortShape::Bidirectional,
-            }
+        let (label_name, preferred_kind) = if let Some((hier_name, shape)) = existing_hier {
+            // Never overwrite a Hierarchical sheet port with Power, Global, or Local.
+            (hier_name, LabelKind::Hierarchical { shape })
+        } else if let Some(pl) = protected_sheet_lbl {
+            // Match protected SheetPin / bus-entry labels in both name and scope.
+            (pl.name.clone(), pl.kind)
+        } else if let Some((pwr_name, style)) = existing_sheet_power {
+            (pwr_name, LabelKind::Power { style })
+        } else if let Some((glob_name, shape)) = existing_sheet_global {
+            (glob_name, LabelKind::Global { shape })
+        } else if let Some(loc_name) = existing_sheet_local {
+            // Preserve existing Local labels on this sheet (never promote to Global/Power).
+            (loc_name, LabelKind::Local)
         } else {
-            LabelKind::Local
+            // Purely wired net with no scalar labels on `sheet` yet.
+            let name = net.name.clone();
+            let name_is_ground = is_ground_name(&name);
+            let name_is_power = name_is_ground || is_supply_name(&name);
+            let kind = if !has_sheet_pin && !has_bus && !is_reused_sheet && name_is_power {
+                let style = if name_is_ground {
+                    PowerStyle::Ground
+                } else {
+                    PowerStyle::Bar
+                };
+                LabelKind::Power { style }
+            } else if has_external_terminals && !has_sheet_pin && !has_bus && !is_reused_sheet {
+                LabelKind::Global {
+                    shape: PortShape::Bidirectional,
+                }
+            } else {
+                LabelKind::Local
+            };
+            (name, kind)
         };
+
+        let is_power = matches!(preferred_kind, LabelKind::Power { .. });
+        let is_ground = matches!(
+            preferred_kind,
+            LabelKind::Power {
+                style: PowerStyle::Ground
+            }
+        ) || (is_power
+            && (is_ground_name(&label_name) || is_ground_name(&net.name)));
 
         out.push(NetInfo {
             id: net.id,
@@ -2394,13 +2530,14 @@ fn snapshot_nets(
             label_name,
             sheet_terminals: sheet_terms,
             has_external_terminals,
-            has_sheet_pin: prot.sheet_pin_nets.contains(&net.id),
-            has_bus: prot.bus_nets.contains(&net.id),
+            has_sheet_pin,
+            has_bus,
             had_sheet_label: !sheet_lbls.is_empty(),
             is_power,
             is_ground,
             preferred_kind,
             originally_labeled_pins: labeled_pins_by_net.remove(&net.id).unwrap_or_default(),
+            pin_label_semantics: pin_labels_by_net.remove(&net.id).unwrap_or_default(),
         });
     }
 
@@ -4704,6 +4841,11 @@ fn route_hybrid_nets(
     let mut power_indices: Vec<usize> = Vec::new();
     let mut pre_label_indices: Vec<usize> = Vec::new();
     for (idx, net) in net_infos.iter().enumerate() {
+        let has_hier_label = matches!(net.preferred_kind, LabelKind::Hierarchical { .. })
+            || net
+                .pin_label_semantics
+                .values()
+                .any(|(_, k)| matches!(k, LabelKind::Hierarchical { .. }));
         if net.is_power {
             power_indices.push(idx);
         } else {
@@ -4718,12 +4860,14 @@ fn route_hybrid_nets(
                     || net.has_sheet_pin
                     || net.has_bus
                     || net.had_sheet_label
+                    || has_hier_label
             } else if reps.len() <= 1 {
-                net.has_external_terminals || net.has_sheet_pin || net.has_bus
+                net.has_external_terminals || net.has_sheet_pin || net.has_bus || has_hier_label
             } else {
                 net.has_external_terminals
                     || net.has_sheet_pin
                     || net.has_bus
+                    || has_hier_label
                     || reps.len() > channel_route::MAX_DIRECT_WIRE_TERMINALS
                     || wire_max_distance_mm <= 0.0
             };
@@ -4837,9 +4981,15 @@ fn route_hybrid_nets(
             })
         });
 
+        let has_hier_label = matches!(net.preferred_kind, LabelKind::Hierarchical { .. })
+            || net
+                .pin_label_semantics
+                .values()
+                .any(|(_, k)| matches!(k, LabelKind::Hierarchical { .. }));
         let eligible_for_wire = !net.has_external_terminals
             && !net.has_sheet_pin
             && !net.has_bus
+            && !has_hier_label
             && (2..=channel_route::MAX_DIRECT_WIRE_TERMINALS).contains(&reps.len())
             && ranks_adjacent
             && wire_max_distance_mm > 0.0
@@ -4876,6 +5026,20 @@ fn route_hybrid_nets(
     Ok((pin_pos, pin_out))
 }
 
+fn resolve_pin_label<'a>(
+    net: &'a NetInfo,
+    ep: Endpoint,
+    default_name: &'a str,
+) -> (&'a str, LabelKind) {
+    if let Some((pin_name, pin_kind)) = net.pin_label_semantics.get(&ep)
+        && pin_kind.is_global() == net.preferred_kind.is_global()
+        && pin_name.eq_ignore_ascii_case(default_name)
+    {
+        return (pin_name.as_str(), *pin_kind);
+    }
+    (default_name, net.preferred_kind)
+}
+
 pub(super) fn attach_labels_to_net(
     project: &mut Project,
     sheet: SheetId,
@@ -4889,12 +5053,24 @@ pub(super) fn attach_labels_to_net(
         rigid_subgroups,
         &net.originally_labeled_pins,
     );
-    let label_name = if nets::name_valid(&net.label_name) {
+    let default_name = if nets::name_valid(&net.label_name) {
         &net.label_name
     } else {
         &net.name
     };
+    let needs_hierarchical = matches!(net.preferred_kind, LabelKind::Hierarchical { .. });
+    let mut has_hierarchical_rep = reps.iter().any(|ep| {
+        matches!(
+            resolve_pin_label(net, *ep, default_name).1,
+            LabelKind::Hierarchical { .. }
+        )
+    });
     for ep in reps {
+        let (label_name, mut label_kind) = resolve_pin_label(net, ep, default_name);
+        if needs_hierarchical && !has_hierarchical_rep {
+            label_kind = net.preferred_kind;
+            has_hierarchical_rep = true;
+        }
         // Skip if this pin already carries a preserved matching label.
         let already = project.wires_at(WireEnd::Terminal(ep)).any(|w| {
             let other = if w.from == WireEnd::Terminal(ep) {
@@ -4908,7 +5084,7 @@ pub(super) fn attach_labels_to_net(
                 .is_some_and(|l| {
                     l.sheet == sheet
                         && l.name.eq_ignore_ascii_case(label_name)
-                        && l.kind == net.preferred_kind
+                        && l.kind == label_kind
                 })
         });
         if already {
@@ -4916,13 +5092,13 @@ pub(super) fn attach_labels_to_net(
         }
         let pos = pin_pos.get(&ep).copied().unwrap_or([0.0, 0.0]);
         let dir = pin_out.get(&ep).copied().unwrap_or([1.0, 0.0]);
-        let rot = labels::auto_rotation(net.preferred_kind, dir);
+        let rot = labels::auto_rotation(label_kind, dir);
         labels::place(
             project,
             NewLabel {
                 sheet,
                 name: label_name.to_owned(),
-                kind: net.preferred_kind,
+                kind: label_kind,
                 position: sheet_point(pos)?,
                 rotation: rot,
                 attach: Some(WireTarget::Terminal(ep)),
@@ -7972,14 +8148,56 @@ mod tests {
     }
 
     #[test]
-    fn auto_layout_refuses_to_commit_when_electrical_signature_changes_on_hierarchical_sheet()
-    -> Result<()> {
+    fn auto_layout_electrical_equivalence_guard_refuses_and_restores_on_drift() -> Result<()> {
+        let mut engine = Engine::default();
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let r1 = place_at(&mut engine, &res_f, "R1", [20.0, -20.0])?;
+        let r2 = place_at(&mut engine, &res_f, "R2", [50.0, -20.0])?;
+        label_pins(&mut engine, "SIG_A", LabelKind::Local, &[(r1, 1), (r2, 1)])?;
+
+        let mut proj = engine.project().clone();
+        wiring::tidy(&mut proj)?;
+        nets::reconcile(&mut proj)?;
+        let before_sig = ElectricalSignature::capture(&proj);
+        let before_partition = connected_partition(&proj);
+        let before_proj = proj.clone();
+
+        // Simulate connectivity drift (dropping all labels disconnects R1:1 from R2:1).
+        proj.labels.clear();
+        proj.wires.clear();
+        nets::reconcile(&mut proj)?;
+        assert_ne!(ElectricalSignature::capture(&proj), before_sig);
+
+        let err = enforce_electrical_equivalence(
+            &mut proj,
+            before_proj.clone(),
+            &before_sig,
+            &before_partition,
+        )
+        .err()
+        .ok_or_else(|| {
+            Error::Invalid("guard must refuse to commit when electrical connectivity changes".into())
+        })?;
+        assert!(
+            matches!(err, Error::Invalid(ref msg) if msg.contains("electrical connectivity changed")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            proj, before_proj,
+            "refused guard must restore the schematic unchanged"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_layout_preserves_hierarchical_sheet_and_power_named_ports() -> Result<()> {
         let mut engine = Engine::default();
         let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
         let r1 = place_at(&mut engine, &res_f, "R1", [20.0, -20.0])?;
         let root_sheet = engine.project().sheets.first();
 
-        // Create a child sheet with a SheetSymbol + SheetPin "EN" on the root sheet.
+        // Create a child sheet with a SheetSymbol + SheetPins "EN" and "VIN" on the root sheet.
         let Outcome::SheetSymbolPlaced {
             symbol: sym_id,
             child: child_sheet,
@@ -7990,18 +8208,18 @@ mod tests {
                 child: None,
                 name: Some("Child".into()),
                 position: sheet_point([60.0, -20.0])?,
-                size: sheet_point([30.48, 20.32])?,
+                size: sheet_point([30.48, 25.4])?,
             }),
         )?
         else {
             return Err(Error::Invalid("expected SheetSymbolPlaced".into()));
         };
-        let Outcome::SheetPinsAdded { pins } = apply(
+        let Outcome::SheetPinsAdded { pins: en_pins } = apply(
             &mut engine,
             Operation::Schematic(SchematicCommand::AddSheetPin {
                 symbol: sym_id,
                 name: "EN".into(),
-                shape: PortShape::Bidirectional,
+                shape: PortShape::Input,
                 side: SheetSide::Left,
                 offset: Nm::from_mm_f64_rounded(5.08)?,
             }),
@@ -8009,11 +8227,28 @@ mod tests {
         else {
             return Err(Error::Invalid("expected SheetPinsAdded".into()));
         };
-        let pin_id = *pins
+        let en_pin_id = *en_pins
             .first()
-            .ok_or_else(|| Error::Invalid("expected sheet pin id".into()))?;
+            .ok_or_else(|| Error::Invalid("expected EN sheet pin id".into()))?;
 
-        // Place R2 on the child sheet.
+        let Outcome::SheetPinsAdded { pins: vin_pins } = apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::AddSheetPin {
+                symbol: sym_id,
+                name: "VIN".into(),
+                shape: PortShape::Input,
+                side: SheetSide::Left,
+                offset: Nm::from_mm_f64_rounded(12.7)?,
+            }),
+        )?
+        else {
+            return Err(Error::Invalid("expected SheetPinsAdded".into()));
+        };
+        let vin_pin_id = *vin_pins
+            .first()
+            .ok_or_else(|| Error::Invalid("expected VIN sheet pin id".into()))?;
+
+        // Place R2 and R3 on the child sheet.
         let Outcome::InstancePlaced { instance: r2, .. } = apply(
             &mut engine,
             Operation::Instance(InstanceCommand::Place(crate::instances::NewInstance {
@@ -8030,31 +8265,84 @@ mod tests {
         else {
             return Err(Error::Invalid("expected InstancePlaced".into()));
         };
+        let Outcome::InstancePlaced { instance: r3, .. } = apply(
+            &mut engine,
+            Operation::Instance(InstanceCommand::Place(crate::instances::NewInstance {
+                component: res_f.r1(),
+                designator: Some("R3".into()),
+                properties: Vec::new(),
+                representation: Some(res_f.symbol),
+                unit: None,
+                physical: None,
+                sheet: Some(child_sheet),
+                position: Some(pt([60.0, -20.0])),
+            })),
+        )?
+        else {
+            return Err(Error::Invalid("expected InstancePlaced".into()));
+        };
 
         let mut proj = engine.project().clone();
 
-        // Attach Hierarchical label "EN" to R2:1 on the child sheet.
+        // Child sheet:
+        // - R2:1 has Hierarchical(Input) "EN", R3:1 has Local "EN" (same net, distinct per-pin kinds).
+        // - R2:2 has Hierarchical(Input) "VIN" (supply-named port connected to parent +3V3 Power rail!).
         let r2_pin1 = Endpoint {
             instance: r2,
             terminal: TerminalId(1),
         };
-        let r2_pos = crate::schematic::pin_position(&proj, r2_pin1).unwrap_or([30.0, -20.0]);
+        let r3_pin1 = Endpoint {
+            instance: r3,
+            terminal: TerminalId(1),
+        };
+        let r2_pin2 = Endpoint {
+            instance: r2,
+            terminal: TerminalId(2),
+        };
+        let r2_p1_pos = crate::schematic::pin_position(&proj, r2_pin1).unwrap_or([25.0, -20.0]);
+        let r3_p1_pos = crate::schematic::pin_position(&proj, r3_pin1).unwrap_or([55.0, -20.0]);
+        let r2_p2_pos = crate::schematic::pin_position(&proj, r2_pin2).unwrap_or([35.0, -20.0]);
         labels::place(
             &mut proj,
             NewLabel {
                 sheet: child_sheet,
                 name: "EN".into(),
                 kind: LabelKind::Hierarchical {
-                    shape: PortShape::Bidirectional,
+                    shape: PortShape::Input,
                 },
-                position: sheet_point(r2_pos)?,
+                position: sheet_point(r2_p1_pos)?,
                 rotation: Rotation::R0,
                 attach: Some(WireTarget::Terminal(r2_pin1)),
             },
         )?;
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: child_sheet,
+                name: "EN".into(),
+                kind: LabelKind::Local,
+                position: sheet_point(r3_p1_pos)?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::Terminal(r3_pin1)),
+            },
+        )?;
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: child_sheet,
+                name: "VIN".into(),
+                kind: LabelKind::Hierarchical {
+                    shape: PortShape::Input,
+                },
+                position: sheet_point(r2_p2_pos)?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::Terminal(r2_pin2)),
+            },
+        )?;
 
-        // On the root sheet, connect SheetPin "EN" to Local label "EN" (protected)
-        // AND attach Local label "EN" to R1:1 (unprotected).
+        // Root sheet:
+        // - SheetPin "EN" has protected Local "EN", R1:1 has unprotected Local "EN".
+        // - SheetPin "VIN" has Power("+3V3"), R1:2 has Power("+3V3").
         labels::place(
             &mut proj,
             NewLabel {
@@ -8063,23 +8351,58 @@ mod tests {
                 kind: LabelKind::Local,
                 position: sheet_point([55.0, -25.08])?,
                 rotation: Rotation::R0,
-                attach: Some(WireTarget::SheetPin(SheetPinRef { sheet_pin: pin_id })),
+                attach: Some(WireTarget::SheetPin(SheetPinRef {
+                    sheet_pin: en_pin_id,
+                })),
             },
         )?;
         let r1_pin1 = Endpoint {
             instance: r1,
             terminal: TerminalId(1),
         };
-        let r1_pos = crate::schematic::pin_position(&proj, r1_pin1).unwrap_or([20.0, -20.0]);
+        let r1_pin2 = Endpoint {
+            instance: r1,
+            terminal: TerminalId(2),
+        };
+        let r1_p1_pos = crate::schematic::pin_position(&proj, r1_pin1).unwrap_or([15.0, -20.0]);
+        let r1_p2_pos = crate::schematic::pin_position(&proj, r1_pin2).unwrap_or([25.0, -20.0]);
         labels::place(
             &mut proj,
             NewLabel {
                 sheet: root_sheet,
                 name: "EN".into(),
                 kind: LabelKind::Local,
-                position: sheet_point(r1_pos)?,
+                position: sheet_point(r1_p1_pos)?,
                 rotation: Rotation::R0,
                 attach: Some(WireTarget::Terminal(r1_pin1)),
+            },
+        )?;
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: root_sheet,
+                name: "+3V3".into(),
+                kind: LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+                position: sheet_point([55.0, -32.7])?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::SheetPin(SheetPinRef {
+                    sheet_pin: vin_pin_id,
+                })),
+            },
+        )?;
+        labels::place(
+            &mut proj,
+            NewLabel {
+                sheet: root_sheet,
+                name: "+3V3".into(),
+                kind: LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+                position: sheet_point(r1_p2_pos)?,
+                rotation: Rotation::R0,
+                attach: Some(WireTarget::Terminal(r1_pin2)),
             },
         )?;
 
@@ -8090,33 +8413,543 @@ mod tests {
             before_sig
                 .connected_partition
                 .iter()
-                .any(|grp| grp.contains(&r1_pin1) && grp.contains(&r2_pin1)),
-            "precondition: R1:1 and R2:1 must share net EN across the sheet pin"
+                .any(|grp| grp.contains(&r1_pin1) && grp.contains(&r2_pin1) && grp.contains(&r3_pin1)),
+            "precondition: R1:1, R2:1, and R3:1 must share net EN across the sheet pin"
         );
-        let before_proj = proj.clone();
+        assert!(
+            before_sig
+                .connected_partition
+                .iter()
+                .any(|grp| grp.contains(&r1_pin2) && grp.contains(&r2_pin2)),
+            "precondition: R1:2 and R2:2 must share net +3V3/VIN across the sheet pin"
+        );
 
-        let err = auto_layout(
+        // 1. Auto-layout on root sheet must SUCCEED without promoting Local "EN" -> Global!
+        auto_layout(
             &mut proj,
             AutoLayoutParams {
                 sheet: Some(root_sheet),
                 ..AutoLayoutParams::default()
             },
-        )
-        .err()
-        .ok_or_else(|| {
-            Error::Invalid(
-                "auto_layout must refuse to commit when electrical connectivity changes".into(),
-            )
-        })?;
-        assert!(
-            matches!(err, Error::Invalid(ref msg) if msg.contains("electrical connectivity changed")),
-            "unexpected error: {err}"
+        )?;
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        let r1_en_kind = proj
+            .labels
+            .iter()
+            .find(|l| {
+                l.sheet == root_sheet
+                    && l.name == "EN"
+                    && labels::attached_pin(&proj, l) == Some(r1_pin1)
+            })
+            .map(|l| l.kind);
+        assert_eq!(
+            r1_en_kind,
+            Some(LabelKind::Local),
+            "root Local EN attached to R1:1 must remain Local when sheet pin is present"
+        );
+
+        // 2. Auto-layout on child sheet must SUCCEED and preserve Hierarchical "VIN"
+        //    (never overwritten with Power) AND per-pin Hierarchical vs Local on "EN"!
+        auto_layout(
+            &mut proj,
+            AutoLayoutParams {
+                sheet: Some(child_sheet),
+                ..AutoLayoutParams::default()
+            },
+        )?;
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+
+        let pin_kind = |p: &Project, sheet: SheetId, ep: Endpoint, name: &str| -> Option<LabelKind> {
+            p.labels
+                .iter()
+                .find(|l| {
+                    l.sheet == sheet
+                        && l.name.eq_ignore_ascii_case(name)
+                        && (labels::attached_pin(p, l) == Some(ep)
+                            || p.wires_at(WireEnd::label(l.id)).any(|w| {
+                                let other = if w.from == WireEnd::label(l.id) {
+                                    w.to
+                                } else {
+                                    w.from
+                                };
+                                other == WireEnd::Terminal(ep)
+                            }))
+                })
+                .map(|l| l.kind)
+        };
+        assert_eq!(
+            pin_kind(&proj, child_sheet, r2_pin2, "VIN"),
+            Some(LabelKind::Hierarchical {
+                shape: PortShape::Input
+            }),
+            "Hierarchical port VIN must never be overwritten with LabelKind::Power"
         );
         assert_eq!(
-            proj, before_proj,
-            "refused auto_layout must restore the schematic unchanged"
+            pin_kind(&proj, child_sheet, r2_pin1, "EN"),
+            Some(LabelKind::Hierarchical {
+                shape: PortShape::Input
+            }),
+            "R2:1 must preserve its Hierarchical(Input) label on EN"
         );
+        assert_eq!(
+            pin_kind(&proj, child_sheet, r3_pin1, "EN"),
+            Some(LabelKind::Local),
+            "R3:1 must preserve its Local label on EN"
+        );
+
+        // 3. Verify surgically_demote_nets ALSO preserves per-pin Hierarchical vs Local kinds.
+        let child_insts: BTreeSet<Id> = proj
+            .occurrences
+            .iter()
+            .filter(|o| o.sheet == child_sheet)
+            .map(|o| o.instance)
+            .collect();
+        let child_nets = snapshot_nets(&proj, child_sheet, &child_insts);
+        let child_prot = collect_protected_objects(&proj, child_sheet);
+        let (_, pin_pos, pin_out) = channel_route::build_routing_context(&proj, child_sheet);
+        let en_net_id = child_nets
+            .iter()
+            .find(|n| n.label_name.eq_ignore_ascii_case("EN"))
+            .map(|n| n.id)
+            .ok_or_else(|| Error::Invalid("expected EN net on child sheet".into()))?;
+        let offending: BTreeSet<Id> = [en_net_id].into_iter().collect();
+        channel_route::surgically_demote_nets(
+            &mut proj,
+            child_sheet,
+            &offending,
+            &child_nets,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &child_prot.wires,
+            &child_prot.junctions,
+            &child_prot.labels,
+            &pin_pos,
+            &pin_out,
+        )?;
+        wiring::tidy(&mut proj)?;
+        nets::reconcile(&mut proj)?;
         assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        assert_eq!(
+            pin_kind(&proj, child_sheet, r2_pin1, "EN"),
+            Some(LabelKind::Hierarchical {
+                shape: PortShape::Input
+            }),
+            "surgically_demote_nets must preserve Hierarchical(Input) on R2:1"
+        );
+        assert_eq!(
+            pin_kind(&proj, child_sheet, r3_pin1, "EN"),
+            Some(LabelKind::Local),
+            "surgically_demote_nets must preserve Local on R3:1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_layout_preserves_reused_sheet_channel_isolation() -> Result<()> {
+        let mut engine = Engine::default();
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let r_a = place_at(&mut engine, &res_f, "R1", [15.0, -20.0])?;
+        let r_b = place_at(&mut engine, &res_f, "R2", [15.0, -55.0])?;
+        let root_sheet = engine.project().sheets.first();
+
+        // Create a shared child sheet instantiated by TWO SheetSymbols (ChA and ChB).
+        let Outcome::SheetSymbolPlaced {
+            symbol: sym_a,
+            child: child_sheet,
+        } = apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::PlaceSheetSymbol {
+                sheet: Some(root_sheet),
+                child: None,
+                name: Some("Channel".into()),
+                position: sheet_point([60.0, -15.0])?,
+                size: sheet_point([30.48, 25.4])?,
+            }),
+        )?
+        else {
+            return Err(Error::Invalid("expected SheetSymbolPlaced for ChA".into()));
+        };
+        let Outcome::SheetSymbolPlaced { symbol: sym_b, .. } = apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::PlaceSheetSymbol {
+                sheet: Some(root_sheet),
+                child: Some(child_sheet),
+                name: Some("ChB".into()),
+                position: sheet_point([60.0, -50.0])?,
+                size: sheet_point([30.48, 25.4])?,
+            }),
+        )?
+        else {
+            return Err(Error::Invalid("expected SheetSymbolPlaced for ChB".into()));
+        };
+
+        let mut add_pin = |sym: Id, name: &str, shape: PortShape, side: SheetSide, off_mm: f64| -> Result<Id> {
+            let Outcome::SheetPinsAdded { pins } = apply(
+                &mut engine,
+                Operation::Schematic(SchematicCommand::AddSheetPin {
+                    symbol: sym,
+                    name: name.into(),
+                    shape,
+                    side,
+                    offset: Nm::from_mm_f64_rounded(off_mm)?,
+                }),
+            )?
+            else {
+                return Err(Error::Invalid("expected SheetPinsAdded".into()));
+            };
+            pins.first()
+                .copied()
+                .ok_or_else(|| Error::Invalid("expected pin id".into()))
+        };
+        let pin_a_vin = add_pin(sym_a, "VIN", PortShape::Input, SheetSide::Left, 5.08)?;
+        let pin_a_out = add_pin(sym_a, "OUT", PortShape::Output, SheetSide::Right, 5.08)?;
+        let pin_b_vin = add_pin(sym_b, "VIN", PortShape::Input, SheetSide::Left, 5.08)?;
+        let pin_b_out = add_pin(sym_b, "OUT", PortShape::Output, SheetSide::Right, 5.08)?;
+
+        // Place two resistors inside the reused child definition sheet.
+        // Use `designator: None` so expanded channels receive fresh unique designators.
+        let Outcome::InstancePlaced { instance: r_c1, .. } = apply(
+            &mut engine,
+            Operation::Instance(InstanceCommand::Place(crate::instances::NewInstance {
+                component: res_f.r1(),
+                designator: None,
+                properties: Vec::new(),
+                representation: Some(res_f.symbol),
+                unit: None,
+                physical: None,
+                sheet: Some(child_sheet),
+                position: Some(pt([30.0, -25.0])),
+            })),
+        )?
+        else {
+            return Err(Error::Invalid("expected InstancePlaced for R_c1".into()));
+        };
+        let Outcome::InstancePlaced { instance: r_c2, .. } = apply(
+            &mut engine,
+            Operation::Instance(InstanceCommand::Place(crate::instances::NewInstance {
+                component: res_f.r1(),
+                designator: None,
+                properties: Vec::new(),
+                representation: Some(res_f.symbol),
+                unit: None,
+                physical: None,
+                sheet: Some(child_sheet),
+                position: Some(pt([60.0, -25.0])),
+            })),
+        )?
+        else {
+            return Err(Error::Invalid("expected InstancePlaced for R_c2".into()));
+        };
+
+        let mut proj = engine.project().clone();
+        assert_eq!(
+            proj.sheets
+                .uses
+                .iter()
+                .filter(|u| u.definition == child_sheet)
+                .count(),
+            2,
+            "precondition: child_sheet must be reused across 2 channels"
+        );
+
+        // Inside reused child sheet:
+        // - R_c1:1 = Hierarchical(Input) "VIN"
+        // - R_c1:2 <-> R_c2:1 = Local "VCC_INT" (supply-named Local MUST stay Local so channels never short!)
+        // - R_c2:2 = Hierarchical(Output) "OUT"
+        let c1_p1 = Endpoint {
+            instance: r_c1,
+            terminal: TerminalId(1),
+        };
+        let c1_p2 = Endpoint {
+            instance: r_c1,
+            terminal: TerminalId(2),
+        };
+        let c2_p1 = Endpoint {
+            instance: r_c2,
+            terminal: TerminalId(1),
+        };
+        let c2_p2 = Endpoint {
+            instance: r_c2,
+            terminal: TerminalId(2),
+        };
+        for (ep, name, kind) in [
+            (
+                c1_p1,
+                "VIN",
+                LabelKind::Hierarchical {
+                    shape: PortShape::Input,
+                },
+            ),
+            (c1_p2, "VCC_INT", LabelKind::Local),
+            (c2_p1, "VCC_INT", LabelKind::Local),
+            (
+                c2_p2,
+                "OUT",
+                LabelKind::Hierarchical {
+                    shape: PortShape::Output,
+                },
+            ),
+        ] {
+            let pos = crate::schematic::pin_position(&proj, ep).unwrap_or([30.0, -25.0]);
+            labels::place(
+                &mut proj,
+                NewLabel {
+                    sheet: child_sheet,
+                    name: name.into(),
+                    kind,
+                    position: sheet_point(pos)?,
+                    rotation: Rotation::R0,
+                    attach: Some(WireTarget::Terminal(ep)),
+                },
+            )?;
+        }
+
+        // Root sheet: feed ChA with +3V3 and ChB with +5V, and connect OUT_A / OUT_B separately.
+        for (pin_id, name, kind, pos) in [
+            (
+                pin_a_vin,
+                "+3V3",
+                LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+                [55.0, -20.08],
+            ),
+            (pin_a_out, "OUT_A", LabelKind::Local, [95.0, -20.08]),
+            (
+                pin_b_vin,
+                "+5V",
+                LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+                [55.0, -55.08],
+            ),
+            (pin_b_out, "OUT_B", LabelKind::Local, [95.0, -55.08]),
+        ] {
+            labels::place(
+                &mut proj,
+                NewLabel {
+                    sheet: root_sheet,
+                    name: name.into(),
+                    kind,
+                    position: sheet_point(pos)?,
+                    rotation: Rotation::R0,
+                    attach: Some(WireTarget::SheetPin(SheetPinRef { sheet_pin: pin_id })),
+                },
+            )?;
+        }
+        for (ep, name, kind) in [
+            (
+                Endpoint {
+                    instance: r_a,
+                    terminal: TerminalId(1),
+                },
+                "OUT_A",
+                LabelKind::Local,
+            ),
+            (
+                Endpoint {
+                    instance: r_a,
+                    terminal: TerminalId(2),
+                },
+                "+3V3",
+                LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+            ),
+            (
+                Endpoint {
+                    instance: r_b,
+                    terminal: TerminalId(1),
+                },
+                "OUT_B",
+                LabelKind::Local,
+            ),
+            (
+                Endpoint {
+                    instance: r_b,
+                    terminal: TerminalId(2),
+                },
+                "+5V",
+                LabelKind::Power {
+                    style: PowerStyle::Bar,
+                },
+            ),
+        ] {
+            let pos = crate::schematic::pin_position(&proj, ep).unwrap_or([15.0, -20.0]);
+            labels::place(
+                &mut proj,
+                NewLabel {
+                    sheet: root_sheet,
+                    name: name.into(),
+                    kind,
+                    position: sheet_point(pos)?,
+                    rotation: Rotation::R0,
+                    attach: Some(WireTarget::Terminal(ep)),
+                },
+            )?;
+        }
+
+        wiring::tidy(&mut proj)?;
+        nets::reconcile(&mut proj)?;
+        let before_sig = ElectricalSignature::capture(&proj);
+        // Sanity check: ChA (+3V3) and ChB (+5V) must NOT be shorted before layout.
+        let r_a_pwr = Endpoint {
+            instance: r_a,
+            terminal: TerminalId(2),
+        };
+        let r_b_pwr = Endpoint {
+            instance: r_b,
+            terminal: TerminalId(2),
+        };
+        assert!(
+            !before_sig
+                .connected_partition
+                .iter()
+                .any(|grp| grp.contains(&r_a_pwr) && grp.contains(&r_b_pwr)),
+            "precondition: ChA +3V3 and ChB +5V must be distinct nets"
+        );
+
+        // Run auto_layout on the reused child sheet AND on the root sheet.
+        auto_layout(
+            &mut proj,
+            AutoLayoutParams {
+                sheet: Some(child_sheet),
+                ..AutoLayoutParams::default()
+            },
+        )?;
+        assert_eq!(
+            ElectricalSignature::capture(&proj),
+            before_sig,
+            "auto_layout on reused child sheet must preserve channel isolation and electrical equivalence"
+        );
+        // No label on child_sheet should have been promoted to Global or Power,
+        // and both Hierarchical ports (VIN, OUT) must remain intact!
+        assert!(
+            proj.labels
+                .iter()
+                .filter(|l| l.sheet == child_sheet)
+                .all(|l| !l.kind.is_global()),
+            "reused child sheet labels must remain Hierarchical or Local (never Global/Power)"
+        );
+        assert!(
+            proj.labels.iter().any(|l| {
+                l.sheet == child_sheet
+                    && l.name == "VIN"
+                    && matches!(l.kind, LabelKind::Hierarchical { .. })
+            }),
+            "reused child sheet must retain Hierarchical port VIN"
+        );
+        assert!(
+            proj.labels.iter().any(|l| {
+                l.sheet == child_sheet
+                    && l.name == "OUT"
+                    && matches!(l.kind, LabelKind::Hierarchical { .. })
+            }),
+            "reused child sheet must retain Hierarchical port OUT"
+        );
+
+        auto_layout(
+            &mut proj,
+            AutoLayoutParams {
+                sheet: Some(root_sheet),
+                ..AutoLayoutParams::default()
+            },
+        )?;
+        assert_eq!(
+            ElectricalSignature::capture(&proj),
+            before_sig,
+            "auto_layout on root sheet with reused child symbols must preserve electrical equivalence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_layout_preserves_bus_schematic_connectivity() -> Result<()> {
+        let mut engine = Engine::default();
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let r1 = place_at(&mut engine, &res_f, "R1", [15.0, -25.0])?;
+        let r2 = place_at(&mut engine, &res_f, "R2", [75.0, -25.0])?;
+        let root_sheet = engine.project().sheets.first();
+
+        // Add a vector bus DATA[0..1] and connect R1/R2 pins via ConnectBusMember.
+        apply(
+            &mut engine,
+            Operation::Schematic(SchematicCommand::AddBus {
+                sheet: Some(root_sheet),
+                points: vec![sheet_point([45.0, -15.0])?, sheet_point([45.0, -45.0])?],
+                label: Some("DATA[0..1]".into()),
+                kind: crate::model::BusKind::Vector {
+                    base: "DATA".into(),
+                    start: 0,
+                    end: 1,
+                },
+            }),
+        )?;
+        let bus_id = engine
+            .project()
+            .buses
+            .last()
+            .ok_or_else(|| Error::Invalid("expected bus".into()))?
+            .id;
+
+        for (idx, term) in [(0usize, 1u32), (1usize, 2u32)] {
+            apply(
+                &mut engine,
+                Operation::Schematic(SchematicCommand::ConnectBusMember {
+                    bus: bus_id,
+                    member: format!("DATA[{idx}]"),
+                    pins: vec![
+                        Endpoint {
+                            instance: r1,
+                            terminal: TerminalId(term),
+                        },
+                        Endpoint {
+                            instance: r2,
+                            terminal: TerminalId(term),
+                        },
+                    ],
+                    stub: None,
+                }),
+            )?;
+        }
+
+        let mut proj = engine.project().clone();
+        wiring::tidy(&mut proj)?;
+        nets::reconcile(&mut proj)?;
+        let before_sig = ElectricalSignature::capture(&proj);
+        let before_entries = proj.bus_entries.len();
+        assert!(before_entries >= 2, "precondition: bus entries created");
+        assert!(
+            before_sig.connected_partition.iter().any(|grp| {
+                grp.contains(&Endpoint {
+                    instance: r1,
+                    terminal: TerminalId(1),
+                }) && grp.contains(&Endpoint {
+                    instance: r2,
+                    terminal: TerminalId(1),
+                })
+            }),
+            "precondition: R1:1 and R2:1 must connect through DATA[0] on the bus"
+        );
+
+        auto_layout(
+            &mut proj,
+            AutoLayoutParams {
+                sheet: Some(root_sheet),
+                ..AutoLayoutParams::default()
+            },
+        )?;
+        assert_eq!(
+            ElectricalSignature::capture(&proj),
+            before_sig,
+            "auto_layout on bus schematic must preserve full electrical connectivity"
+        );
+        assert_eq!(
+            proj.bus_entries.len(),
+            before_entries,
+            "bus entries must remain intact after auto_layout"
+        );
         Ok(())
     }
 }

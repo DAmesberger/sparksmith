@@ -1601,16 +1601,17 @@ impl PcbEditor {
     }
 
     /// Poll any in-flight background L5 3-option sampling job and discard
-    /// stale results if the document revision has advanced.
-    fn poll_l5_options(&mut self, ctx: &egui::Context, revision: u64) {
+    /// stale results only when a real document edit advanced content revision
+    /// (background fill stores must not discard finished placement options; `PE-1`).
+    fn poll_l5_options(&mut self, ctx: &egui::Context, engine: &Engine) {
         if let Some((rev, _)) = &self.floorplan.l5_options
-            && *rev != revision
+            && !engine.still_at(*rev)
         {
             self.floorplan.l5_options = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((rev, rx)) = self.floorplan.l5_worker.take() {
-            if rev != revision {
+            if !engine.still_at(rev) {
                 return;
             }
             match rx.try_recv() {
@@ -1623,7 +1624,7 @@ impl PcbEditor {
                             Vec::new(),
                         );
                     } else {
-                        self.floorplan.l5_options = Some((revision, res));
+                        self.floorplan.l5_options = Some((engine.revision(), res));
                     }
                 }
                 Ok(Err(err)) => {
@@ -1666,7 +1667,7 @@ impl PcbEditor {
     fn plan_card_body(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         let project = engine.project();
         let revision = engine.revision();
-        self.poll_l5_options(ui.ctx(), revision);
+        self.poll_l5_options(ui.ctx(), engine);
         let mut op: Option<Operation> = None;
 
         // 1. Header & Mode Controls + Quick Actions + Manual Authoring
@@ -1933,7 +1934,7 @@ impl PcbEditor {
         });
 
         // 1b. L5 3-Option Placement Picker cards (Option A / Option B / Option C)
-        if let Some(l5_op) = self.render_l5_options_section(ui, revision) {
+        if let Some(l5_op) = self.render_l5_options_section(ui, engine) {
             op = Some(l5_op);
         }
 
@@ -2693,9 +2694,9 @@ impl PcbEditor {
 
     /// Render the compact L5 Top-3 placement option picker cards (`Option A / B / C`)
     /// with wirelength, crossings, overlap/legality metrics, and 1-click Apply.
-    fn render_l5_options_section(&mut self, ui: &mut Ui, revision: u64) -> Option<Operation> {
+    fn render_l5_options_section(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         let result = match &self.floorplan.l5_options {
-            Some((rev, res)) if *rev == revision && !res.options.is_empty() => res.clone(),
+            Some((rev, res)) if engine.still_at(*rev) && !res.options.is_empty() => res.clone(),
             _ => return None,
         };
         let mut op: Option<Operation> = None;
@@ -3309,6 +3310,52 @@ mod tests {
         assert_eq!(parse_explicit_voltage_mv("1800 mV")?, Some(1800));
         assert!(parse_explicit_voltage_mv("VBUS_12V").is_err());
         assert!(parse_explicit_voltage_mv("abc").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn l5_placement_options_survive_background_fill_store()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let showcase = Engine::showcase()?;
+        let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
+        let opened = sparksmith_core::format::decode_tree(
+            &tree,
+            sparksmith_core::format::LoadMode::Full,
+        )?;
+        let mut engine = Engine::from_file(opened)?;
+        let base_rev = engine.revision();
+
+        let mut editor = PcbEditor::default();
+        let count = editor
+            .compare_placement_options_now(engine.project(), base_rev)
+            .map_err(|e| format!("sample placements: {e}"))?;
+        assert!(count > 0);
+
+        // Background fill store bumps revision() while keeping still_at(base_rev) == true.
+        assert!(engine.refill_stale()? > 0);
+        assert!(engine.revision() > base_rev);
+        assert!(engine.still_at(base_rev));
+
+        let ctx = egui::Context::default();
+        editor.poll_l5_options(&ctx, &engine);
+        assert!(
+            editor.floorplan.l5_options.is_some(),
+            "cached L5 placement options must survive background fill store (PE-1)"
+        );
+
+        // A real document edit invalidates still_at(base_rev) and clears stale options.
+        engine.apply(
+            engine.revision(),
+            Operation::Schematic(sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "Edited After Sample".into(),
+            }),
+        )?;
+        assert!(!engine.still_at(base_rev));
+        editor.poll_l5_options(&ctx, &engine);
+        assert!(
+            editor.floorplan.l5_options.is_none(),
+            "real document edit must clear stale L5 placement options"
+        );
         Ok(())
     }
 }

@@ -19,6 +19,16 @@ use sparksmith_core::{Engine, Project};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BenchSnapshotHost;
 
+impl BenchSnapshotHost {
+    /// Render a `view.render_snapshot` request offscreen for `project`.
+    pub fn render_headless_snapshot(
+        project: &Project,
+        params: &SnapshotParams,
+    ) -> std::result::Result<SnapshotReply, Box<FrontError>> {
+        view::render_headless_snapshot(project, params)
+    }
+}
+
 impl WindowHost for BenchSnapshotHost {
     fn has_window(&self) -> bool {
         false
@@ -60,16 +70,17 @@ impl WindowHost for BenchSnapshotHost {
         params: &SnapshotParams,
     ) -> std::result::Result<SnapshotReply, Box<FrontError>> {
         let _scope = engine.enter_context();
-        render_headless_snapshot(engine.project(), params)
+        Self::render_headless_snapshot(engine.project(), params)
     }
 }
 
 /// Render a `view.render_snapshot` request offscreen for `project`.
+#[allow(dead_code)]
 pub fn render_headless_snapshot(
     project: &Project,
     params: &SnapshotParams,
 ) -> std::result::Result<SnapshotReply, Box<FrontError>> {
-    view::render_headless_snapshot(project, params)
+    BenchSnapshotHost::render_headless_snapshot(project, params)
 }
 
 #[cfg(test)]

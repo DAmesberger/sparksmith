@@ -13,6 +13,7 @@ pub(crate) mod capture;
 mod chrome;
 mod command_dispatch;
 mod command_palette;
+pub(crate) mod e2ee_rotation;
 pub(crate) mod firmware_export;
 mod generator_wait;
 pub(crate) mod help_sheet;
@@ -919,17 +920,11 @@ impl App {
                                 region: Some(region),
                             },
                         );
-                        if self.project_sync.coop.is_editing_live() {
-                            let _ = self.coop_apply_local_op(set_region);
-                        } else {
-                            let rev = self.engine.revision();
-                            if self
-                                .engine
-                                .apply_hosted(rev, set_region, evaluators)
-                                .is_ok()
-                            {
-                                let _ = self.engine.join_last_step(rev);
-                            }
+                        let rev = self.engine.revision();
+                        if self.commit_engine_op(set_region).is_ok()
+                            && !self.is_coop_room_active()
+                        {
+                            let _ = self.engine.join_last_step(rev);
                         }
                     }
                     self.pcb.select_block(*block);
@@ -967,13 +962,9 @@ impl App {
                     self.say(crate::kit::severity::Level::Ok, msg);
                 }
                 if let Some(follow) = self.schematic.take_pending_follow_op() {
-                    if self.project_sync.coop.is_editing_live() {
-                        let _ = self.coop_apply_local_op(follow);
-                    } else {
-                        let rev = self.engine.revision();
-                        if self.engine.apply_hosted(rev, follow, evaluators).is_ok() {
-                            let _ = self.engine.join_last_step(rev);
-                        }
+                    let rev = self.engine.revision();
+                    if self.commit_engine_op(follow).is_ok() && !self.is_coop_room_active() {
+                        let _ = self.engine.join_last_step(rev);
                     }
                 }
                 if let sparksmith_core::Outcome::PartsKept { parts } = &outcome {
@@ -1229,6 +1220,95 @@ impl App {
         }
     }
 
+    /// Single Co-op-aware commit facade for applying one [`Operation`] to the
+    /// active document (`SHELL-01` / `APP-P0-1-a` / `SYNC-06`).
+    ///
+    /// Routes through [`Self::coop_apply_local_op`] whenever a Co-op Room handle
+    /// is attached (refusing read-only/paused rooms cleanly) and otherwise
+    /// applies directly to `self.engine` with the host evaluators, observing
+    /// workspace changes and propagating shared library updates when needed.
+    pub(super) fn commit_engine_op(
+        &mut self,
+        operation: Operation,
+    ) -> Result<sparksmith_core::Outcome, String> {
+        let propagates_shared = operation.area() == sparksmith_core::Area::Component
+            || matches!(
+                operation,
+                Operation::Schematic(
+                    sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
+                )
+            );
+        let outcome = if self.is_coop_room_active() {
+            if !self.project_sync.coop.is_editing_live() {
+                return Err("Co-op Room is read-only or paused; edit was not applied.".into());
+            }
+            self.coop_apply_local_op(operation)
+                .map_err(|err| format!("Co-op edit refused: {err}"))?
+        } else {
+            let evaluators = sparksmith_core::Evaluators {
+                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            };
+            let rev = self.engine.revision();
+            self.engine
+                .apply_hosted(rev, operation, evaluators)
+                .map_err(|err| crate::refusal::shown_error(&err))?
+        };
+        self.project_workspace.observe_active(&self.engine);
+        if propagates_shared {
+            self.project_workspace
+                .propagate_shared_library(&self.engine);
+        }
+        Ok(outcome)
+    }
+
+    /// Single Co-op-aware atomic commit facade for applying a batch of
+    /// [`Operation`]s (`SHELL-01` / `APP-P0-1-a` / `AUI-7`).
+    ///
+    /// In a Co-op Room, routes through [`Self::coop_apply_automated_ops`] (which
+    /// atomically validates the entire batch on a forked engine before
+    /// broadcasting any operation). Outside a Co-op Room, applies the batch in
+    /// one atomic undo step via `Engine::apply_all_hosted`.
+    pub(super) fn commit_engine_ops(
+        &mut self,
+        operations: Vec<Operation>,
+    ) -> Result<Vec<sparksmith_core::Outcome>, String> {
+        if operations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let propagates_shared = operations.iter().any(|op| {
+            op.area() == sparksmith_core::Area::Component
+                || matches!(
+                    op,
+                    Operation::Schematic(
+                        sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
+                    )
+                )
+        });
+        let outcomes = if self.is_coop_room_active() {
+            if !self.project_sync.coop.is_editing_live() {
+                return Err("Co-op Room is read-only or paused; edit was not applied.".into());
+            }
+            self.coop_apply_automated_ops(operations)
+                .map_err(|err| format!("Co-op edit refused: {err}"))?
+        } else {
+            let evaluators = sparksmith_core::Evaluators {
+                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            };
+            let rev = self.engine.revision();
+            self.engine
+                .apply_all_hosted(rev, operations, evaluators)
+                .map_err(|err| crate::refusal::shown_error(&err))?
+        };
+        self.project_workspace.observe_active(&self.engine);
+        if propagates_shared {
+            self.project_workspace
+                .propagate_shared_library(&self.engine);
+        }
+        Ok(outcomes)
+    }
+
     /// Launch any manual Toolbar/Floorplan SparkRoute request off the UI thread
     /// and poll the background autoroute worker for completion.
     fn poll_autoroute(&mut self, ctx: &egui::Context) {
@@ -1238,10 +1318,18 @@ impl App {
         let Some(done) = self.autoroute.poll() else {
             return;
         };
+        self.handle_finished_autoroute(ctx, done);
+    }
+
+    fn handle_finished_autoroute(
+        &mut self,
+        ctx: &egui::Context,
+        done: crate::autoroute_worker::FinishedAutoroute,
+    ) {
         match done.origin {
             crate::autoroute_worker::AutorouteOrigin::Manual => {
                 if self.engine.opening() != done.opening
-                    || self.engine.revision() != done.base_revision
+                    || !self.engine.still_at(done.base_revision)
                 {
                     self.say(
                         Level::Info,
@@ -1284,28 +1372,8 @@ impl App {
                         if ops.is_empty() {
                             self.say(Level::Info, "No open connections needed routing");
                         } else {
-                            let evaluators = sparksmith_core::Evaluators {
-                                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-                                board: crate::pcb_editor::board_shape::host_evaluator(),
-                            };
-                            let applied_result: Result<(), String> = if self.is_coop_room_active() {
-                                if !self.project_sync.coop.is_editing_live() {
-                                    Err("Co-op Room is read-only or paused; autoroute result was not applied.".into())
-                                } else {
-                                    self.coop_apply_automated_ops(ops)
-                                        .map(|_| ())
-                                        .map_err(|err| format!("Co-op edit refused: {err}"))
-                                }
-                            } else {
-                                let rev = self.engine.revision();
-                                self.engine
-                                    .apply_all_hosted(rev, ops, evaluators)
-                                    .map(|_| ())
-                                    .map_err(|err| crate::refusal::shown_error(&err))
-                            };
-                            match applied_result {
-                                Ok(()) => {
-                                    self.project_workspace.observe_active(&self.engine);
+                            match self.commit_engine_ops(ops) {
+                                Ok(_) => {
                                     let r = &plan.report;
                                     let swap_note = if r.pin_swaps_applied.is_empty() {
                                         String::new()
@@ -1365,11 +1433,20 @@ impl App {
                     turn.metrics.record_autoroute_ms(done.elapsed_ms);
                 }
                 match done.outcome {
-                    Ok(plan) if self.engine.revision() == done.base_revision => {
+                    Ok(plan) if self.engine.still_at(done.base_revision) => {
+                        let current_rev = self.engine.revision();
+                        let mut request = *request;
+                        if current_rev != done.base_revision {
+                            update_staged_autoroute_revision(
+                                &mut request.input,
+                                done.base_revision,
+                                current_rev,
+                            );
+                        }
                         self.assistant
                             .session
-                            .stage_autoroute_plan(done.base_revision, plan);
-                        self.run_chat_call(ctx, *request, allowed);
+                            .stage_autoroute_plan(current_rev, plan);
+                        self.run_chat_call(ctx, request, allowed);
                     }
                     Ok(_) => {
                         // Document changed while routing: replay normally so stale error reports cleanly.
@@ -1422,7 +1499,7 @@ impl App {
     /// Launch any pending off-thread `Fanout` or `Tune pairs` request and apply
     /// completed results in 1 atomic undo step.
     fn poll_routing_tools(&mut self, ctx: &egui::Context) {
-        use crate::autoroute_worker::{RoutingToolKind, RoutingToolOutcome};
+        use crate::autoroute_worker::RoutingToolKind;
         if let Some(req) = self.pcb.take_pending_fanout() {
             if let Err(err) = self.engine.project().rules.require() {
                 self.say(Level::Warning, crate::refusal::shown_error(&err));
@@ -1467,17 +1544,21 @@ impl App {
         let Some(done) = self.routing_tools.poll() else {
             return;
         };
-        if self.engine.opening() != done.opening || self.engine.revision() != done.base_revision {
+        self.handle_finished_routing_tool(done);
+    }
+
+    fn handle_finished_routing_tool(
+        &mut self,
+        done: crate::autoroute_worker::FinishedRoutingTool,
+    ) {
+        use crate::autoroute_worker::RoutingToolOutcome;
+        if self.engine.opening() != done.opening || !self.engine.still_at(done.base_revision) {
             self.say(
                 Level::Info,
                 "Board changed while routing tool ran; result discarded",
             );
             return;
         }
-        let evaluators = sparksmith_core::Evaluators {
-            footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-            board: crate::pcb_editor::board_shape::host_evaluator(),
-        };
         match done.outcome {
             RoutingToolOutcome::Fanout(Ok(plan)) => {
                 let has_edits = !plan.edits.add.is_empty()
@@ -1492,27 +1573,8 @@ impl App {
                 let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
                     edits: plan.edits,
                 });
-                let applied: Result<(), String> = if self.is_coop_room_active() {
-                    if !self.project_sync.coop.is_editing_live() {
-                        Err(
-                            "Co-op Room is read-only or paused; fanout result was not applied."
-                                .into(),
-                        )
-                    } else {
-                        self.coop_apply_automated_ops(vec![op])
-                            .map(|_| ())
-                            .map_err(|err| format!("Co-op edit refused: {err}"))
-                    }
-                } else {
-                    let rev = self.engine.revision();
-                    self.engine
-                        .apply_all_hosted(rev, vec![op], evaluators)
-                        .map(|_| ())
-                        .map_err(|err| crate::refusal::shown_error(&err))
-                };
-                match applied {
-                    Ok(()) => {
-                        self.project_workspace.observe_active(&self.engine);
+                match self.commit_engine_ops(vec![op]) {
+                    Ok(_) => {
                         let r = &plan.report;
                         self.say_with(
                             Level::Ok,
@@ -1547,27 +1609,8 @@ impl App {
                 let op = Operation::Layout(sparksmith_core::layout::LayoutCommand::ApplyRoute {
                     edits: plan.edits,
                 });
-                let applied: Result<(), String> = if self.is_coop_room_active() {
-                    if !self.project_sync.coop.is_editing_live() {
-                        Err(
-                            "Co-op Room is read-only or paused; pair tuning result was not applied."
-                                .into(),
-                        )
-                    } else {
-                        self.coop_apply_automated_ops(vec![op])
-                            .map(|_| ())
-                            .map_err(|err| format!("Co-op edit refused: {err}"))
-                    }
-                } else {
-                    let rev = self.engine.revision();
-                    self.engine
-                        .apply_all_hosted(rev, vec![op], evaluators)
-                        .map(|_| ())
-                        .map_err(|err| crate::refusal::shown_error(&err))
-                };
-                match applied {
-                    Ok(()) => {
-                        self.project_workspace.observe_active(&self.engine);
+                match self.commit_engine_ops(vec![op]) {
+                    Ok(_) => {
                         let r = &plan.report;
                         self.say_with(
                             Level::Ok,
@@ -2361,17 +2404,18 @@ impl App {
             return;
         }
         self.project_workspace = workspace::ProjectWorkspace::single_from_engine(&self.engine);
-        let project_key = path.as_ref().map(|p| p.display().to_string());
         if for_run {
             // A run's new project, made after the person's answer: the run
             // carries on in it, so the conversation is kept.
             self.editors_replaced();
         } else {
-            self.document_replaced_for(project_key.as_deref());
+            self.document_replaced_for(path.as_deref());
         }
         match self.files.adopt(&self.engine, path, identity, recovered) {
             Ok(()) if for_run => {
-                self.sync_assistant_project_path();
+                let project_id = self.engine.project().production.project_id.clone();
+                self.assistant
+                    .document_assistant_opened_for(project_id.as_deref(), self.files.path());
                 self.say(Level::Info, "AI assistant opened a new project");
             }
             Ok(()) if recovered => {
@@ -2421,15 +2465,16 @@ impl App {
         }
         self.engine = active_engine;
         self.project_workspace = ws;
-        let project_key = path.as_ref().map(|p| p.display().to_string());
         if for_run {
             self.editors_replaced();
         } else {
-            self.document_replaced_for(project_key.as_deref());
+            self.document_replaced_for(path.as_deref());
         }
         match self.files.adopt(&self.engine, path, identity, recovered) {
             Ok(()) if for_run => {
-                self.sync_assistant_project_path();
+                let project_id = self.engine.project().production.project_id.clone();
+                self.assistant
+                    .document_assistant_opened_for(project_id.as_deref(), self.files.path());
                 self.say(Level::Info, "AI assistant opened a new project");
             }
             Ok(()) if recovered => {
@@ -2671,17 +2716,19 @@ impl App {
     /// What every new document resets: the editors' state of the old one,
     /// the last import's report and the conversation.
     fn document_replaced(&mut self) {
-        let project_key = self.files.path().map(|p| p.display().to_string());
-        self.document_replaced_for(project_key.as_deref());
+        let path = self.files.path().map(std::path::Path::to_path_buf);
+        self.document_replaced_for(path.as_deref());
     }
 
-    fn document_replaced_for(&mut self, project_key: Option<&str>) {
-        // Project-scoped multi-thread chat: archives the outgoing project's
-        // threads untouched and restores any archived/persisted threads for the
-        // newly opened project (or starts a fresh Main Design thread). Passing
-        // `None` for untitled documents allocates a fresh unique UUIDv4 key so
-        // unrelated untitled documents never collide across launches.
-        self.assistant.document_opened_for(project_key);
+    fn document_replaced_for(&mut self, path: Option<&std::path::Path>) {
+        // Project-scoped multi-thread chat (`APP-01-b`): archives the outgoing
+        // project's threads untouched and restores any archived/persisted
+        // threads keyed by stable `project_id` (falling back to `path`, with
+        // one-time legacy path migration, or a fresh unique UUIDv4 untitled key
+        // when both are absent).
+        let project_id = self.engine.project().production.project_id.clone();
+        self.assistant
+            .document_opened_for_project(project_id.as_deref(), path);
         self.assistant.session.set_online(
             self.sources
                 .online()
@@ -2697,10 +2744,10 @@ impl App {
     /// Migrate the assistant's thread workspace key when the active document
     /// acquires or changes its saved path (`FirstSave`, `Save As`, or assistant save).
     fn sync_assistant_project_path(&mut self) {
-        if let Some(path) = self.files.path() {
-            let key = path.display().to_string();
-            self.assistant.document_saved_to(&key);
-        }
+        let project_id = self.engine.project().production.project_id.clone();
+        let path = self.files.path().map(std::path::Path::to_path_buf);
+        self.assistant
+            .document_saved_for_project(project_id.as_deref(), path.as_deref());
     }
 
     /// [`Self::document_replaced`] but the conversation: the assistant
@@ -3085,38 +3132,98 @@ impl App {
         if changes.is_empty() {
             return;
         }
-        let opened = changes.iter().rev().find_map(|c| match c {
-            FileChange::Opened { path, .. } => Some(Some(path.clone())),
-            FileChange::New { .. } => Some(None),
-            FileChange::Saved { .. } | FileChange::Refused { .. } => None,
-        });
-        let saved = changes
-            .iter()
-            .any(|c| matches!(c, FileChange::Saved { .. }));
-        match &opened {
-            Some(opened_path) => {
-                self.project_workspace =
-                    workspace::ProjectWorkspace::single_from_engine(&self.engine);
+        let mut opened: Option<(
+            Option<PathBuf>,
+            u64,
+            Option<Box<sparksmith_core::format::MultiBoardFile>>,
+        )> = None;
+        let mut saved = false;
+        let mut hosted_changes = Vec::with_capacity(changes.len());
+        for change in changes {
+            match change {
+                FileChange::Opened {
+                    path,
+                    identity,
+                    revision,
+                    multi_board,
+                } => {
+                    opened = Some((Some(path.clone()), revision, multi_board));
+                    hosted_changes.push(FileChange::Opened {
+                        path,
+                        identity,
+                        revision,
+                        multi_board: None,
+                    });
+                }
+                FileChange::New { revision } => {
+                    opened = Some((None, revision, None));
+                    hosted_changes.push(FileChange::New { revision });
+                }
+                FileChange::Saved {
+                    path,
+                    identity,
+                    revision,
+                } => {
+                    saved = true;
+                    if let Some((_, clean_rev, _)) = opened.as_mut() {
+                        *clean_rev = revision;
+                    }
+                    hosted_changes.push(FileChange::Saved {
+                        path,
+                        identity,
+                        revision,
+                    });
+                }
+                other @ FileChange::Refused { .. } => {
+                    hosted_changes.push(other);
+                }
+            }
+        }
+        let opened = match opened {
+            Some((opened_path, clean_revision, multi_board)) => {
+                if let Some(multi) = multi_board {
+                    let context = self.engine.context().cloned();
+                    let dk_estimates = self.engine.project().stackup.dk_estimates.0.clone();
+                    match workspace::ProjectWorkspace::from_multi_board_for_active_engine(
+                        *multi,
+                        &self.engine,
+                        clean_revision,
+                        context,
+                        &dk_estimates,
+                    ) {
+                        Ok(ws) => self.project_workspace = ws,
+                        Err(error) => {
+                            self.say(Level::Error, format!("Open failed: {error}"));
+                            self.project_workspace =
+                                workspace::ProjectWorkspace::single_from_engine(&self.engine);
+                        }
+                    }
+                } else {
+                    self.project_workspace =
+                        workspace::ProjectWorkspace::single_from_engine(&self.engine);
+                }
                 if own {
                     self.editors_replaced();
                 } else {
-                    let key = opened_path.as_ref().map(|p| p.display().to_string());
-                    self.document_replaced_for(key.as_deref());
+                    self.document_replaced_for(opened_path.as_deref());
                 }
+                Some(opened_path)
             }
             None if saved => {
                 self.project_workspace.mark_all_saved(&self.engine);
+                None
             }
-            None => {}
-        }
-        if let Err(error) = self.files.hosted(&self.engine, changes) {
+            None => None,
+        };
+        if let Err(error) = self.files.hosted(&self.engine, hosted_changes) {
             self.say(Level::Error, error);
             return;
         }
         if let Some(opened_path) = &opened {
             if own {
-                let key = opened_path.as_ref().map(|p| p.display().to_string());
-                self.assistant.document_assistant_opened(key.as_deref());
+                let project_id = self.engine.project().production.project_id.clone();
+                self.assistant
+                    .document_assistant_opened_for(project_id.as_deref(), opened_path.as_deref());
             }
         } else if saved {
             self.sync_assistant_project_path();
@@ -4908,6 +5015,154 @@ mod r3_assembly_wiring_tests {
             "document replacement must leave any active Co-op room"
         );
         Ok(())
+    }
+
+    /// `PE-1`: A background fill store bumps `Engine::revision()` while keeping
+    /// `Engine::still_at(base_revision) == true`. Finished SparkRoute and
+    /// routing tool (`Fanout`/`TunePairs`) results must be applied rather than
+    /// discarded after a fill store, while a real document edit must still
+    /// discard stale results.
+    #[test]
+    fn background_fill_store_does_not_discard_finished_autoroute_or_routing_tools() -> Fallible {
+        use sparksmith_core::layout::autoroute::escape::{FanoutRequest, plan_fanout};
+        use sparksmith_core::layout::autoroute::{AutorouteBrief, RoutingProfile, plan_autoroute};
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let showcase = Engine::showcase()?;
+        let tree = sparksmith_core::format::encode_tree(&showcase.to_file())?;
+        let opened = sparksmith_core::format::decode_tree(
+            &tree,
+            sparksmith_core::format::LoadMode::Full,
+        )?;
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.replace(opened, None, None, false, None);
+
+        let opening = ax.app.engine.opening();
+        let base_rev = ax.app.engine.revision();
+        let mut plan = plan_autoroute(
+            ax.app.engine.project(),
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+        )?;
+        plan.refill_pours = true;
+        let fanout_plan = plan_fanout(ax.app.engine.project(), &FanoutRequest::default())?;
+
+        // Simulate background fill worker storing fills between start and poll.
+        assert!(ax.app.engine.refill_stale()? > 0);
+        assert!(ax.app.engine.revision() > base_rev);
+        assert!(ax.app.engine.still_at(base_rev));
+
+        // 1. Finished SparkRoute result at `base_rev` must NOT be discarded!
+        ax.app.last_autoroute_report = None;
+        ax.app.handle_finished_autoroute(
+            &ax.ctx.clone(),
+            crate::autoroute_worker::FinishedAutoroute {
+                opening,
+                base_revision: base_rev,
+                elapsed_secs: 0.1,
+                elapsed_ms: 100,
+                origin: crate::autoroute_worker::AutorouteOrigin::Manual,
+                outcome: Ok(plan.clone()),
+            },
+        );
+        assert!(
+            ax.app.last_autoroute_report.is_some(),
+            "SparkRoute result must not be discarded after a background fill store (PE-1)"
+        );
+
+        // 2. Finished routing tool (Fanout) at a pre-fill base revision must NOT be discarded!
+        // Reset stale fills via a fresh showcase reopen so we can trigger a fill store again.
+        let opened2 = sparksmith_core::format::decode_tree(
+            &tree,
+            sparksmith_core::format::LoadMode::Full,
+        )?;
+        ax.app.replace(opened2, None, None, false, None);
+        let opening2 = ax.app.engine.opening();
+        let base_rev2 = ax.app.engine.revision();
+        assert!(ax.app.engine.refill_stale()? > 0);
+        assert!(ax.app.engine.revision() > base_rev2);
+        assert!(ax.app.engine.still_at(base_rev2));
+        ax.app.messages.clear();
+        ax.app.handle_finished_routing_tool(
+            crate::autoroute_worker::FinishedRoutingTool {
+                opening: opening2,
+                base_revision: base_rev2,
+                elapsed_secs: 0.05,
+                outcome: crate::autoroute_worker::RoutingToolOutcome::Fanout(Ok(fanout_plan)),
+            },
+        );
+        assert!(
+            !ax.app
+                .messages
+                .entries()
+                .any(|m| m.text.contains("result discarded")),
+            "routing tool result must not be discarded after a background fill store (PE-1)"
+        );
+
+        // 3. A real document edit invalidates `still_at(base_rev2)` and MUST discard stale results.
+        ax.app.engine.apply(
+            ax.app.engine.revision(),
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Edited While Routing".into(),
+            }),
+        )?;
+        assert!(!ax.app.engine.still_at(base_rev2));
+        ax.app.last_autoroute_report = None;
+        ax.app.handle_finished_autoroute(
+            &ax.ctx.clone(),
+            crate::autoroute_worker::FinishedAutoroute {
+                opening: opening2,
+                base_revision: base_rev2,
+                elapsed_secs: 0.1,
+                elapsed_ms: 100,
+                origin: crate::autoroute_worker::AutorouteOrigin::Manual,
+                outcome: Ok(plan),
+            },
+        );
+        assert!(
+            ax.app.last_autoroute_report.is_none(),
+            "real document edit must discard stale SparkRoute result"
+        );
+        Ok(())
+    }
+}
+
+/// When a background fill store advances `Engine::revision()` while an
+/// assistant `layout.autoroute` job is running (`Engine::still_at(base_rev)`
+/// still holds), update any matching `expected_revision` fields in the held
+/// request so replay matches the staged plan cleanly (`PE-1`).
+fn update_staged_autoroute_revision(
+    input: &mut serde_json::Value,
+    base_revision: u64,
+    current_revision: u64,
+) {
+    let update_field = |obj: &mut serde_json::Map<String, serde_json::Value>| {
+        if obj
+            .get("expected_revision")
+            .and_then(serde_json::Value::as_u64)
+            == Some(base_revision)
+        {
+            obj.insert(
+                "expected_revision".to_owned(),
+                serde_json::json!(current_revision),
+            );
+        }
+    };
+    if let Some(obj) = input.as_object_mut() {
+        update_field(obj);
+        if let Some(params) = obj.get_mut("params").and_then(serde_json::Value::as_object_mut) {
+            update_field(params);
+        }
+        if let Some(ops) = obj
+            .get_mut("operations")
+            .and_then(serde_json::Value::as_array_mut)
+            && let Some(first) = ops.first_mut().and_then(serde_json::Value::as_object_mut)
+            && let Some(params) = first
+                .get_mut("params")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            update_field(params);
+        }
     }
 }
 

@@ -772,13 +772,17 @@ pub struct CraftsmanshipMetrics {
 /// geometry metrics can be measured directly on the realized copper.
 pub fn apply_plan_to_clone(project: &Project, plan: &AutoroutePlan) -> Project {
     let mut routed = project.clone();
+    for request in &plan.pin_swaps {
+        let _ = crate::layout::pin_swap::apply_pin_swap(&mut routed, request);
+    }
     if !plan.removed_vias.vias.is_empty() || !plan.edits.remove_vias.is_empty() {
         let mut rm: BTreeSet<Id> = plan.removed_vias.vias.iter().copied().collect();
         rm.extend(plan.edits.remove_vias.iter().copied());
         routed.vias.retain(|v| !rm.contains(&v.id));
     }
-    if !plan.edits.remove.is_empty() {
-        let rm: BTreeSet<Id> = plan.edits.remove.iter().copied().collect();
+    if !plan.removed_vias.tracks.is_empty() || !plan.edits.remove.is_empty() {
+        let mut rm: BTreeSet<Id> = plan.removed_vias.tracks.iter().copied().collect();
+        rm.extend(plan.edits.remove.iter().copied());
         routed.tracks.retain(|t| !rm.contains(&t.id));
     }
     for rep in &plan.edits.replace {
@@ -2319,5 +2323,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn apply_plan_to_clone_applies_pin_swaps_before_copper_edits()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::Engine;
+        use crate::layout::pin_swap::{PinSwapPair, PinSwapRequest, PinSwapScope};
+        use crate::layout::several::Objects;
+        use crate::layout::{RouteEditSet, RouteRequest};
+        use crate::library::{SwapGroup, SwapGroupSource};
+
+        let engine = Engine::demo()?;
+        let mut project = engine.project().clone();
+        // Declare terminals 1 and 2 swappable on the demo resistor binding.
+        let binding = project
+            .library
+            .bindings
+            .iter_mut()
+            .next()
+            .ok_or("demo project missing binding")?;
+        binding.definition.swap_groups.push(SwapGroup {
+            name: "RES_PINS".into(),
+            terminals: vec![TerminalId(1), TerminalId(2)],
+            source: SwapGroupSource::Declared,
+        });
+
+        let r1 = project
+            .instances
+            .first()
+            .ok_or("demo project missing first instance")?
+            .id;
+        let ep1 = Endpoint {
+            instance: r1,
+            terminal: TerminalId(1),
+        };
+        let ep2 = Endpoint {
+            instance: r1,
+            terminal: TerminalId(2),
+        };
+        let net_id = project
+            .net_of(ep2)
+            .ok_or("expected R1 terminal 2 to belong to a net")?
+            .id;
+        // Detach terminal 1 from any net so the test exercises swapping a
+        // connected terminal (2) with an unconnected terminal (1) cleanly.
+        for net in &mut project.nets {
+            net.terminals.retain(|ep| *ep != ep1);
+        }
+        assert!(project.net_of(ep1).is_none());
+
+        // Add a pre-swap unlocked track on `net_id`; applying the pin swap must
+        // unroute it before applying `plan.edits.add`.
+        project.tracks.push(Track {
+            id: 99_500,
+            net: net_id,
+            start: point_nm([8.0, 8.0]),
+            end: point_nm([16.0, 8.0]),
+            width_nm: nm_mm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+
+        let plan = AutoroutePlan {
+            pin_swaps: vec![PinSwapRequest {
+                instance: r1,
+                scope: PinSwapScope::DeclaredGroup("RES_PINS".into()),
+                swaps: vec![PinSwapPair {
+                    terminal_a: TerminalId(1),
+                    terminal_b: TerminalId(2),
+                }],
+                allow_strapping: false,
+            }],
+            removed_vias: Objects::default(),
+            edits: RouteEditSet {
+                add: vec![RouteRequest {
+                    net: net_id,
+                    start: [7.0, 8.0],
+                    end: [15.0, 8.0],
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                }],
+                ..Default::default()
+            },
+            refill_pours: false,
+            report: AutorouteReport {
+                clean_pass: true,
+                profile: "default".into(),
+                nets_total: 1,
+                nets_routed: 1,
+                nets_open: 0,
+                open_connections: 0,
+                tracks_added: 1,
+                vias_added: 0,
+                total_tracks: 1,
+                total_vias: 0,
+                total_length_mm: 8.0,
+                negotiation_rounds: 0,
+                ripup_rounds: 0,
+                nets: Vec::new(),
+                cuts: Vec::new(),
+                findings_new: Vec::new(),
+                findings_resolved: 0,
+                summary_lines: Vec::new(),
+                diagnostics: None,
+                prior_backend: None,
+                prior_infer_ms: None,
+                prior_nets: None,
+                stage_grades: Vec::new(),
+                pin_swaps_applied: Vec::new(),
+            },
+        };
+
+        let routed = apply_plan_to_clone(&project, &plan);
+        assert_eq!(
+            routed.net_of(ep1).map(|n| n.id),
+            Some(net_id),
+            "apply_plan_to_clone must reflect plan.pin_swaps on terminal 1"
+        );
+        assert!(
+            routed.net_of(ep2).is_none(),
+            "apply_plan_to_clone must move net off swapped terminal 2"
+        );
+        assert!(
+            !routed.tracks.iter().any(|t| t.id == 99_500),
+            "pin swap must unroute stale pre-swap copper before plan.edits are applied"
+        );
+        assert_eq!(
+            routed.tracks.len(),
+            1,
+            "new routed track from plan.edits.add must be present after pin swap"
+        );
+        Ok(())
     }
 }

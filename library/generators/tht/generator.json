@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "tht.wasm",
-    "sha256": "f032fce7810181371bb7a9e10ec29c8143713d90685cf317c8531a06e6d43c4d"
+    "sha256": "8c0a1737c74bba541fcdff2b8e0740c825e7664ebb38e087b91d8938ae021154"
   },
   "name": "tht",
   "parts": [

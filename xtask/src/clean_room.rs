@@ -55,28 +55,15 @@ const MAX_FILES: usize = 100_000;
 
 pub fn check() -> Result<()> {
     let root = root()?;
-    let listed = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(&root)
-        .output()?;
-    if !listed.status.success() {
-        return Err(String::from_utf8_lossy(&listed.stderr).into_owned().into());
-    }
+    let paths = list_files(&root)?;
     let markers: Vec<String> = MARKERS.iter().map(|(a, b)| format!("{a}{b}")).collect();
     let mut violations = Vec::new();
     let mut count = 0usize;
-    for raw in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+    for path in paths {
         count += 1;
         if count > MAX_FILES {
             return Err("clean-room: too many files to check".into());
         }
-        let path = String::from_utf8_lossy(raw).into_owned();
         let lower = path.to_ascii_lowercase();
         if let Some(ext) = EXTENSIONS
             .iter()
@@ -118,4 +105,55 @@ pub fn check() -> Result<()> {
         violations.join("\n  ")
     )
     .into())
+}
+
+fn list_files(root: &std::path::Path) -> Result<Vec<String>> {
+    if root.join(".git").exists() {
+        let listed = Command::new("git")
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+            .current_dir(root)
+            .output()?;
+        if listed.status.success() {
+            return Ok(listed
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|raw| String::from_utf8_lossy(raw).into_owned())
+                .collect());
+        }
+    }
+    let mut out = Vec::new();
+    walk_files(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".git" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_files(root, &path, out)?;
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
 }

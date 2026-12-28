@@ -418,6 +418,12 @@ impl<'a> Bridge<'a> {
             }
         }
         let opens_new = matches!(name, "project.new" | "project.open");
+        if opens_new && self.calls.active_turn().is_some() {
+            return Err(self.record_host_err(
+                "workflow.project_reset_refused",
+                "An active workflow is already running on the open project; project.new and project.open are refused so earlier stages are not wiped. Continue editing the active project.",
+            ));
+        }
         let expected_rev = if let Some(r) = explicit_rev {
             Some(r)
         } else if !opens_new && catalog::entry(name).is_some_and(|e| e.revision) {

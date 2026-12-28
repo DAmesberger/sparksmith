@@ -1,10 +1,10 @@
 {
   "format": 1,
   "id": "build-board",
-  "version": "1.28",
+  "version": "1.30",
   "harness_profile": "compact",
   "title": "Build board",
-  "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
+  "summary": "Design a complete PCB end to end: data collection, requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
   "intents": [
     "design a board from scratch",
     "build a PCB",
@@ -17,13 +17,13 @@
     {"module": "generators", "major": 7, "minor": 0},
     {"module": "schematic", "major": 6, "minor": 0},
     {"module": "rules", "major": 6, "minor": 0},
-    {"module": "plan", "major": 6, "minor": 0},
+    {"module": "plan", "major": 6, "minor": 1},
     {"module": "layout", "major": 7, "minor": 0},
     {"module": "model3d", "major": 7, "minor": 0},
     {"module": "checks", "major": 6, "minor": 0},
     {"module": "fab", "major": 6, "minor": 0},
-    {"module": "assist", "major": 1, "minor": 2},
-    {"module": "view", "major": 1, "minor": 1}
+    {"module": "assist", "major": 1, "minor": 3},
+    {"module": "view", "major": 1, "minor": 2}
   ],
   "reach": {
     "project": "edit",
@@ -34,7 +34,7 @@
     "rules": "edit",
     "plan": "edit",
     "layout": "edit",
-    "model3d": "edit",
+    "model3d": "ask",
     "checks": "read",
     "fab": "ask",
     "assist": "edit",
@@ -63,6 +63,15 @@
     }
   },
   "outputs": {
+    "data_collection_summary": {
+      "help": "Brief and attached folder/file inventory, extracted specs, target boards, and unresolved open points.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: attached sources read (or none), target boards, key specs and open-point count"},
+        "sources_read": {"type": "list", "optional": true, "help": "Relative paths or titles of specs, drawings and datasheets read"},
+        "open_points": {"type": "list", "optional": true, "help": "Unresolved questions, spec conflicts, or missing constraints to clarify in Stage 1"},
+        "target_boards": {"type": "list", "optional": true, "help": "Board IDs or names in scope (single board or multi-board assembly)"}
+      }
+    },
     "requirements_parts": {
       "help": "Confirmed requirements, power tree, interfaces, and verified parts/BOM ready for schematic capture.",
       "fields": {
@@ -88,7 +97,7 @@
       }
     },
     "placement_choice": {
-      "help": "Three scored L5 placement candidates compared and the selected option committed with plan.place.",
+      "help": "Three scored L5 placement candidates compared and the selected option committed atomically with plan.apply_option.",
       "fields": {
         "summary": {"type": "text", "help": "One line: chosen option (A/B/C), HPWL, crossings, L4 routability and placed part count"},
         "chosen_option": {"type": "text", "optional": true, "help": "Option A, Option B, or Option C"},
@@ -115,16 +124,18 @@
   "steps": [
     {"id": "ask", "kind": "input", "title": "Board requirements", "inputs": ["brief", "fab_profile"]},
     {"id": "inspect_project", "kind": "tool", "title": "Inspect project", "call": "project.inspect", "params": {}},
-    {"id": "requirements_and_parts", "kind": "model", "title": "Requirements & parts", "goal": "Clarify requirements in one grouped card if needed, select or draft verified parts, set stackup and design rules, and confirm BOM readiness.", "method": "method.md#stage-1-requirements-and-parts", "output": "requirements_parts"},
+    {"id": "data_collection", "kind": "model", "title": "Data collection", "goal": "If reference folders or files are attached, inspect the tree and extract specs, constraints, target boards, and open points; if none are attached, confirm the brief and advance in one turn.", "method": "method.md#stage-0-data-collection", "output": "data_collection_summary"},
+    {"id": "requirements_and_parts", "kind": "model", "title": "Requirements & parts", "goal": "Clarify requirements, open points and key active part choices with the user in Guided mode (or apply best defaults in Full auto), select or draft verified parts, set stackup and design rules, and confirm BOM readiness.", "method": "method.md#stage-1-requirements-and-parts", "output": "requirements_parts"},
     {"id": "schematic_and_erc", "kind": "model", "title": "Schematic & ERC", "goal": "Build the schematic cleanly using schematic.connect_net_label and buses, assign net classes and ties, and resolve all blocking ERC findings.", "method": "method.md#stage-2-schematic-and-erc", "output": "schematic_summary"},
     {"id": "floorplan_anchor_lock", "kind": "model", "title": "Floorplan & anchor lock", "goal": "Create the per-layer floorplan, place and lock asymmetric global SMT fiducials alongside fixed connectors, mounting holes and board edges via layout.lock_objects and plan.edge_lock, and verify plan.notes.", "method": "method.md#stage-3-floorplan-and-anchor-lock", "output": "floorplan_anchors"},
-    {"id": "placement_picker", "kind": "model", "title": "3-option placement", "goal": "Generate 3 scored L5 placement candidates (Option A/B/C) with plan.sample_placements, compare HPWL, airwire crossings, L4 routability and plan.notes, and commit the chosen option with plan.place.", "method": "method.md#stage-4-placement-options", "output": "placement_choice"},
+    {"id": "placement_picker", "kind": "model", "title": "3-option placement", "goal": "Generate 3 scored L5 placement candidates (Option A/B/C) with plan.sample_placements, compare HPWL, airwire crossings, L4 routability and plan.notes, and commit the chosen option atomically with plan.apply_option.", "method": "method.md#stage-4-placement-options", "output": "placement_choice"},
     {"id": "autoroute_repair", "kind": "model", "title": "Autoroute & repair", "goal": "Run layout.autoroute preferring the floorplan, inspect RouteDiagnostics, run bounded plan.suggest/plan.decide repair rounds, then apply layout.tune_pairs and layout.fanout as needed.", "method": "method.md#stage-5-autoroute-gloss-and-repair", "output": "routing_repair"},
     {"id": "route_report", "kind": "tool", "title": "Route report", "call": "layout.route_report", "params": {}},
     {"id": "issues", "kind": "tool", "title": "Check issues", "call": "project.issues", "params": {"scope": {"kind": "all"}}},
     {"id": "visual_critique_fab", "kind": "model", "title": "Visual critique & fab", "goal": "Inspect board renders via view.render_snapshot, run structured visual self-critique, evaluate fab.panel_suggest and fabrication.preflight, and prepare ODB++ v8.1 and Gerber X2 production outputs.", "method": "method.md#stage-6-visual-critique-and-fab-export", "output": "visual_fab_summary"},
     {"id": "summary", "kind": "result", "title": "Build board",
      "items": [
+       {"title": "Data collection", "from": "/steps/data_collection/summary"},
        {"title": "Requirements & parts", "from": "/steps/requirements_and_parts/summary"},
        {"title": "Schematic & ERC", "from": "/steps/schematic_and_erc/summary"},
        {"title": "Floorplan & anchors", "from": "/steps/floorplan_anchor_lock/summary"},

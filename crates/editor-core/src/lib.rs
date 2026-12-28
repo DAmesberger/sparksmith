@@ -96,6 +96,53 @@ pub enum Operation {
     Update(Box<updates::ApplyUpdate>),
 }
 
+impl layout::autoroute::AutoroutePlan {
+    /// Convert this plan into the ordered atomic [`Operation`] sequence
+    /// `[PinSwap..., DeleteObjects?, ApplyRoute?, Refill?]` so every caller
+    /// commits pin swaps before copper edits identically.
+    ///
+    /// When `refill_stale` is `true`, appends
+    /// `Operation::Fill(FillCommand::Refill { target: RefillTarget::Stale })`.
+    pub fn into_operations(self, refill_stale: bool) -> Vec<Operation> {
+        self.into_operations_with_report(refill_stale).0
+    }
+
+    /// Same as [`Self::into_operations`], also returning `self.report`
+    /// without cloning it.
+    pub fn into_operations_with_report(
+        self,
+        refill_stale: bool,
+    ) -> (Vec<Operation>, layout::autoroute::AutorouteReport) {
+        let mut ops: Vec<Operation> = Vec::new();
+        for request in self.pin_swaps {
+            ops.push(Operation::Layout(layout::LayoutCommand::PinSwap { request }));
+        }
+        if !self.removed_vias.vias.is_empty() || !self.removed_vias.tracks.is_empty() {
+            ops.push(Operation::Layout(layout::LayoutCommand::DeleteObjects {
+                objects: self.removed_vias,
+            }));
+        }
+        let has_edits = !self.edits.add.is_empty()
+            || !self.edits.replace.is_empty()
+            || !self.edits.remove.is_empty()
+            || !self.edits.vias.is_empty()
+            || !self.edits.remove_vias.is_empty()
+            || !self.edits.restore.is_empty()
+            || !self.edits.move_vias.is_empty();
+        if has_edits {
+            ops.push(Operation::Layout(layout::LayoutCommand::ApplyRoute {
+                edits: self.edits,
+            }));
+        }
+        if refill_stale {
+            ops.push(Operation::Fill(layout::fill::FillCommand::Refill {
+                target: layout::fill::RefillTarget::Stale,
+            }));
+        }
+        (ops, self.report)
+    }
+}
+
 impl Operation {
     /// Construct a first-class undoable pin-swap operation (`layout.pin_swap`).
     pub fn pin_swap(request: layout::pin_swap::PinSwapRequest) -> Self {
@@ -2287,6 +2334,24 @@ impl Engine {
                     .as_deref()
                     .map(|r| r as &dyn library::generated::GeneratorRuntime);
                 commands::body::replace_body(&mut candidate, *request, runtime, evaluator)?
+            }
+            Operation::Library(commands::LibraryCommand::Compact {}) => {
+                let sibling_boards = if candidate
+                    .project
+                    .container_state()
+                    .is_some_and(model::ContainerState::is_multi_board)
+                {
+                    format::tree::decode_preserved_sibling_boards(&candidate.project).map_err(
+                        |e| {
+                            Error::Invalid(format!(
+                                "library.compact refused on multi-board project because sibling boards could not be decoded: {e}"
+                            ))
+                        },
+                    )?
+                } else {
+                    Vec::new()
+                };
+                commands::compact_with_siblings(&mut candidate, sibling_boards)?
             }
             Operation::Library(command) => {
                 commands::apply_library(&mut candidate, command, evaluator)?

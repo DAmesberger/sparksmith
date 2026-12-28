@@ -139,6 +139,7 @@ fn a_lent_open_comes_back_as_the_hosts_new_file() -> Fallible {
             path: b.clone(),
             identity: b_identity,
             revision: engine.revision(),
+            multi_board: None,
         }]
     );
     // A is untouched; a save in the next lend, with the host's file now
@@ -791,14 +792,15 @@ fn multiboard_automation_open_edit_save_and_save_as_preserve_all_boards() -> Fal
 }
 
 /// ASM-1: Opening a multi-board `.sparksmith` file through a hosted Desktop
-/// assistant/MCP session (`Session::lend_file`) would replace the single active
-/// board without loading sibling boards into the Desktop workspace. It must be
-/// refused before touching the hosted engine or path, while single-board hosted
-/// `project.open` continues to work.
+/// assistant/MCP session (`Session::lend_file`) decodes the full multi-board
+/// container via `open_multi_board_project` and delivers it on
+/// `FileChange::Opened { multi_board: Some(..) }` so the Desktop workspace
+/// hydrates all sibling boards and embedded assemblies without dropping them.
 #[test]
-fn hosted_open_refuses_multiboard_file_without_changing_engine() -> Fallible {
+fn hosted_open_loads_multiboard_file_with_all_siblings_and_assembly() -> Fallible {
     use sparksmith_core::format::{
-        BoardManifestEntry, LoadMode, MANIFEST_PATH, decode_tree, encode_tree_with_board_id,
+        AssemblyManifestEntry, BoardManifestEntry, LoadMode, MANIFEST_PATH, decode_tree,
+        encode_tree_with_board_id,
     };
 
     let dir = tempfile::tempdir()?;
@@ -836,6 +838,16 @@ fn hosted_open_refuses_multiboard_file_without_changing_engine() -> Fallible {
             combined.insert(p, bytes.clone())?;
         }
     }
+    let asm_json = serde_json::to_vec_pretty(&json!({
+        "format": "sparksmith/assembly",
+        "version": 1,
+        "name": "Hosted Assembly",
+        "boards": [
+            { "id": "main", "board_id": "main", "grounded": true },
+            { "id": "sensor", "board_id": "sensor", "grounded": true }
+        ]
+    }))?;
+    combined.insert_text("assemblies/system.json", asm_json)?;
     let mut manifest: Value =
         serde_json::from_slice(combined.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
     let entry = |id: &str| {
@@ -846,6 +858,11 @@ fn hosted_open_refuses_multiboard_file_without_changing_engine() -> Fallible {
         })
     };
     manifest["boards"] = json!([entry("main")?, entry("sensor")?]);
+    manifest["assemblies"] = json!([serde_json::to_value(AssemblyManifestEntry {
+        id: "system".into(),
+        name: "Hosted Assembly".into(),
+        path: "assemblies/system.json".into(),
+    })?]);
     if let Some(obj) = manifest.as_object_mut() {
         obj.remove("format");
         obj.remove("version");
@@ -864,20 +881,42 @@ fn hosted_open_refuses_multiboard_file_without_changing_engine() -> Fallible {
     let mut lending = Session::lending();
     let hosted = host(&a, Some(rev_before));
     let (reply, changes) = lending.lend_file(&mut engine, &hosted, |s| open(s, &multi));
-    assert_eq!(reply["ok"], false, "expected multi-board hosted open refusal: {reply}");
-    let msg = reply["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        msg.contains("multi-board") && msg.contains("File -> Open"),
-        "unexpected refusal message: {msg}"
+    assert_eq!(reply["ok"], true, "expected multi-board hosted open to succeed: {reply}");
+    assert_eq!(engine.project().name, "Multi Project");
+    let [
+        FileChange::Opened {
+            path,
+            revision,
+            multi_board,
+            ..
+        },
+    ] = changes.as_slice()
+    else {
+        return Err(format!("expected single FileChange::Opened, got {changes:?}").into());
+    };
+    assert_eq!(path, &multi);
+    assert_eq!(*revision, engine.revision());
+    let mb = multi_board
+        .as_deref()
+        .ok_or("expected multi_board payload on FileChange::Opened")?;
+    assert_eq!(mb.board_entries.len(), 2);
+    assert!(mb.boards.contains_key("main"));
+    assert!(mb.boards.contains_key("sensor"));
+    assert_eq!(
+        mb.board("sensor").ok_or("sensor")?.project.properties.title,
+        "sensor title"
     );
-    assert!(changes.is_empty(), "refused open must emit no FileChange");
-    assert_eq!(engine.revision(), rev_before);
-    assert_eq!(engine.project().name, "Initial Hosted Board");
+    assert_eq!(mb.assemblies.len(), 1);
+    assert!(mb.extra_entries.contains_key("assemblies/system.json"));
 
-    // Single-board hosted open still succeeds cleanly.
-    let (reply, changes) = lending.lend_file(&mut engine, &hosted, |s| open(s, &b));
+    // Single-board hosted open continues to emit multi_board: None cleanly.
+    let hosted_after = host(&multi, Some(engine.revision()));
+    let (reply, changes) = lending.lend_file(&mut engine, &hosted_after, |s| open(s, &b));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(engine.project().name, "Single Board B");
-    assert!(matches!(&changes[..], [FileChange::Opened { path, .. }] if *path == b));
+    assert!(matches!(
+        &changes[..],
+        [FileChange::Opened { path, multi_board: None, .. }] if *path == b
+    ));
     Ok(())
 }

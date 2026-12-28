@@ -603,6 +603,18 @@ fn verb_call_with_turn(
     verb: &str,
     input: Value,
 ) -> Called {
+    if context.turn.is_some()
+        && verb == verbs::ACT
+        && matches!(input["name"].as_str(), Some("project.new" | "project.open"))
+    {
+        return Called::refused(json!({
+            "ok": false,
+            "error": {
+                "code": "workflow.project_reset_refused",
+                "message": "An active workflow is already running on the open project; project.new and project.open are refused so earlier stages are not wiped. Continue editing the active project."
+            }
+        }));
+    }
     if verb == verbs::QUERY
         && input["name"] == documents::DOCUMENT_PAGE
         && let Some(pages) = &context.pages

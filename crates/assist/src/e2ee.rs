@@ -20,6 +20,7 @@ use argon2::{
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparksmith_hub_contract::e2ee::{
     ACCOUNT_RECOVERY_SUITE, ACCOUNT_RECOVERY_VERSION, ARGON2ID_64M_V1_LANES,
@@ -71,6 +72,20 @@ pub use sparksmith_hub_contract::snapshot::{
 /// Keychain service name for per-registry X25519 E2EE account private keys.
 /// Secrets are stored only in the OS keychain, never in settings JSON.
 pub const E2EE_KEYCHAIN_SERVICE: &str = "sparksmith-e2ee";
+
+/// Keychain service name for archived previous X25519 E2EE account private keys.
+///
+/// Stored separately from [`E2EE_KEYCHAIN_SERVICE`] so existing single-keypair
+/// keychain entries remain 100% backward-compatible with older desktop builds
+/// and crash-safe during key rotation (`SYNC-01`).
+pub const E2EE_KEYCHAIN_ARCHIVE_SERVICE: &str = "sparksmith-e2ee-archive";
+
+/// Maximum number of archived previous X25519 keypairs retained per Hub URL in
+/// the OS keychain. Sized to stay safely below Windows Credential Manager's
+/// 2,560-byte blob limit without silently discarding older decryption keys.
+pub const MAX_ARCHIVED_KEYPAIRS: usize = 32;
+
+const KEYCHAIN_ARCHIVE_VERSION: u8 = 1;
 
 /// Canonical AAD scope identifier used when encrypting/decrypting project
 /// revision blobs (`E2eeBlobKind::Project`, previews, BOM).
@@ -196,12 +211,23 @@ impl AccountKeypair {
 
     /// Build a wire [`AccountE2eeKeys`] payload for `PUT /v1/account/e2ee/keys`.
     pub fn to_wire_public_keys(&self, recovery_blob_b64: Option<String>) -> AccountE2eeKeys {
+        self.to_wire_public_keys_with_expected_updated_at(recovery_blob_b64, None)
+    }
+
+    /// Build a wire [`AccountE2eeKeys`] payload for `PUT /v1/account/e2ee/keys`
+    /// carrying an optimistic-concurrency `expected_updated_at` guard so Hub
+    /// refuses raced rotations with `409 Conflict`.
+    pub fn to_wire_public_keys_with_expected_updated_at(
+        &self,
+        recovery_blob_b64: Option<String>,
+        expected_updated_at: Option<u64>,
+    ) -> AccountE2eeKeys {
         AccountE2eeKeys {
             x25519_pub_b64: self.public_key_b64(),
             recovery_blob_b64,
             updated_at: 0,
             recovery: None,
-            expected_updated_at: None,
+            expected_updated_at,
         }
     }
 }
@@ -1034,7 +1060,543 @@ pub fn unwrap_project_dek(
     Err(E2eeError::NoMatchingDek(key_epoch))
 }
 
-// --- OS Keychain persistence (NEVER writes private keys to settings JSON) ---
+// --- OS Keychain persistence & Keyring (NEVER writes private keys to settings JSON) ---
+
+/// Exported recovery material derived from the active X25519 account keypair
+/// (`SYNC-03` "Show Recovery Key" in Settings).
+///
+/// Because [`RecoveryKey`] is deterministically derived from the 32-byte X25519
+/// secret stored in the OS keychain, it can be re-derived safely on demand
+/// without storing a second copy on disk. Zeroizes secret bytes on drop and
+/// never prints key material in [`std::fmt::Debug`].
+#[derive(Clone)]
+pub struct ExportedRecoveryKey {
+    pub fingerprint: String,
+    pub public_key_b64: String,
+    pub recovery_key: RecoveryKey,
+}
+
+impl std::fmt::Debug for ExportedRecoveryKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedRecoveryKey")
+            .field("fingerprint", &self.fingerprint)
+            .field("public_key_b64", &self.public_key_b64)
+            .field("recovery_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ExportedRecoveryKey {
+    /// Construct exported recovery material directly from an [`AccountKeypair`].
+    pub fn from_keypair(keypair: &AccountKeypair) -> Self {
+        Self {
+            fingerprint: keypair.fingerprint(),
+            public_key_b64: keypair.public_key_b64(),
+            recovery_key: keypair.export_recovery_key(),
+        }
+    }
+
+    /// 24-word recovery phrase joined by single spaces.
+    pub fn phrase(&self) -> String {
+        self.recovery_key.to_phrase()
+    }
+
+    /// 24 individual recovery words.
+    pub fn words(&self) -> Vec<String> {
+        self.recovery_key.to_words()
+    }
+
+    /// Checksummed uppercase `SSK1-XXXX-...` hex recovery key.
+    pub fn hex_key(&self) -> String {
+        self.recovery_key.to_hex_key()
+    }
+
+    /// Verify that a user-entered recovery phrase or `SSK1-...` hex key parses
+    /// cleanly and reproduces this exact keypair.
+    pub fn verify(&self, input: &str) -> Result<(), E2eeError> {
+        let parsed = RecoveryKey::parse(input)?;
+        if parsed.secret_bytes() != self.recovery_key.secret_bytes() {
+            return Err(E2eeError::InvalidRecoveryKey(
+                "recovery key does not match the active E2EE keypair".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Active account X25519 keypair plus any archived previous keypairs loaded from
+/// the OS keychain for one Hub URL.
+///
+/// Decryption helpers try a caller-specified fingerprint first (when provided),
+/// then [`Self::active`], then [`Self::archived`] in most-recently-archived-first
+/// order so Viewer-only, 0-revision, or partially re-wrapped projects remain
+/// decryptable after one or more key rotations (`SYNC-01`).
+#[derive(Clone, Default)]
+pub struct AccountKeyring {
+    active: Option<AccountKeypair>,
+    archived: Vec<AccountKeypair>,
+}
+
+impl std::fmt::Debug for AccountKeyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active_fp = self.active.as_ref().map(AccountKeypair::fingerprint);
+        let archived_fps: Vec<String> = self
+            .archived
+            .iter()
+            .map(AccountKeypair::fingerprint)
+            .collect();
+        f.debug_struct("AccountKeyring")
+            .field("active_fingerprint", &active_fp)
+            .field("archived_fingerprints", &archived_fps)
+            .finish()
+    }
+}
+
+impl AccountKeyring {
+    /// Construct a deduplicated keyring preserving active-first order.
+    pub fn new(active: Option<AccountKeypair>, archived: Vec<AccountKeypair>) -> Self {
+        let mut seen = BTreeSet::new();
+        if let Some(ref kp) = active {
+            seen.insert(kp.public_key_bytes());
+        }
+        let mut deduped = Vec::with_capacity(archived.len());
+        for kp in archived {
+            if seen.insert(kp.public_key_bytes()) {
+                deduped.push(kp);
+            }
+        }
+        Self {
+            active,
+            archived: deduped,
+        }
+    }
+
+    /// Construct a keyring from decryption-ordered keypairs (first entry becomes
+    /// active; remaining deduplicated entries become archived).
+    pub fn from_decryption_keypairs(keypairs: Vec<AccountKeypair>) -> Self {
+        let mut iter = keypairs.into_iter();
+        let active = iter.next();
+        Self::new(active, iter.collect())
+    }
+
+    /// Current active keypair used for new encryptions and Hub registration.
+    pub fn active(&self) -> Option<&AccountKeypair> {
+        self.active.as_ref()
+    }
+
+    /// Archived previous keypairs ordered most-recently-archived first.
+    pub fn archived(&self) -> &[AccountKeypair] {
+        &self.archived
+    }
+
+    /// Whether the keyring contains neither an active nor any archived keypairs.
+    pub fn is_empty(&self) -> bool {
+        self.active.is_none() && self.archived.is_empty()
+    }
+
+    /// Total number of distinct keypairs (active + archived).
+    pub fn len(&self) -> usize {
+        usize::from(self.active.is_some()) + self.archived.len()
+    }
+
+    /// Iterate over all keypairs in decryption order: active first, then archived.
+    pub fn iter_decryption_keypairs(&self) -> impl Iterator<Item = &AccountKeypair> {
+        self.active.iter().chain(self.archived.iter())
+    }
+
+    /// Borrowed list of all keypairs in decryption order (active first, then archived).
+    pub fn all_decryption_keypairs(&self) -> Vec<&AccountKeypair> {
+        self.iter_decryption_keypairs().collect()
+    }
+
+    /// Fingerprints of all archived keypairs (most-recently-archived first).
+    pub fn archived_fingerprints(&self) -> Vec<String> {
+        self.archived
+            .iter()
+            .map(AccountKeypair::fingerprint)
+            .collect()
+    }
+
+    /// Look up a keypair (active or archived) by its `XXXX:XXXX:XXXX:XXXX`
+    /// fingerprint (trimmed, ASCII case-insensitive).
+    pub fn find_by_fingerprint(&self, fingerprint: &str) -> Option<&AccountKeypair> {
+        let needle = fingerprint.trim();
+        self.iter_decryption_keypairs()
+            .find(|kp| kp.fingerprint().eq_ignore_ascii_case(needle))
+    }
+
+    /// Look up a keypair (active or archived) by its standard padded Base64
+    /// X25519 public key (`AccountE2eeKeys::x25519_pub_b64`).
+    pub fn find_by_public_key_b64(&self, public_key_b64: &str) -> Option<&AccountKeypair> {
+        let needle = public_key_b64.trim();
+        self.iter_decryption_keypairs()
+            .find(|kp| kp.public_key_b64() == needle)
+    }
+
+    /// Export recovery material for the active keypair, if present.
+    pub fn export_recovery_key_for_active(&self) -> Option<ExportedRecoveryKey> {
+        self.active.as_ref().map(ExportedRecoveryKey::from_keypair)
+    }
+
+    /// Return a cloned keyring that also includes `extra` in its decryption
+    /// candidates (useful when retrying a partially re-wrapped rotation so both
+    /// old and newly staged envelopes can be unwrapped).
+    pub fn with_additional_keypair(&self, extra: &AccountKeypair) -> Self {
+        let mut archived = self.archived.clone();
+        archived.push(extra.clone());
+        Self::new(self.active.clone(), archived)
+    }
+}
+
+/// Newly generated X25519 keypair + recovery key staged strictly in memory for
+/// safe two-phase key rotation (`SYNC-01`).
+///
+/// Creating a [`StagedKeypair`] never writes to the OS keychain. The caller:
+/// 1. Generates a staged keypair via [`generate_staged_keypair`];
+/// 2. Displays and confirms the recovery key with the user;
+/// 3. Re-wraps all writable project DEKs across all epochs using
+///    [`rewrap_project_deks_for_new_key`];
+/// 4. Uploads the new public key via `PUT /v1/account/e2ee/keys` with
+///    `expected_updated_at` ([`StagedKeypair::to_wire_public_keys`]);
+/// 5. Only AFTER Hub confirms, promotes it via [`activate_and_archive_previous`]
+///    or [`rotate_local_keypair_preserving_archive`].
+#[derive(Clone)]
+pub struct StagedKeypair {
+    keypair: AccountKeypair,
+    recovery_key: RecoveryKey,
+}
+
+impl std::fmt::Debug for StagedKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedKeypair")
+            .field("fingerprint", &self.keypair.fingerprint())
+            .finish()
+    }
+}
+
+impl StagedKeypair {
+    /// Generate a fresh random staged X25519 keypair + recovery key without
+    /// touching the OS keychain.
+    pub fn generate() -> Result<Self, E2eeError> {
+        let keypair = AccountKeypair::generate()?;
+        Ok(Self::from_keypair(keypair))
+    }
+
+    /// Stage an existing [`AccountKeypair`] (for example, imported from a
+    /// Recovery Key) for safe two-phase activation without mutating the keychain.
+    pub fn from_keypair(keypair: AccountKeypair) -> Self {
+        let recovery_key = keypair.export_recovery_key();
+        Self {
+            keypair,
+            recovery_key,
+        }
+    }
+
+    pub fn keypair(&self) -> &AccountKeypair {
+        &self.keypair
+    }
+
+    pub fn recovery_key(&self) -> &RecoveryKey {
+        &self.recovery_key
+    }
+
+    pub fn exported_recovery_key(&self) -> ExportedRecoveryKey {
+        ExportedRecoveryKey::from_keypair(&self.keypair)
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        self.keypair.public_key_b64()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.keypair.fingerprint()
+    }
+
+    /// Build a wire [`AccountE2eeKeys`] payload for `PUT /v1/account/e2ee/keys`
+    /// carrying an optimistic-concurrency `expected_updated_at` guard.
+    pub fn to_wire_public_keys(
+        &self,
+        recovery_blob_b64: Option<String>,
+        expected_updated_at: Option<u64>,
+    ) -> AccountE2eeKeys {
+        self.keypair
+            .to_wire_public_keys_with_expected_updated_at(recovery_blob_b64, expected_updated_at)
+    }
+}
+
+/// Generate a fresh staged X25519 keypair + recovery key in memory without
+/// mutating the OS keychain (`SYNC-01` phase 1).
+pub fn generate_staged_keypair() -> Result<StagedKeypair, E2eeError> {
+    StagedKeypair::generate()
+}
+
+/// Summary returned when promoting a staged/new active keypair while preserving
+/// any previous active keypair in the OS keychain archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationActivation {
+    pub active_fingerprint: String,
+    pub active_public_key_b64: String,
+    pub archived_previous_fingerprint: Option<String>,
+    pub archived_count: usize,
+}
+
+/// Result of re-wrapping one project's accessible `RecipientKind::Account` DEK
+/// envelopes across all epochs to a newly staged X25519 public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewrappedProjectDeks {
+    /// Newly wrapped DEK entries ready for `PUT /v1/projects/{pub}/{proj}/e2ee/deks`.
+    /// Contains only the caller's re-wrapped account envelopes; collaborator and
+    /// org escrow entries remain untouched under Hub's per-recipient UPSERT.
+    pub rewrapped: WrappedDekList,
+    /// Sorted distinct key epochs successfully re-wrapped for the new keypair.
+    pub epochs_rewrapped: Vec<u32>,
+    /// Sorted distinct key epochs present in `existing` that no keypair in the
+    /// caller's keyring could unwrap.
+    pub epochs_unaccessible: Vec<u32>,
+}
+
+/// Try a keypair-based decryption or unwrap operation against `keyring`.
+///
+/// If `preferred_fingerprint` matches a keypair in `keyring`, that keypair is
+/// tried first. Otherwise (or if it fails), the active keypair is tried first,
+/// followed by all archived keypairs in most-recently-archived-first order.
+/// Returns `(decrypted, matched_fingerprint)`.
+pub fn decrypt_with_keyring<T>(
+    keyring: &AccountKeyring,
+    preferred_fingerprint: Option<&str>,
+    mut decrypt_fn: impl FnMut(&AccountKeypair) -> Result<T, E2eeError>,
+) -> Result<(T, String), E2eeError> {
+    let mut tried_pubs: BTreeSet<[u8; KEY_LEN]> = BTreeSet::new();
+    let mut last_err: Option<E2eeError> = None;
+
+    if let Some(fp) = preferred_fingerprint
+        && let Some(kp) = keyring.find_by_fingerprint(fp)
+    {
+        tried_pubs.insert(kp.public_key_bytes());
+        match decrypt_fn(kp) {
+            Ok(val) => return Ok((val, kp.fingerprint())),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    for kp in keyring.iter_decryption_keypairs() {
+        if !tried_pubs.insert(kp.public_key_bytes()) {
+            continue;
+        }
+        match decrypt_fn(kp) {
+            Ok(val) => return Ok((val, kp.fingerprint())),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or(E2eeError::Decrypt))
+}
+
+/// Unwrap a single [`WrappedDek`] using `keyring`, prioritizing
+/// `preferred_fingerprint` (if given), then the active keypair, then archived
+/// keypairs. Returns `(dek, matched_fingerprint)`.
+pub fn unwrap_dek_with_keyring(
+    keyring: &AccountKeyring,
+    wrapped: &WrappedDek,
+    project_id: &str,
+    preferred_fingerprint: Option<&str>,
+) -> Result<(ProjectDek, String), E2eeError> {
+    wrapped
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    decrypt_with_keyring(keyring, preferred_fingerprint, |kp| {
+        unwrap_dek(kp, wrapped, project_id)
+    })
+}
+
+/// Find and unwrap the project DEK matching `key_epoch` from `list` using any
+/// keypair in `keyring` (trying `preferred_fingerprint` first if given, then
+/// active, then archived). Returns `(dek, matched_fingerprint)`.
+pub fn unwrap_project_dek_with_keyring(
+    keyring: &AccountKeyring,
+    list: &WrappedDekList,
+    project_id: &str,
+    key_epoch: u32,
+    preferred_fingerprint: Option<&str>,
+) -> Result<(ProjectDek, String), E2eeError> {
+    if keyring.is_empty() {
+        return Err(E2eeError::NoMatchingDek(key_epoch));
+    }
+    decrypt_with_keyring(keyring, preferred_fingerprint, |kp| {
+        unwrap_project_dek(kp, list, project_id, key_epoch)
+    })
+}
+
+/// Decrypt a board revision asset (`file`, `top`, `bottom`, `model`, or `bom`)
+/// by unwrapping its epoch DEK from `deks` with `keyring` (trying
+/// `preferred_fingerprint`, then active, then archived keypairs) and verifying
+/// the canonical board+asset AAD. Returns `(plaintext, matched_fingerprint)`.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_revision_asset_with_keyring(
+    keyring: &AccountKeyring,
+    deks: &WrappedDekList,
+    publisher: &str,
+    project: &str,
+    board: &str,
+    asset: E2eeBlobAsset,
+    envelope: &E2eeEnvelope,
+    ciphertext: &[u8],
+    preferred_fingerprint: Option<&str>,
+) -> Result<(Vec<u8>, String), E2eeError> {
+    if envelope.blob_kind != asset.blob_kind() {
+        return Err(E2eeError::InvalidEnvelope(format!(
+            "asset '{}' expects blob_kind '{}', got '{}'",
+            asset.as_str(),
+            asset.blob_kind().as_str(),
+            envelope.blob_kind.as_str()
+        )));
+    }
+    envelope
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    let project_id = format!("{publisher}/{project}");
+    let (dek, used_fp) = unwrap_project_dek_with_keyring(
+        keyring,
+        deks,
+        &project_id,
+        envelope.key_epoch,
+        preferred_fingerprint,
+    )?;
+    let plaintext = decrypt_revision_asset(
+        &dek,
+        publisher,
+        project,
+        board,
+        asset,
+        envelope,
+        ciphertext,
+    )?;
+    Ok((plaintext, used_fp))
+}
+
+/// Decrypt a generic E2EE blob (`E2eeBlobKind`) by unwrapping its epoch DEK
+/// from `deks` with `keyring` (trying `preferred_fingerprint`, then active,
+/// then archived keypairs). Returns `(plaintext, matched_fingerprint)`.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_blob_with_keyring(
+    keyring: &AccountKeyring,
+    deks: &WrappedDekList,
+    project_id: &str,
+    scope_id: &str,
+    envelope: &E2eeEnvelope,
+    ciphertext: &[u8],
+    preferred_fingerprint: Option<&str>,
+) -> Result<(Vec<u8>, String), E2eeError> {
+    envelope
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    let (dek, used_fp) = unwrap_project_dek_with_keyring(
+        keyring,
+        deks,
+        project_id,
+        envelope.key_epoch,
+        preferred_fingerprint,
+    )?;
+    let plaintext = decrypt_blob(&dek, project_id, scope_id, envelope, ciphertext)?;
+    Ok((plaintext, used_fp))
+}
+
+/// Unwrap every `RecipientKind::Account` DEK across all epochs in `existing`
+/// that any keypair in `keyring` can decrypt, and re-wrap each one to
+/// `new_public_key_b64`.
+///
+/// Preserves each unwrapped entry's `(recipient_kind, recipient_id, key_epoch)`
+/// so Hub's UPSERT updates only this account's wrapped envelopes across all
+/// epochs without modifying collaborators' or org escrow entries.
+pub fn rewrap_project_deks_for_new_key(
+    keyring: &AccountKeyring,
+    existing: &WrappedDekList,
+    project_id: &str,
+    new_public_key_b64: &str,
+    expected_epoch: Option<u32>,
+) -> Result<RewrappedProjectDeks, E2eeError> {
+    validate_x25519_public_key_b64(new_public_key_b64)?;
+
+    let mut all_epochs = BTreeSet::new();
+    for entry in &existing.deks {
+        all_epochs.insert(entry.key_epoch);
+    }
+
+    let mut epochs_rewrapped_set = BTreeSet::new();
+    let mut seen_targets: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut rewrapped_deks = Vec::new();
+
+    for entry in &existing.deks {
+        if entry.recipient_kind != RecipientKind::Account {
+            continue;
+        }
+        let target_key = (entry.recipient_id.clone(), entry.key_epoch);
+        if seen_targets.contains(&target_key) {
+            continue;
+        }
+        if let Ok((dek, _used_fp)) = unwrap_dek_with_keyring(keyring, entry, project_id, None) {
+            let wrapped = wrap_dek(
+                &dek,
+                RecipientKind::Account,
+                &entry.recipient_id,
+                new_public_key_b64,
+                project_id,
+                entry.key_epoch,
+            )?;
+            rewrapped_deks.push(wrapped);
+            epochs_rewrapped_set.insert(entry.key_epoch);
+            seen_targets.insert(target_key);
+        }
+    }
+
+    let rewrapped = WrappedDekList {
+        deks: rewrapped_deks,
+        expected_epoch,
+    };
+    rewrapped
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+
+    let epochs_unaccessible = all_epochs
+        .difference(&epochs_rewrapped_set)
+        .copied()
+        .collect();
+    let epochs_rewrapped = epochs_rewrapped_set.into_iter().collect();
+
+    Ok(RewrappedProjectDeks {
+        rewrapped,
+        epochs_rewrapped,
+        epochs_unaccessible,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeychainArchiveBlob {
+    v: u8,
+    keys: Vec<String>,
+}
+
+impl Drop for KeychainArchiveBlob {
+    fn drop(&mut self) {
+        for key in &mut self.keys {
+            key.zeroize();
+        }
+    }
+}
+
+fn decode_stored_secret_b64(b64: &str) -> Result<AccountKeypair, E2eeError> {
+    let mut decoded = B64.decode(b64.trim()).map_err(|_| {
+        E2eeError::InvalidKey("stored keychain E2EE key is not valid base64".into())
+    })?;
+    let mut bytes: [u8; KEY_LEN] = decoded.as_slice().try_into().map_err(|_| {
+        decoded.zeroize();
+        E2eeError::InvalidKey(format!("stored keychain E2EE key must be {KEY_LEN} bytes"))
+    })?;
+    decoded.zeroize();
+    let kp = AccountKeypair::from_secret_bytes(bytes);
+    bytes.zeroize();
+    Ok(kp)
+}
 
 fn keychain_account_key(registry_url: &str) -> Result<String, E2eeError> {
     let endpoint = Endpoint::parse(registry_url)
@@ -1050,18 +1612,19 @@ pub(crate) fn load_keypair_from(
     let raw = store
         .get(E2EE_KEYCHAIN_SERVICE, &account)
         .map_err(|e| E2eeError::Keychain(e.to_string()))?;
-    let Some(b64) = raw else {
+    let Some(mut b64) = raw else {
         return Ok(None);
     };
-    let mut decoded = B64.decode(b64.trim()).map_err(|_| {
-        E2eeError::InvalidKey("stored keychain E2EE key is not valid base64".into())
-    })?;
-    let bytes: [u8; KEY_LEN] = decoded.as_slice().try_into().map_err(|_| {
-        decoded.zeroize();
-        E2eeError::InvalidKey(format!("stored keychain E2EE key must be {KEY_LEN} bytes"))
-    })?;
-    decoded.zeroize();
-    Ok(Some(AccountKeypair::from_secret_bytes(bytes)))
+    let res = decode_stored_secret_b64(&b64);
+    b64.zeroize();
+    res.map(Some)
+}
+
+pub(crate) fn load_active_keypair_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<Option<AccountKeypair>, E2eeError> {
+    load_keypair_from(store, registry_url)
 }
 
 pub(crate) fn store_keypair_in(
@@ -1088,6 +1651,280 @@ pub(crate) fn delete_keypair_from(
         .map_err(|e| E2eeError::Keychain(e.to_string()))
 }
 
+pub(crate) fn load_archived_keypairs_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<Vec<AccountKeypair>, E2eeError> {
+    let account = keychain_account_key(registry_url)?;
+    let raw = store
+        .get(E2EE_KEYCHAIN_ARCHIVE_SERVICE, &account)
+        .map_err(|e| E2eeError::Keychain(e.to_string()))?;
+    let Some(mut text) = raw else {
+        return Ok(Vec::new());
+    };
+    let parsed: Result<KeychainArchiveBlob, _> = serde_json::from_str(text.trim());
+    text.zeroize();
+    let blob = parsed.map_err(|e| {
+        E2eeError::InvalidKey(format!("stored keychain E2EE archive is corrupt: {e}"))
+    })?;
+    if blob.v != KEYCHAIN_ARCHIVE_VERSION {
+        return Err(E2eeError::Keychain(format!(
+            "unsupported keychain E2EE archive version {} (expected {KEYCHAIN_ARCHIVE_VERSION})",
+            blob.v
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut archived = Vec::with_capacity(blob.keys.len());
+    for entry in &blob.keys {
+        let kp = decode_stored_secret_b64(entry)?;
+        if seen.insert(kp.public_key_bytes()) {
+            archived.push(kp);
+        }
+    }
+    Ok(archived)
+}
+
+fn write_archived_keypairs_raw(
+    store: &dyn Store,
+    registry_url: &str,
+    archived: &[AccountKeypair],
+) -> Result<(), E2eeError> {
+    let account = keychain_account_key(registry_url)?;
+    if archived.is_empty() {
+        let _ = store
+            .delete(E2EE_KEYCHAIN_ARCHIVE_SERVICE, &account)
+            .map_err(|e| E2eeError::Keychain(e.to_string()))?;
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(archived.len());
+    let mut seen = BTreeSet::new();
+    for kp in archived {
+        if seen.insert(kp.public_key_bytes()) {
+            keys.push(B64.encode(kp.secret_bytes()));
+        }
+    }
+    let blob = KeychainArchiveBlob {
+        v: KEYCHAIN_ARCHIVE_VERSION,
+        keys,
+    };
+    let mut json = serde_json::to_string(&blob)
+        .map_err(|e| E2eeError::Keychain(format!("cannot encode E2EE archive: {e}")))?;
+    let res = store
+        .set(E2EE_KEYCHAIN_ARCHIVE_SERVICE, &account, &json)
+        .map_err(|e| E2eeError::Keychain(e.to_string()));
+    json.zeroize();
+    res
+}
+
+pub(crate) fn store_archived_keypairs_in(
+    store: &dyn Store,
+    registry_url: &str,
+    archived: &[AccountKeypair],
+) -> Result<(), E2eeError> {
+    if archived.len() > MAX_ARCHIVED_KEYPAIRS {
+        return Err(E2eeError::Keychain(format!(
+            "cannot archive more than {MAX_ARCHIVED_KEYPAIRS} previous E2EE keypairs for one Hub"
+        )));
+    }
+    write_archived_keypairs_raw(store, registry_url, archived)
+}
+
+pub(crate) fn delete_archived_keypairs_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<bool, E2eeError> {
+    let account = keychain_account_key(registry_url)?;
+    store
+        .delete(E2EE_KEYCHAIN_ARCHIVE_SERVICE, &account)
+        .map_err(|e| E2eeError::Keychain(e.to_string()))
+}
+
+pub(crate) fn clear_keyring_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<bool, E2eeError> {
+    let deleted_active = delete_keypair_from(store, registry_url)?;
+    let deleted_archive = delete_archived_keypairs_from(store, registry_url)?;
+    Ok(deleted_active || deleted_archive)
+}
+
+pub(crate) fn load_keyring_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<AccountKeyring, E2eeError> {
+    let active = load_active_keypair_from(store, registry_url)?;
+    let archived = load_archived_keypairs_from(store, registry_url)?;
+    Ok(AccountKeyring::new(active, archived))
+}
+
+pub(crate) fn load_all_decryption_keypairs_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<Vec<AccountKeypair>, E2eeError> {
+    let keyring = load_keyring_from(store, registry_url)?;
+    let mut out = Vec::with_capacity(keyring.len());
+    if let Some(active) = keyring.active {
+        out.push(active);
+    }
+    out.extend(keyring.archived);
+    Ok(out)
+}
+
+pub(crate) fn export_recovery_key_for_active_from(
+    store: &dyn Store,
+    registry_url: &str,
+) -> Result<Option<ExportedRecoveryKey>, E2eeError> {
+    Ok(load_active_keypair_from(store, registry_url)?
+        .as_ref()
+        .map(ExportedRecoveryKey::from_keypair))
+}
+
+pub(crate) fn activate_and_archive_previous_in(
+    store: &dyn Store,
+    registry_url: &str,
+    new_keypair: &AccountKeypair,
+) -> Result<RotationActivation, E2eeError> {
+    let _ = keychain_account_key(registry_url)?;
+    let previous = load_active_keypair_from(store, registry_url)?;
+    let mut archived = load_archived_keypairs_from(store, registry_url)?;
+    let new_pub = new_keypair.public_key_bytes();
+
+    match previous {
+        Some(prev) if prev.public_key_bytes() == new_pub => {
+            // Already active; strip any stale duplicate of the active key from the archive.
+            let before = archived.len();
+            archived.retain(|kp| kp.public_key_bytes() != new_pub);
+            if archived.len() != before {
+                store_archived_keypairs_in(store, registry_url, &archived)?;
+            }
+            Ok(RotationActivation {
+                active_fingerprint: new_keypair.fingerprint(),
+                active_public_key_b64: new_keypair.public_key_b64(),
+                archived_previous_fingerprint: None,
+                archived_count: archived.len(),
+            })
+        }
+        Some(prev) => {
+            let prev_pub = prev.public_key_bytes();
+            let prev_fp = prev.fingerprint();
+            let new_was_archived = archived.iter().any(|kp| kp.public_key_bytes() == new_pub);
+
+            // Compute final archive state first to check capacity before any write.
+            let mut final_archived = archived.clone();
+            final_archived.retain(|kp| {
+                let p = kp.public_key_bytes();
+                p != prev_pub && p != new_pub
+            });
+            if final_archived.len() >= MAX_ARCHIVED_KEYPAIRS {
+                return Err(E2eeError::Keychain(format!(
+                    "archived E2EE keyring is full ({MAX_ARCHIVED_KEYPAIRS} previous keys); refusing to rotate without discarding an older key"
+                )));
+            }
+            final_archived.insert(0, prev.clone());
+
+            // Crash-safe two-step write:
+            // 1. Archive `prev` FIRST (keeping `new_keypair` in archive too if it
+            //    was already there, so a failure writing `active` loses neither key).
+            // 2. Promote `new_keypair` to `E2EE_KEYCHAIN_SERVICE`.
+            // 3. If `new_keypair` was previously archived, strip its duplicate copy
+            //    from the archive only AFTER `active` is durably updated.
+            if new_was_archived {
+                archived.retain(|kp| kp.public_key_bytes() != prev_pub);
+                archived.insert(0, prev);
+                write_archived_keypairs_raw(store, registry_url, &archived)?;
+            } else {
+                store_archived_keypairs_in(store, registry_url, &final_archived)?;
+            }
+            store_keypair_in(store, registry_url, new_keypair)?;
+            if new_was_archived {
+                let _ = store_archived_keypairs_in(store, registry_url, &final_archived);
+            }
+
+            Ok(RotationActivation {
+                active_fingerprint: new_keypair.fingerprint(),
+                active_public_key_b64: new_keypair.public_key_b64(),
+                archived_previous_fingerprint: Some(prev_fp),
+                archived_count: final_archived.len(),
+            })
+        }
+        None => {
+            let new_was_archived = archived.iter().any(|kp| kp.public_key_bytes() == new_pub);
+            store_keypair_in(store, registry_url, new_keypair)?;
+            if new_was_archived {
+                archived.retain(|kp| kp.public_key_bytes() != new_pub);
+                let _ = store_archived_keypairs_in(store, registry_url, &archived);
+            }
+            Ok(RotationActivation {
+                active_fingerprint: new_keypair.fingerprint(),
+                active_public_key_b64: new_keypair.public_key_b64(),
+                archived_previous_fingerprint: None,
+                archived_count: archived.len(),
+            })
+        }
+    }
+}
+
+pub(crate) fn rotate_local_keypair_preserving_archive_in(
+    store: &dyn Store,
+    registry_url: &str,
+    staged: &StagedKeypair,
+) -> Result<RotationActivation, E2eeError> {
+    activate_and_archive_previous_in(store, registry_url, staged.keypair())
+}
+
+/// Read the active account X25519 E2EE keypair from the OS keychain for
+/// `registry_url` (100% backward-compatible with legacy single-keypair entries).
+pub fn load_active_keypair(registry_url: &str) -> Result<Option<AccountKeypair>, E2eeError> {
+    load_active_keypair_from(&Keychain, registry_url)
+}
+
+/// Read all archived previous X25519 E2EE keypairs from the OS keychain for
+/// `registry_url` (most-recently-archived first).
+pub fn load_archived_keypairs(registry_url: &str) -> Result<Vec<AccountKeypair>, E2eeError> {
+    load_archived_keypairs_from(&Keychain, registry_url)
+}
+
+/// Read all decryption keypairs from the OS keychain for `registry_url`:
+/// active keypair first (if present), followed by all archived previous keypairs
+/// in most-recently-archived-first order.
+pub fn load_all_decryption_keypairs(registry_url: &str) -> Result<Vec<AccountKeypair>, E2eeError> {
+    load_all_decryption_keypairs_from(&Keychain, registry_url)
+}
+
+/// Load the full [`AccountKeyring`] (active + archived keypairs) from the OS
+/// keychain for `registry_url`.
+pub fn load_keyring(registry_url: &str) -> Result<AccountKeyring, E2eeError> {
+    load_keyring_from(&Keychain, registry_url)
+}
+
+/// Promote `new_keypair` to active in the OS keychain while archiving any
+/// previous active keypair under [`E2EE_KEYCHAIN_ARCHIVE_SERVICE`] first.
+///
+/// Call this ONLY after Hub confirms `PUT /v1/account/e2ee/keys` (`SYNC-01`).
+pub fn activate_and_archive_previous(
+    registry_url: &str,
+    new_keypair: &AccountKeypair,
+) -> Result<RotationActivation, E2eeError> {
+    activate_and_archive_previous_in(&Keychain, registry_url, new_keypair)
+}
+
+/// Promote a [`StagedKeypair`] to active in the OS keychain while preserving
+/// the previous active keypair in the archive (`SYNC-01` phase 2).
+pub fn rotate_local_keypair_preserving_archive(
+    registry_url: &str,
+    staged: &StagedKeypair,
+) -> Result<RotationActivation, E2eeError> {
+    rotate_local_keypair_preserving_archive_in(&Keychain, registry_url, staged)
+}
+
+/// Re-derive and export the Recovery Key (24-word phrase + `SSK1-...` hex key)
+/// for the currently active OS keychain keypair (`SYNC-03` "Show Recovery Key").
+pub fn export_recovery_key_for_active(
+    registry_url: &str,
+) -> Result<Option<ExportedRecoveryKey>, E2eeError> {
+    export_recovery_key_for_active_from(&Keychain, registry_url)
+}
+
 /// Read the account's X25519 E2EE keypair from the OS keychain for `registry_url`.
 pub fn keychain_load_keypair(registry_url: &str) -> Result<Option<AccountKeypair>, E2eeError> {
     load_keypair_from(&Keychain, registry_url)
@@ -1106,9 +1943,20 @@ pub fn keychain_has_keypair(registry_url: &str) -> bool {
     matches!(keychain_load_keypair(registry_url), Ok(Some(_)))
 }
 
-/// Delete the account's X25519 E2EE keypair from the OS keychain for `registry_url`.
+/// Delete the account's active X25519 E2EE keypair from the OS keychain for `registry_url`.
 pub fn keychain_delete_keypair(registry_url: &str) -> Result<bool, E2eeError> {
     delete_keypair_from(&Keychain, registry_url)
+}
+
+/// Delete only the archived previous X25519 E2EE keypairs from the OS keychain for `registry_url`.
+pub fn keychain_delete_archived_keypairs(registry_url: &str) -> Result<bool, E2eeError> {
+    delete_archived_keypairs_from(&Keychain, registry_url)
+}
+
+/// Delete both the active and all archived X25519 E2EE keypairs from the OS
+/// keychain for `registry_url`.
+pub fn keychain_clear_keyring(registry_url: &str) -> Result<bool, E2eeError> {
+    clear_keyring_from(&Keychain, registry_url)
 }
 
 // ---------------------------------------------------------------------------
@@ -3569,6 +4417,609 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_single_keypair_entry_loads_cleanly_through_keyring_apis()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Memory::default();
+        let url = "https://hub.sparksmith.io/";
+        let legacy_kp = AccountKeypair::generate()?;
+
+        // Simulate a legacy v0.3.x keychain entry: raw base64 secret under
+        // `E2EE_KEYCHAIN_SERVICE` with no archive service entry at all.
+        store.set(
+            E2EE_KEYCHAIN_SERVICE,
+            "https://hub.sparksmith.io",
+            &B64.encode(legacy_kp.secret_bytes()),
+        )?;
+
+        let active = load_active_keypair_from(&store, url)?.ok_or("expected legacy active key")?;
+        assert_eq!(active.public_key_bytes(), legacy_kp.public_key_bytes());
+        assert_eq!(active.fingerprint(), legacy_kp.fingerprint());
+
+        let archived = load_archived_keypairs_from(&store, url)?;
+        assert!(archived.is_empty());
+
+        let all = load_all_decryption_keypairs_from(&store, url)?;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].public_key_bytes(), legacy_kp.public_key_bytes());
+
+        let keyring = load_keyring_from(&store, url)?;
+        assert_eq!(keyring.len(), 1);
+        assert!(!keyring.is_empty());
+        assert!(keyring.archived().is_empty());
+        assert_eq!(
+            keyring
+                .find_by_fingerprint(&legacy_kp.fingerprint().to_ascii_lowercase())
+                .map(AccountKeypair::public_key_bytes),
+            Some(legacy_kp.public_key_bytes())
+        );
+        assert_eq!(
+            keyring
+                .find_by_public_key_b64(&legacy_kp.public_key_b64())
+                .map(AccountKeypair::public_key_bytes),
+            Some(legacy_kp.public_key_bytes())
+        );
+
+        let dek = ProjectDek::generate()?;
+        let deks = wrap_dek_for_recipients(
+            &dek,
+            "maker/legacy-board",
+            1,
+            &[DekRecipient {
+                kind: RecipientKind::Account,
+                id: "acct-maker".into(),
+                x25519_pub_b64: legacy_kp.public_key_b64(),
+            }],
+        )?;
+        let (env, ct) = encrypt_revision_asset(
+            &dek,
+            "maker",
+            "legacy-board",
+            "main",
+            E2eeBlobAsset::File,
+            1,
+            b"legacy-v037-project-bytes",
+        )?;
+        let (pt, matched_fp) = decrypt_revision_asset_with_keyring(
+            &keyring,
+            &deks,
+            "maker",
+            "legacy-board",
+            "main",
+            E2eeBlobAsset::File,
+            &env,
+            &ct,
+            None,
+        )?;
+        assert_eq!(pt, b"legacy-v037-project-bytes");
+        assert_eq!(matched_fp, legacy_kp.fingerprint());
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_archives_previous_keypairs_and_decrypts_old_projects_after_multiple_rotations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Memory::default();
+        let url = "https://hub.sparksmith.io";
+
+        // Initial active keypair (kp1).
+        let kp1 = AccountKeypair::generate()?;
+        store_keypair_in(&store, url, &kp1)?;
+
+        // Project A: Viewer-only project wrapped ONLY to kp1 (never re-wrapped on rotation).
+        let dek_a = ProjectDek::generate()?;
+        let deks_a = wrap_dek_for_recipients(
+            &dek_a,
+            "org/viewer-only-a",
+            1,
+            &[DekRecipient {
+                kind: RecipientKind::Account,
+                id: "acct-viewer".into(),
+                x25519_pub_b64: kp1.public_key_b64(),
+            }],
+        )?;
+        let (env_a, ct_a) = encrypt_revision_asset(
+            &dek_a,
+            "org",
+            "viewer-only-a",
+            "main",
+            E2eeBlobAsset::File,
+            1,
+            b"viewer-only-project-a",
+        )?;
+
+        // Rotation #1: kp1 -> kp2 (stage first, confirm active is still kp1 before activation).
+        let staged2 = generate_staged_keypair()?;
+        assert_eq!(
+            load_active_keypair_from(&store, url)?
+                .ok_or("active before rot1")?
+                .public_key_bytes(),
+            kp1.public_key_bytes()
+        );
+        let rot1 = rotate_local_keypair_preserving_archive_in(&store, url, &staged2)?;
+        assert_eq!(rot1.active_fingerprint, staged2.fingerprint());
+        assert_eq!(rot1.archived_previous_fingerprint, Some(kp1.fingerprint()));
+        assert_eq!(rot1.archived_count, 1);
+
+        // Project B: wrapped ONLY to kp2 (plus a generic review-note blob).
+        let dek_b = ProjectDek::generate()?;
+        let deks_b = wrap_dek_for_recipients(
+            &dek_b,
+            "org/project-b",
+            2,
+            &[DekRecipient {
+                kind: RecipientKind::Account,
+                id: "acct-viewer".into(),
+                x25519_pub_b64: staged2.public_key_b64(),
+            }],
+        )?;
+        let (env_b, ct_b) = encrypt_blob(
+            &dek_b,
+            "org/project-b",
+            "note-42",
+            E2eeBlobKind::ReviewNote,
+            2,
+            b"review-note-from-kp2-era",
+        )?;
+
+        // Rotation #2: kp2 -> kp3.
+        let staged3 = generate_staged_keypair()?;
+        let rot2 = rotate_local_keypair_preserving_archive_in(&store, url, &staged3)?;
+        assert_eq!(rot2.active_fingerprint, staged3.fingerprint());
+        assert_eq!(
+            rot2.archived_previous_fingerprint,
+            Some(staged2.fingerprint())
+        );
+        assert_eq!(rot2.archived_count, 2);
+
+        // Project C: wrapped to the new active keypair kp3.
+        let dek_c = ProjectDek::generate()?;
+        let deks_c = wrap_dek_for_recipients(
+            &dek_c,
+            "org/project-c",
+            1,
+            &[DekRecipient {
+                kind: RecipientKind::Account,
+                id: "acct-viewer".into(),
+                x25519_pub_b64: staged3.public_key_b64(),
+            }],
+        )?;
+        let (env_c, ct_c) = encrypt_revision_asset(
+            &dek_c,
+            "org",
+            "project-c",
+            "main",
+            E2eeBlobAsset::File,
+            1,
+            b"active-project-c",
+        )?;
+
+        // Verify decryption keypair ordering: active (kp3), then most-recent archived (kp2, kp1).
+        let all = load_all_decryption_keypairs_from(&store, url)?;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].public_key_bytes(), staged3.keypair().public_key_bytes());
+        assert_eq!(all[1].public_key_bytes(), staged2.keypair().public_key_bytes());
+        assert_eq!(all[2].public_key_bytes(), kp1.public_key_bytes());
+
+        // Legacy active-only loader still reads kp3 transparently.
+        let legacy_active = load_keypair_from(&store, url)?.ok_or("legacy active")?;
+        assert_eq!(
+            legacy_active.public_key_bytes(),
+            staged3.keypair().public_key_bytes()
+        );
+
+        let keyring = load_keyring_from(&store, url)?;
+        assert_eq!(
+            keyring.archived_fingerprints(),
+            vec![staged2.fingerprint(), kp1.fingerprint()]
+        );
+
+        // All three projects decrypt seamlessly via the keyring!
+        let (pt_c, fp_c) = decrypt_revision_asset_with_keyring(
+            &keyring,
+            &deks_c,
+            "org",
+            "project-c",
+            "main",
+            E2eeBlobAsset::File,
+            &env_c,
+            &ct_c,
+            None,
+        )?;
+        assert_eq!(pt_c, b"active-project-c");
+        assert_eq!(fp_c, staged3.fingerprint());
+
+        let (pt_b, fp_b) = decrypt_blob_with_keyring(
+            &keyring,
+            &deks_b,
+            "org/project-b",
+            "note-42",
+            &env_b,
+            &ct_b,
+            None,
+        )?;
+        assert_eq!(pt_b, b"review-note-from-kp2-era");
+        assert_eq!(fp_b, staged2.fingerprint());
+
+        let (pt_a, fp_a) = decrypt_revision_asset_with_keyring(
+            &keyring,
+            &deks_a,
+            "org",
+            "viewer-only-a",
+            "main",
+            E2eeBlobAsset::File,
+            &env_a,
+            &ct_a,
+            None,
+        )?;
+        assert_eq!(pt_a, b"viewer-only-project-a");
+        assert_eq!(fp_a, kp1.fingerprint());
+
+        // Hinting kp1's fingerprint tries kp1 first without touching kp3/kp2.
+        let mut tried = Vec::new();
+        let (unwrapped_a, hinted_fp) =
+            decrypt_with_keyring(&keyring, Some(&kp1.fingerprint()), |kp| {
+                tried.push(kp.fingerprint());
+                unwrap_project_dek(kp, &deks_a, "org/viewer-only-a", 1)
+            })?;
+        assert_eq!(unwrapped_a.as_bytes(), dek_a.as_bytes());
+        assert_eq!(hinted_fp, kp1.fingerprint());
+        assert_eq!(tried, vec![kp1.fingerprint()]);
+
+        // Clearing keyring removes both active and archived entries.
+        assert!(clear_keyring_from(&store, url)?);
+        assert!(load_keyring_from(&store, url)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rewrap_project_deks_across_multiple_epochs_decrypts_with_new_keypair_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let old_kp = AccountKeypair::generate()?;
+        let collab_kp = AccountKeypair::generate()?;
+        let escrow_kp = AccountKeypair::generate()?;
+        let staged = generate_staged_keypair()?;
+
+        let wire = staged.to_wire_public_keys(None, Some(1_770_000_123));
+        wire.check()?;
+        assert_eq!(wire.x25519_pub_b64, staged.public_key_b64());
+        assert_eq!(wire.expected_updated_at, Some(1_770_000_123));
+
+        let project_id = "acme/flight-ctrl";
+        let dek1 = ProjectDek::generate()?;
+        let dek2 = ProjectDek::generate()?;
+        let dek3 = ProjectDek::generate()?;
+
+        let epoch1 = wrap_dek_for_recipients(
+            &dek1,
+            project_id,
+            1,
+            &[
+                DekRecipient {
+                    kind: RecipientKind::Account,
+                    id: "acct-owner".into(),
+                    x25519_pub_b64: old_kp.public_key_b64(),
+                },
+                DekRecipient {
+                    kind: RecipientKind::Account,
+                    id: "acct-collab".into(),
+                    x25519_pub_b64: collab_kp.public_key_b64(),
+                },
+                DekRecipient {
+                    kind: RecipientKind::OrgEscrow,
+                    id: "org-acme".into(),
+                    x25519_pub_b64: escrow_kp.public_key_b64(),
+                },
+            ],
+        )?;
+        let epoch2 = wrap_dek_for_recipients(
+            &dek2,
+            project_id,
+            2,
+            &[
+                DekRecipient {
+                    kind: RecipientKind::Account,
+                    id: "acct-owner".into(),
+                    x25519_pub_b64: old_kp.public_key_b64(),
+                },
+                DekRecipient {
+                    kind: RecipientKind::Account,
+                    id: "acct-collab".into(),
+                    x25519_pub_b64: collab_kp.public_key_b64(),
+                },
+                DekRecipient {
+                    kind: RecipientKind::OrgEscrow,
+                    id: "org-acme".into(),
+                    x25519_pub_b64: escrow_kp.public_key_b64(),
+                },
+            ],
+        )?;
+        // Epoch 3 wrapped only to collaborator (not accessible to owner's keyring).
+        let epoch3 = wrap_dek_for_recipients(
+            &dek3,
+            project_id,
+            3,
+            &[DekRecipient {
+                kind: RecipientKind::Account,
+                id: "acct-collab".into(),
+                x25519_pub_b64: collab_kp.public_key_b64(),
+            }],
+        )?;
+
+        let mut existing = WrappedDekList::default();
+        existing.deks.extend(epoch1.deks);
+        existing.deks.extend(epoch2.deks);
+        existing.deks.extend(epoch3.deks);
+
+        // Encrypt revisions under epoch 1 and epoch 2.
+        let (env1, ct1) = encrypt_revision_asset(
+            &dek1,
+            "acme",
+            "flight-ctrl",
+            "main",
+            E2eeBlobAsset::File,
+            1,
+            b"rev-epoch-1-bytes",
+        )?;
+        let (env2, ct2) = encrypt_revision_asset(
+            &dek2,
+            "acme",
+            "flight-ctrl",
+            "main",
+            E2eeBlobAsset::File,
+            2,
+            b"rev-epoch-2-bytes",
+        )?;
+
+        let old_keyring = AccountKeyring::new(Some(old_kp.clone()), Vec::new());
+        let result = rewrap_project_deks_for_new_key(
+            &old_keyring,
+            &existing,
+            project_id,
+            &staged.public_key_b64(),
+            Some(2),
+        )?;
+
+        assert_eq!(result.epochs_rewrapped, vec![1, 2]);
+        assert_eq!(result.epochs_unaccessible, vec![3]);
+        assert_eq!(result.rewrapped.expected_epoch, Some(2));
+        assert_eq!(result.rewrapped.deks.len(), 2);
+        assert!(result.rewrapped.deks.iter().all(|d| {
+            d.recipient_kind == RecipientKind::Account && d.recipient_id == "acct-owner"
+        }));
+
+        // New keypair ALONE (without archive) unwraps both epochs and decrypts both revisions.
+        let new_only_keyring = AccountKeyring::new(Some(staged.keypair().clone()), Vec::new());
+        let (pt1, fp1) = decrypt_revision_asset_with_keyring(
+            &new_only_keyring,
+            &result.rewrapped,
+            "acme",
+            "flight-ctrl",
+            "main",
+            E2eeBlobAsset::File,
+            &env1,
+            &ct1,
+            None,
+        )?;
+        let (pt2, fp2) = decrypt_revision_asset_with_keyring(
+            &new_only_keyring,
+            &result.rewrapped,
+            "acme",
+            "flight-ctrl",
+            "main",
+            E2eeBlobAsset::File,
+            &env2,
+            &ct2,
+            None,
+        )?;
+        assert_eq!(pt1, b"rev-epoch-1-bytes");
+        assert_eq!(fp1, staged.fingerprint());
+        assert_eq!(pt2, b"rev-epoch-2-bytes");
+        assert_eq!(fp2, staged.fingerprint());
+
+        // Old keypair can no longer unwrap the newly re-wrapped DEKs.
+        assert!(unwrap_project_dek(&old_kp, &result.rewrapped, project_id, 1).is_err());
+        assert!(unwrap_project_dek(&old_kp, &result.rewrapped, project_id, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_mid_rotation_never_mutates_or_destroys_active_keypair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FaultyStore {
+            inner: Memory,
+            fail_archive_set: AtomicBool,
+            fail_active_set: AtomicBool,
+        }
+
+        impl Store for FaultyStore {
+            fn get(&self, service: &str, account: &str) -> crate::Result<Option<String>> {
+                self.inner.get(service, account)
+            }
+            fn set(&self, service: &str, account: &str, text: &str) -> crate::Result<()> {
+                if service == E2EE_KEYCHAIN_ARCHIVE_SERVICE
+                    && self.fail_archive_set.load(Ordering::SeqCst)
+                {
+                    return Err(crate::Error::Config(
+                        "simulated archive keychain write failure".into(),
+                    ));
+                }
+                if service == E2EE_KEYCHAIN_SERVICE && self.fail_active_set.load(Ordering::SeqCst) {
+                    return Err(crate::Error::Config(
+                        "simulated active keychain write failure".into(),
+                    ));
+                }
+                self.inner.set(service, account, text)
+            }
+            fn delete(&self, service: &str, account: &str) -> crate::Result<bool> {
+                self.inner.delete(service, account)
+            }
+        }
+
+        let store = FaultyStore {
+            inner: Memory::default(),
+            fail_archive_set: AtomicBool::new(false),
+            fail_active_set: AtomicBool::new(false),
+        };
+        let url = "https://hub.sparksmith.io";
+        let kp1 = AccountKeypair::generate()?;
+        store_keypair_in(&store, url, &kp1)?;
+
+        // Phase 1 failure: staged key generated, Hub rejects PUT -> activation never called.
+        let staged = generate_staged_keypair()?;
+        let active_after_stage = load_active_keypair_from(&store, url)?.ok_or("active")?;
+        assert_eq!(active_after_stage.public_key_bytes(), kp1.public_key_bytes());
+        assert!(load_archived_keypairs_from(&store, url)?.is_empty());
+
+        // Phase 2 failure A: archive write fails -> active keypair MUST remain kp1 untouched.
+        store.fail_archive_set.store(true, Ordering::SeqCst);
+        assert!(rotate_local_keypair_preserving_archive_in(&store, url, &staged).is_err());
+        let active_after_arch_err = load_active_keypair_from(&store, url)?.ok_or("active")?;
+        assert_eq!(
+            active_after_arch_err.public_key_bytes(),
+            kp1.public_key_bytes()
+        );
+        assert!(load_archived_keypairs_from(&store, url)?.is_empty());
+        store.fail_archive_set.store(false, Ordering::SeqCst);
+
+        // Phase 2 failure B: archive write succeeds, active write fails -> active keypair MUST
+        // STILL be kp1, and loading all decryption keypairs deduplicates kp1 cleanly.
+        store.fail_active_set.store(true, Ordering::SeqCst);
+        assert!(rotate_local_keypair_preserving_archive_in(&store, url, &staged).is_err());
+        let active_after_act_err = load_active_keypair_from(&store, url)?.ok_or("active")?;
+        assert_eq!(
+            active_after_act_err.public_key_bytes(),
+            kp1.public_key_bytes()
+        );
+        let deduped = load_all_decryption_keypairs_from(&store, url)?;
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].public_key_bytes(), kp1.public_key_bytes());
+        store.fail_active_set.store(false, Ordering::SeqCst);
+
+        // Retry after transient failure succeeds cleanly: staged becomes active, kp1 archived once.
+        let ok = rotate_local_keypair_preserving_archive_in(&store, url, &staged)?;
+        assert_eq!(ok.active_fingerprint, staged.fingerprint());
+        assert_eq!(ok.archived_previous_fingerprint, Some(kp1.fingerprint()));
+        assert_eq!(ok.archived_count, 1);
+
+        // Re-activating the already-active keypair is an idempotent no-op.
+        let noop = activate_and_archive_previous_in(&store, url, staged.keypair())?;
+        assert_eq!(noop.active_fingerprint, staged.fingerprint());
+        assert_eq!(noop.archived_previous_fingerprint, None);
+        assert_eq!(noop.archived_count, 1);
+
+        // Re-activating previously archived kp1 while active write fails keeps BOTH keys intact.
+        store.fail_active_set.store(true, Ordering::SeqCst);
+        assert!(activate_and_archive_previous_in(&store, url, &kp1).is_err());
+        let keyring_mid = load_keyring_from(&store, url)?;
+        assert_eq!(
+            keyring_mid.active().map(AccountKeypair::public_key_bytes),
+            Some(staged.keypair().public_key_bytes())
+        );
+        assert!(keyring_mid.find_by_fingerprint(&kp1.fingerprint()).is_some());
+        store.fail_active_set.store(false, Ordering::SeqCst);
+
+        // Completing re-activation promotes kp1 and keeps staged archived.
+        let swapped = activate_and_archive_previous_in(&store, url, &kp1)?;
+        assert_eq!(swapped.active_fingerprint, kp1.fingerprint());
+        assert_eq!(
+            swapped.archived_previous_fingerprint,
+            Some(staged.fingerprint())
+        );
+        assert_eq!(swapped.archived_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn export_recovery_key_for_active_round_trip_and_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Memory::default();
+        let url = "https://hub.sparksmith.io";
+
+        // Empty keychain returns None.
+        assert!(export_recovery_key_for_active_from(&store, url)?.is_none());
+
+        let kp1 = AccountKeypair::generate()?;
+        let other_kp = AccountKeypair::generate()?;
+        store_keypair_in(&store, url, &kp1)?;
+
+        let exported =
+            export_recovery_key_for_active_from(&store, url)?.ok_or("expected exported key")?;
+        assert_eq!(exported.fingerprint, kp1.fingerprint());
+        assert_eq!(exported.public_key_b64, kp1.public_key_b64());
+
+        let phrase = exported.phrase();
+        let hex_key = exported.hex_key();
+        assert_eq!(exported.words().len(), 24);
+        assert!(hex_key.starts_with("SSK1-"));
+
+        // Debug output must never leak recovery phrase or hex key.
+        let dbg = format!("{exported:?}");
+        assert!(!dbg.contains(&phrase));
+        assert!(!dbg.contains(&hex_key));
+        assert!(dbg.contains(&kp1.fingerprint()));
+
+        // Verification succeeds for matching phrase/hex and fails for another keypair's phrase.
+        exported.verify(&phrase)?;
+        exported.verify(&hex_key)?;
+        assert!(exported.verify(&other_kp.export_recovery_key().to_phrase()).is_err());
+
+        // Round-trip restore reproduces exact keypair.
+        let from_phrase = AccountKeypair::from_recovery_key(&phrase)?;
+        let from_hex = AccountKeypair::from_recovery_key(&hex_key)?;
+        assert_eq!(from_phrase.secret_bytes(), kp1.secret_bytes());
+        assert_eq!(from_hex.secret_bytes(), kp1.secret_bytes());
+
+        // After rotation, export reflects the newly active keypair (not the archived one).
+        let staged2 = generate_staged_keypair()?;
+        rotate_local_keypair_preserving_archive_in(&store, url, &staged2)?;
+        let exported2 =
+            export_recovery_key_for_active_from(&store, url)?.ok_or("expected exported key 2")?;
+        assert_eq!(exported2.fingerprint, staged2.fingerprint());
+        assert!(exported2.verify(&phrase).is_err());
+        exported2.verify(&staged2.recovery_key().to_phrase())?;
+        Ok(())
+    }
+
+    #[test]
+    fn archive_capacity_limit_refuses_silently_dropping_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Memory::default();
+        let url = "https://hub.sparksmith.io";
+
+        let initial = AccountKeypair::generate()?;
+        store_keypair_in(&store, url, &initial)?;
+
+        let mut last_active = initial;
+        for _ in 0..MAX_ARCHIVED_KEYPAIRS {
+            let next = generate_staged_keypair()?;
+            let res = rotate_local_keypair_preserving_archive_in(&store, url, &next)?;
+            assert_eq!(res.active_fingerprint, next.fingerprint());
+            last_active = next.keypair().clone();
+        }
+        assert_eq!(
+            load_archived_keypairs_from(&store, url)?.len(),
+            MAX_ARCHIVED_KEYPAIRS
+        );
+
+        // One more rotation must be refused rather than silently dropping the oldest key.
+        let overflow = generate_staged_keypair()?;
+        assert!(rotate_local_keypair_preserving_archive_in(&store, url, &overflow).is_err());
+        assert_eq!(
+            load_active_keypair_from(&store, url)?
+                .ok_or("active after overflow refusal")?
+                .public_key_bytes(),
+            last_active.public_key_bytes()
+        );
+        assert_eq!(
+            load_archived_keypairs_from(&store, url)?.len(),
+            MAX_ARCHIVED_KEYPAIRS
+        );
         Ok(())
     }
 }

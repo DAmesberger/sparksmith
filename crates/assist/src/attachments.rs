@@ -304,10 +304,11 @@ pub fn append_attachments_to_parts(
             AttachmentKind::Folder => {
                 summary.folder_count += 1;
                 let manifest = list_folder_manifest(path);
+                let tool_hint = "Explore the granted folder tree with `query assist.folder_list`, `query assist.folder_search`, and `query assist.file_read`, and open any `.pdf` inside on demand via `query assist.document_text {\"path\": \"...\"}` or `query assist.document_page {\"path\": \"...\", \"page\": N}`.";
                 if manifest.entries.is_empty() {
                     let _ = writeln!(
                         body,
-                        "- @{name}/ (Folder, path: {}, read access granted — empty).",
+                        "- @{name}/ (Folder, path: {}, read access granted — empty). {tool_hint}",
                         path.display()
                     );
                 } else {
@@ -318,7 +319,7 @@ pub fn append_attachments_to_parts(
                     };
                     let _ = writeln!(
                         body,
-                        "- @{name}/ (Folder, path: {}, read access granted — {} entries shown{extra}):",
+                        "- @{name}/ (Folder, path: {}, read access granted — {} entries shown{extra}). {tool_hint}",
                         path.display(),
                         manifest.entries.len()
                     );
@@ -624,6 +625,11 @@ mod tests {
         assert!(text.contains("@requirements.md (Text"));
         assert!(text.contains("# Board Spec"));
         assert!(text.contains("@ref_docs/ (Folder"));
+        assert!(text.contains("assist.folder_list"));
+        assert!(text.contains("assist.folder_search"));
+        assert!(text.contains("assist.file_read"));
+        assert!(text.contains("assist.document_text"));
+        assert!(text.contains("assist.document_page"));
         assert!(text.contains("bom.csv"));
         assert!(text.contains("sub/notes.txt"));
         assert!(!text.contains(".hidden"));

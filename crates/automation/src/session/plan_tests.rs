@@ -950,3 +950,183 @@ fn block_arrange_verb_packs_block_atomically_without_overlap() -> Fallible<()> {
 
     Ok(())
 }
+
+#[test]
+fn explicit_pose_accepts_layer_alias_and_apply_option_resolves_cached_option_id() -> Fallible<()> {
+    use crate::session::plan::ExplicitPose;
+    use sparksmith_core::model::Layer;
+
+    // 1. ExplicitPose deserializes `"layer": "top"` and `"layer": "bottom"` as `side`.
+    let pose_top: ExplicitPose = serde_json::from_value(json!({
+        "instance": 1,
+        "position": [12.5, 24.0],
+        "rotation_deg": 90.0,
+        "layer": "top"
+    }))?;
+    assert_eq!(pose_top.side, Layer::Top);
+    let pose_bottom: ExplicitPose = serde_json::from_value(json!({
+        "instance": 2,
+        "position": [30.0, 15.0],
+        "layer": "bottom"
+    }))?;
+    assert_eq!(pose_bottom.side, Layer::Bottom);
+
+    let mut session = Session::fixture(Engine::demo()?);
+
+    // 2. Calling plan.apply_option with option_id before sampling fails cleanly.
+    let rev0 = session.engine().revision();
+    let missing_cache = session.dispatch(json!({
+        "command": "plan.apply_option",
+        "params": {
+            "expected_revision": rev0,
+            "option_id": "option_a"
+        }
+    }));
+    assert_eq!(missing_cache["ok"], false, "{missing_cache}");
+    assert!(
+        missing_cache["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("plan.sample_placements"),
+        "{missing_cache}"
+    );
+
+    // 3. Sample placements and commit via option_id without passing `poses`.
+    let sampled = session.dispatch(json!({
+        "command": "plan.sample_placements",
+        "params": {
+            "relocate_unlocked": true,
+            "batch_size": 32,
+            "num_steps": 8,
+            "seed": 17
+        }
+    }));
+    assert_eq!(sampled["ok"], true, "{sampled}");
+    let options = sampled["result"]["options"]
+        .as_array()
+        .ok_or("options array")?;
+    assert!(!options.is_empty(), "{sampled}");
+    let expected_placed = options[0]["plan"]["placed"]
+        .as_array()
+        .ok_or("option_a placed array")?;
+    assert!(!expected_placed.is_empty());
+
+    // Dry-run via human-readable label ("Option A") leaves revision unchanged.
+    let dry = session.dispatch(json!({
+        "command": "plan.apply_option",
+        "params": {
+            "expected_revision": rev0,
+            "option_id": "Option A",
+            "dry_run": true
+        }
+    }));
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["result"]["revision"], rev0);
+    assert_eq!(
+        dry["result"]["placed"].as_array().map(Vec::len),
+        Some(expected_placed.len())
+    );
+
+    // Commit exact poses via `option_id: "option_a"` with no `poses` field.
+    let applied = session.dispatch(json!({
+        "command": "plan.apply_option",
+        "params": {
+            "expected_revision": rev0,
+            "option_id": "option_a"
+        }
+    }));
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["revision"], rev0 + 1);
+    assert_eq!(
+        applied["result"]["placed"].as_array().map(Vec::len),
+        Some(expected_placed.len())
+    );
+    for row in expected_placed {
+        let inst = row["instance"].as_u64().ok_or("instance")?;
+        let exp_x = row["position"]["x_nm"].as_i64().ok_or("x_nm")? as f64 / 1_000_000.0;
+        let exp_y = row["position"]["y_nm"].as_i64().ok_or("y_nm")? as f64 / 1_000_000.0;
+        let pl = session
+            .engine()
+            .project()
+            .placement_of(inst)
+            .ok_or("missing placement")?;
+        let pos = pl.position_mm();
+        assert!(
+            (pos[0] - exp_x).abs() < 1e-4 && (pos[1] - exp_y).abs() < 1e-4,
+            "instance {inst} position {pos:?} did not match cached option_a [{exp_x}, {exp_y}]"
+        );
+    }
+
+    // 4. Subsequent option_id apply at the new revision without re-sampling fails as stale cache.
+    let stale_cache = session.dispatch(json!({
+        "command": "plan.apply_option",
+        "params": {
+            "expected_revision": rev0 + 1,
+            "option_id": "option_a"
+        }
+    }));
+    assert_eq!(stale_cache["ok"], false, "{stale_cache}");
+    assert!(
+        stale_cache["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("plan.sample_placements"),
+        "{stale_cache}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn plan_place_refuses_zero_progress_when_board_placeable_parts_remain_unplaced() -> Fallible<()> {
+    use sparksmith_core::instances::NewInstance;
+    use sparksmith_core::{InstanceCommand, Operation, PhysicalChoice, UnitId};
+
+    let mut session = Session::fixture(Engine::demo()?);
+    let template = session.engine().project().instances[0].clone();
+    let phys = template.physical.ok_or("demo physical")?;
+    let rev = session.engine().revision();
+    let pos = sparksmith_core::units::PointNm::from_mm_f64_rounded([-35.0, 10.0])?;
+    let op = Operation::Instance(InstanceCommand::Place(NewInstance {
+        sheet: None,
+        component: template.component,
+        designator: None,
+        properties: Vec::new(),
+        representation: Some(template.representation),
+        unit: Some(UnitId(1)),
+        position: Some(pos),
+        physical: Some(PhysicalChoice {
+            binding: phys.binding,
+            footprint: phys.footprint,
+        }),
+    }));
+    let added = session.dispatch(json!({
+        "command": "project.apply",
+        "params": {
+            "expected_revision": rev,
+            "operation": serde_json::to_value(&op)?
+        }
+    }));
+    assert_eq!(added["ok"], true, "{added}");
+
+    // With no rough positions or intents for the new unplaced part, `plan.place`
+    // must refuse instead of silently succeeding with 0 operations.
+    let rev_now = session.engine().revision();
+    let reply = session.dispatch(json!({
+        "command": "plan.place",
+        "params": {
+            "expected_revision": rev_now,
+            "relocate_unlocked": true
+        }
+    }));
+    assert_eq!(reply["ok"], false, "expected zero-progress refusal: {reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("remain unplaced"),
+        "{reply}"
+    );
+
+    Ok(())
+}

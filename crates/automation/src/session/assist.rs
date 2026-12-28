@@ -64,6 +64,11 @@ pub trait Documents: Send {
     fn text(&mut self, document: &str, pages: &[u32]) -> std::result::Result<String, String>;
     /// Page `page` of `document`, rendered.
     fn page(&mut self, document: &str, page: u32) -> std::result::Result<PageImage, String>;
+    /// Lazily load and register a PDF at `path` (already validated against
+    /// `Grant::folders`), returning its document title for `text`/`page`.
+    fn load_pdf(&mut self, _path: &std::path::Path) -> std::result::Result<String, String> {
+        Err("on-demand PDF loading by path is not enabled in this session".into())
+    }
 }
 
 /// A rendered page: a line for the reader and the image.
@@ -163,9 +168,12 @@ struct Working {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentTextParams {
-    /// An attached document's title; may be left out when one is attached.
+    /// An attached document's title; may be left out when one is attached or when `path` is given.
     #[serde(default)]
     pub document: Option<String>,
+    /// Optional path to a `.pdf` inside a granted folder to load and read on demand.
+    #[serde(default)]
+    pub path: Option<String>,
     /// Pages as `3`, `3-5` or `1, 4-6` (1-based); every page when left out.
     #[serde(default)]
     pub pages: Option<String>,
@@ -180,9 +188,12 @@ pub struct DocumentTextParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentPageParams {
-    /// An attached document's title; may be left out when one is attached.
+    /// An attached document's title; may be left out when one is attached or when `path` is given.
     #[serde(default)]
     pub document: Option<String>,
+    /// Optional path to a `.pdf` inside a granted folder to load and render on demand.
+    #[serde(default)]
+    pub path: Option<String>,
     /// The 1-based page number, as the text marks it.
     pub page: u32,
 }
@@ -392,6 +403,11 @@ fn refused(code: &str, message: String) -> Error {
 }
 
 impl Session {
+    /// Whether a document store is currently attached to this session.
+    pub fn has_documents(&self) -> bool {
+        self.assist.documents.is_some()
+    }
+
     /// Lend the session `documents` for `assist.document_text` and
     /// `assist.document_page`, answering with what was attached before.
     pub fn attach_documents(
@@ -668,6 +684,12 @@ impl Session {
                 }
             }
             "floorplan_anchor_lock" => {
+                let locked_ids: std::collections::BTreeSet<sparksmith_core::Id> = project
+                    .placements
+                    .iter()
+                    .filter(|p| p.locked)
+                    .map(|p| p.instance)
+                    .collect();
                 let locked_off_board: Vec<String> = project
                     .placements
                     .iter()
@@ -684,33 +706,126 @@ impl Session {
                         ),
                     });
                 }
-            }
-            "placement_picker" => {
-                if !project.instances.is_empty() && project.placements.is_empty() {
-                    problems.push(FieldProblem {
-                        at: "/project/placements".into(),
-                        message: "board has 0 placed components: call plan.sample_placements and commit a candidate with plan.apply_option before finishing placement_picker".into(),
-                    });
-                } else {
-                    let off_board: Vec<String> = project
-                        .placements
-                        .iter()
-                        .filter(|p| is_off_board(p.position_mm()))
-                        .map(|p| designator_of(p.instance))
-                        .collect();
-                    if !off_board.is_empty() {
+                if !locked_ids.is_empty() {
+                    let findings =
+                        sparksmith_core::layout::checks(project, self.engine.check_settings());
+                    let mut anchor_drc: Vec<String> = Vec::new();
+                    let mut anchor_names: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
+                    for finding in &findings {
+                        let relevant_code = matches!(
+                            finding.code.as_str(),
+                            "board.outside_outline"
+                                | "board.courtyard_overlap"
+                                | "board.clearance"
+                                | "board.overlap"
+                                | "board.fiducial_copper"
+                                | "board.antenna_recessed"
+                                | "keepout.pad"
+                        );
+                        if !relevant_code {
+                            continue;
+                        }
+                        // Intra-footprint pad clearance/overlap (two pads of the same
+                        // single instance) cannot be resolved by repositioning the anchor.
+                        if matches!(finding.code.as_str(), "board.clearance" | "board.overlap")
+                            && finding.objects.len() == 2
+                            && matches!(
+                                (&finding.objects[0], &finding.objects[1]),
+                                (
+                                    sparksmith_core::ObjectRef::Pad { instance: a, .. },
+                                    sparksmith_core::ObjectRef::Pad { instance: b, .. }
+                                ) if a == b
+                            )
+                        {
+                            continue;
+                        }
+                        let mut touched_locked = false;
+                        for obj in &finding.objects {
+                            let inst_id = match *obj {
+                                sparksmith_core::ObjectRef::Instance { id }
+                                | sparksmith_core::ObjectRef::Pad { instance: id, .. }
+                                | sparksmith_core::ObjectRef::PadVia { instance: id, .. } => {
+                                    Some(id)
+                                }
+                                _ => None,
+                            };
+                            if let Some(id) = inst_id
+                                && locked_ids.contains(&id)
+                            {
+                                touched_locked = true;
+                                anchor_names.insert(designator_of(id));
+                            }
+                        }
+                        if touched_locked {
+                            anchor_drc.push(format!("[{}] {}", finding.code, finding.message));
+                        }
+                    }
+                    if !anchor_drc.is_empty() {
+                        let anchors: Vec<String> = anchor_names.into_iter().collect();
+                        let shown: Vec<&str> =
+                            anchor_drc.iter().take(5).map(String::as_str).collect();
+                        let more = if anchor_drc.len() > 5 {
+                            format!(" (+{} more)", anchor_drc.len() - 5)
+                        } else {
+                            String::new()
+                        };
                         problems.push(FieldProblem {
                             at: "/project/placements".into(),
                             message: format!(
-                                "{} component(s) still sit outside the board outline ({}): unlock any off-board locks, run plan.sample_placements, and commit a legal option with plan.apply_option before finishing placement_picker",
-                                off_board.len(),
-                                format_sample(&off_board)
+                                "{} locked anchor DRC violation(s) involving {} ({}{more}): unlock, reposition, or re-orient the colliding/off-board locked anchor(s) before finishing floorplan_anchor_lock",
+                                anchor_drc.len(),
+                                format_sample(&anchors),
+                                shown.join("; "),
                             ),
                         });
                     }
                 }
             }
-            "autoroute_repair" if !project.nets.is_empty() && project.tracks.is_empty() => {
+            "placement_picker" => {
+                let unplaced_ids = sparksmith_core::layout::sync_preview(project);
+                if !unplaced_ids.is_empty() {
+                    let unplaced_names: Vec<String> = unplaced_ids
+                        .iter()
+                        .map(|&id| designator_of(id))
+                        .collect();
+                    let total_placeable = project.placements.len() + unplaced_ids.len();
+                    problems.push(FieldProblem {
+                        at: "/project/placements".into(),
+                        message: format!(
+                            "{} of {} board-placeable component(s) are still unplaced ({}): run plan.sample_placements and commit a candidate with plan.apply_option {{\"option_id\": \"option_a\"}} before finishing placement_picker",
+                            unplaced_names.len(),
+                            total_placeable,
+                            format_sample(&unplaced_names)
+                        ),
+                    });
+                } else if !project.instances.is_empty() && project.placements.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/placements".into(),
+                        message: "board has 0 placed components: call plan.sample_placements and commit a candidate with plan.apply_option {\"option_id\": \"option_a\"} before finishing placement_picker".into(),
+                    });
+                }
+                let off_board: Vec<String> = project
+                    .placements
+                    .iter()
+                    .filter(|p| is_off_board(p.position_mm()))
+                    .map(|p| designator_of(p.instance))
+                    .collect();
+                if !off_board.is_empty() {
+                    problems.push(FieldProblem {
+                        at: "/project/placements".into(),
+                        message: format!(
+                            "{} component(s) still sit outside the board outline ({}): unlock any off-board locks, run plan.sample_placements, and commit a legal option with plan.apply_option {{\"option_id\": \"option_a\"}} before finishing placement_picker",
+                            off_board.len(),
+                            format_sample(&off_board)
+                        ),
+                    });
+                }
+            }
+            "autoroute_repair"
+                if project.nets.iter().any(|n| n.terminals.len() >= 2)
+                    && project.tracks.is_empty() =>
+            {
                 problems.push(FieldProblem {
                     at: "/project/tracks".into(),
                     message: "board has 0 routed copper tracks: run layout.autoroute (and layout.fill_refill for pours) before finishing autoroute_repair".into(),
@@ -782,8 +897,30 @@ impl Session {
             .map_err(|why| refused("assist.review_report", why))
     }
 
+    fn resolve_document_title(
+        &mut self,
+        document: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<String> {
+        if let Some(raw_path) = path {
+            let allowed: Vec<std::path::PathBuf> = self
+                .active_grant()
+                .map(|g| g.folders.clone())
+                .unwrap_or_default();
+            let resolved = super::folder_tools::resolve_granted_path(&allowed, raw_path)?;
+            let documents = self.assist.documents.as_mut().ok_or_else(|| {
+                refused("assist.no_documents", "no documents are attached".into())
+            })?;
+            return documents
+                .load_pdf(&resolved)
+                .map_err(|why| refused("assist.document", why));
+        }
+        self.document_title(bounded(document)?)
+    }
+
     pub(super) fn document_text(&mut self, params: DocumentTextParams) -> Result<Value> {
-        let title = self.document_title(bounded(params.document.as_deref())?)?;
+        let title =
+            self.resolve_document_title(params.document.as_deref(), params.path.as_deref())?;
         let pages = match params.pages.as_deref() {
             Some(text) => page_list(text).map_err(|why| refused("assist.pages", why))?,
             None => Vec::new(),
@@ -810,7 +947,8 @@ impl Session {
     }
 
     pub(super) fn document_page(&mut self, params: DocumentPageParams) -> Result<Value> {
-        let title = self.document_title(bounded(params.document.as_deref())?)?;
+        let title =
+            self.resolve_document_title(params.document.as_deref(), params.path.as_deref())?;
         let documents =
             self.assist.documents.as_mut().ok_or_else(|| {
                 refused("assist.no_documents", "no documents are attached".into())
@@ -2184,6 +2322,207 @@ mod tests {
     }
 
     #[test]
+    fn placement_picker_refuses_partial_placement_and_accepts_full_placement() -> Result<()> {
+        use crate::workflow::{Output, OutputField, ValueType};
+        use sparksmith_core::Engine;
+        use sparksmith_core::format::{EditorFile, FILE_VERSION};
+        use sparksmith_core::library::Drafts;
+        use std::collections::BTreeMap;
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "summary".into(),
+            OutputField {
+                ty: ValueType::Text,
+                optional: false,
+                help: "one line".into(),
+            },
+        );
+        let output = Output {
+            help: "step".into(),
+            fields,
+            example: None,
+        };
+
+        let demo = Engine::demo()?;
+        assert!(
+            demo.project().placements.len() >= 2,
+            "demo project must have at least 2 board-placeable components"
+        );
+
+        // Remove all placements except the first one (partial placement).
+        let mut partial = demo.project().clone();
+        let unplaced_inst = partial.placements[1].instance;
+        let unplaced_desig = partial
+            .instances
+            .iter()
+            .find(|i| i.id == unplaced_inst)
+            .map(|i| i.designator.clone())
+            .unwrap_or_default();
+        partial.placements.truncate(1);
+        partial.placements[0].locked = true;
+
+        let mut session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: partial,
+            drafts: Drafts::default(),
+        })?);
+        session.open_step(Some(OpenStep {
+            step: "placement_picker".into(),
+            output: output.clone(),
+        }));
+        let refused = session.step_result(StepResultParams {
+            step: "placement_picker".into(),
+            result: json!({"summary": "partial"}),
+        })?;
+        assert_eq!(refused["accepted"], json!(false), "{refused}");
+        let msg = refused["problems"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("still unplaced")
+                && msg.contains(&unplaced_desig)
+                && msg.contains("plan.apply_option"),
+            "{refused}"
+        );
+
+        // With all board-placeable parts placed cleanly on the board, it passes.
+        let mut full = Session::new(demo);
+        full.open_step(Some(OpenStep {
+            step: "placement_picker".into(),
+            output,
+        }));
+        let accepted = full.step_result(StepResultParams {
+            step: "placement_picker".into(),
+            result: json!({"summary": "all placed"}),
+        })?;
+        assert_eq!(accepted["accepted"], json!(true), "{accepted}");
+        Ok(())
+    }
+
+    #[test]
+    fn floorplan_anchor_lock_refuses_overlapping_and_pad_outside_outline_anchors() -> Result<()> {
+        use crate::workflow::{Output, OutputField, ValueType};
+        use sparksmith_core::Engine;
+        use sparksmith_core::format::{EditorFile, FILE_VERSION};
+        use sparksmith_core::library::Drafts;
+        use std::collections::BTreeMap;
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "summary".into(),
+            OutputField {
+                ty: ValueType::Text,
+                optional: false,
+                help: "one line".into(),
+            },
+        );
+        let output = Output {
+            help: "step".into(),
+            fields,
+            example: None,
+        };
+
+        let demo = Engine::demo()?;
+        assert!(demo.project().placements.len() >= 2);
+
+        // 1. Overlapping locked anchors at the exact same on-board center.
+        let mut overlap_project = demo.project().clone();
+        overlap_project.tracks.clear();
+        let center = sparksmith_core::units::PointNm::from_mm_f64_rounded(
+            overlap_project.board().bounds().center(),
+        )
+        .unwrap_or_default();
+        overlap_project.placements[0].position = center;
+        overlap_project.placements[0].locked = true;
+        overlap_project.placements[1].position = center;
+        overlap_project.placements[1].locked = true;
+        let mut session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: overlap_project,
+            drafts: Drafts::default(),
+        })?);
+        session.open_step(Some(OpenStep {
+            step: "floorplan_anchor_lock".into(),
+            output: output.clone(),
+        }));
+        let overlap_reply = session.step_result(StepResultParams {
+            step: "floorplan_anchor_lock".into(),
+            result: json!({"summary": "anchors locked"}),
+        })?;
+        assert_eq!(overlap_reply["accepted"], json!(false), "{overlap_reply}");
+        let overlap_msg = overlap_reply["problems"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            overlap_msg.contains("board.courtyard_overlap")
+                || overlap_msg.contains("board.overlap")
+                || overlap_msg.contains("board.clearance"),
+            "{overlap_reply}"
+        );
+
+        // 2. Locked anchor whose center is inside the board outline (passes
+        //    center-only check) but sits flush at the edge so a pad overhangs
+        //    outside the board outline (`board.outside_outline`).
+        let mut edge_project = demo.project().clone();
+        edge_project.tracks.clear();
+        let bounds = edge_project.board().bounds();
+        edge_project.placements[0].position =
+            sparksmith_core::units::PointNm::from_mm_f64_rounded([
+                bounds.max[0] - 0.1,
+                bounds.center()[1],
+            ])
+            .unwrap_or_default();
+        edge_project.placements[0].locked = true;
+        let edge_desig = edge_project
+            .instances
+            .iter()
+            .find(|i| i.id == edge_project.placements[0].instance)
+            .map(|i| i.designator.clone())
+            .unwrap_or_default();
+        let mut edge_session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: edge_project,
+            drafts: Drafts::default(),
+        })?);
+        edge_session.open_step(Some(OpenStep {
+            step: "floorplan_anchor_lock".into(),
+            output: output.clone(),
+        }));
+        let edge_reply = edge_session.step_result(StepResultParams {
+            step: "floorplan_anchor_lock".into(),
+            result: json!({"summary": "edge anchor"}),
+        })?;
+        assert_eq!(edge_reply["accepted"], json!(false), "{edge_reply}");
+        let edge_msg = edge_reply["problems"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            edge_msg.contains("board.outside_outline") && edge_msg.contains(&edge_desig),
+            "{edge_reply}"
+        );
+
+        // 3. Cleanly separated on-board locked anchor passes.
+        let mut clean_project = demo.project().clone();
+        clean_project.placements[0].locked = true;
+        let mut clean_session = Session::new(Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: clean_project,
+            drafts: Drafts::default(),
+        })?);
+        clean_session.open_step(Some(OpenStep {
+            step: "floorplan_anchor_lock".into(),
+            output,
+        }));
+        let clean_reply = clean_session.step_result(StepResultParams {
+            step: "floorplan_anchor_lock".into(),
+            result: json!({"summary": "clean anchor"}),
+        })?;
+        assert_eq!(clean_reply["accepted"], json!(true), "{clean_reply}");
+        Ok(())
+    }
+
+    #[test]
     fn pinout_edit_unions_peripheral_roles_across_chunks_and_rejects_conflicts()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut session = Session::new(sparksmith_core::Engine::default());
@@ -2321,13 +2660,13 @@ mod tests {
     }
 
     #[test]
-    fn printed_numbers_refuses_grouped_nc_and_reserved_allows_electrical_and_single_hyphenated() {
+    fn printed_numbers_refuses_grouped_nc_and_reserved_allows_electrical_and_single_hyphenated()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut gnd = serde_json::from_value::<Map<String, Value>>(json!({
             "row": "gnd",
             "class": "electrical",
             "number": { "QFN-16": "1, 2, 5~7" }
-        }))
-        .unwrap();
+        }))?;
         assert!(printed_numbers(&mut gnd).is_ok());
         assert_eq!(gnd["number"]["QFN-16"], json!(["1", "2", "5", "6", "7"]));
 
@@ -2341,8 +2680,7 @@ mod tests {
                 "row": "r1",
                 "class": class,
                 "number": { "QFN-16": num }
-            }))
-            .unwrap();
+            }))?;
             assert!(
                 printed_numbers(&mut single).is_ok(),
                 "single hyphenated {num} for {class} must pass"
@@ -2363,13 +2701,13 @@ mod tests {
                 "row": "nc_grp",
                 "class": class,
                 "number": { "QFN-16": num }
-            }))
-            .unwrap();
+            }))?;
             let err = printed_numbers(&mut grouped);
             assert!(
                 err.as_ref().is_err_and(|m| m.contains(class) && m.contains("own row")),
                 "expected refusal for grouped {class} {num}, got {err:?}"
             );
         }
+        Ok(())
     }
 }

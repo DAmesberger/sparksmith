@@ -1517,13 +1517,10 @@ pub(crate) fn apply_library(
                 .is_some_and(crate::model::ContainerState::is_multi_board)
             {
                 return Err(Error::Invalid(
-                    "library.compact is not supported on multi-board projects yet because sibling boards share the library."
-                        .into(),
+                    "library.compact refused on multi-board project: call through Engine::apply so sibling boards are decoded".into(),
                 ));
             }
-            let report =
-                crate::model::compact(Arc::make_mut(&mut document.project), &document.drafts);
-            Ok(Outcome::LibraryCompacted { report })
+            compact_with_siblings(document, Vec::new())
         }
         LibraryCommand::DiscardDraft { id } => {
             let before = super::assets::named_by_drafts(&document.drafts, [id]);
@@ -1837,6 +1834,45 @@ pub(crate) fn apply_library(
     }
 }
 
+/// Compact `document`'s library while preserving the transitive closure of
+/// roots referenced by all decoded sibling boards in a multi-board container.
+pub(crate) fn compact_with_siblings(
+    document: &mut Document,
+    sibling_boards: Vec<(String, crate::model::Project)>,
+) -> Result<Outcome> {
+    let mut extra_roots = Vec::new();
+    let mut extra_assets = std::collections::BTreeSet::new();
+    let empty_drafts = crate::library::Drafts::default();
+    for (_, sibling) in &sibling_boards {
+        crate::model::compact::collect_project_roots(
+            sibling,
+            &empty_drafts,
+            &mut extra_roots,
+            &mut extra_assets,
+        );
+    }
+
+    let mut candidate = (*document.project).clone();
+    let report = crate::model::compact::compact_with_extra_roots(
+        &mut candidate,
+        &document.drafts,
+        extra_roots,
+        extra_assets,
+    );
+    for (sibling_id, mut sibling) in sibling_boards {
+        sibling.library = candidate.library.clone();
+        sibling.next_definition_id =
+            sibling.next_definition_id.max(candidate.next_definition_id);
+        crate::validate::document(&sibling, &document.drafts).map_err(|e| {
+            Error::Invalid(format!(
+                "library.compact refused on multi-board project: sibling board '{sibling_id}' failed validation after compact: {e}"
+            ))
+        })?;
+    }
+    *Arc::make_mut(&mut document.project) = candidate;
+    Ok(Outcome::LibraryCompacted { report })
+}
+
 #[cfg(test)]
 mod manufacturer_tests {
     use super::manufacturers_compatible;
@@ -2011,6 +2047,117 @@ mod compact_tests {
                 .iter()
                 .any(|q| q.id == unused_qk)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn library_compact_multiboard_prunes_unused_and_preserves_sibling_only_definitions()
+    -> Result<()> {
+        use crate::format::{
+            EditorFile, FILE_VERSION, LoadMode, MultiBoardFile, decode_multi_board_tree,
+            encode_tree,
+        };
+        use crate::model::Project;
+        use crate::NewBoard;
+        use std::collections::BTreeSet;
+
+        // Board B (`sensor`) holds demo instances; also publish one truly unused definition.
+        let mut sensor_engine = Engine::demo()?;
+        let unused_qk = add_unused_quantity_kind(&mut sensor_engine, "TrulyUnusedKind")?;
+        let sensor_file = sensor_engine.to_file();
+        let sensor_components: BTreeSet<_> = sensor_file
+            .project
+            .instances
+            .iter()
+            .map(|inst| inst.component)
+            .collect();
+        assert!(!sensor_components.is_empty());
+
+        // Board A (`main`) has ZERO instances, sharing the exact same library & drafts.
+        let mut main_project = Project::new(&NewBoard::fixture());
+        main_project.name = sensor_file.project.name.clone();
+        main_project.material_table = sensor_file.project.material_table;
+        main_project.library = sensor_file.project.library.clone();
+        main_project.next_definition_id = sensor_file.project.next_definition_id;
+        let main_file = EditorFile {
+            version: FILE_VERSION,
+            project: main_project,
+            drafts: sensor_file.drafts.clone(),
+        };
+
+        let mut boards = BTreeMap::new();
+        boards.insert("main".to_owned(), main_file);
+        boards.insert("sensor".to_owned(), sensor_file.clone());
+        let multi = MultiBoardFile {
+            version: FILE_VERSION,
+            kind: ProjectKind::Project,
+            name: sensor_file.project.name.clone(),
+            project_id: sensor_file.project.production.project_id.clone(),
+            min_reader_version: FILE_VERSION,
+            required_features: Vec::new(),
+            material_table: sensor_file.project.material_table,
+            next_definition_id: sensor_file.project.next_definition_id,
+            library: sensor_file.project.library.clone(),
+            drafts: sensor_file.drafts.clone(),
+            board_entries: vec![
+                BoardManifestEntry {
+                    id: "main".into(),
+                    name: "Main".into(),
+                    path: "boards/main".into(),
+                },
+                BoardManifestEntry {
+                    id: "sensor".into(),
+                    name: "Sensor".into(),
+                    path: "boards/sensor".into(),
+                },
+            ],
+            boards,
+            assemblies: Vec::new(),
+            mechanical: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_entries: BTreeMap::new(),
+        };
+
+        // Open board `main` with `sensor` carried in `container.preserved_entries`.
+        let extracted_main = multi.extract_board("main")?;
+        let mut main_engine = Engine::from_file(extracted_main)?;
+        assert!(main_engine.project().instances.is_empty());
+
+        let report = match main_engine.apply(
+            main_engine.revision(),
+            Operation::Library(LibraryCommand::Compact {}),
+        )? {
+            Outcome::LibraryCompacted { report } => report,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "expected LibraryCompacted: {other:?}"
+                )));
+            }
+        };
+
+        // Truly unused definition was pruned; every sensor-only component survived!
+        assert_eq!(report.removed_revisions, 1);
+        assert!(
+            !main_engine
+                .project()
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == unused_qk),
+            "truly unused definition must be pruned"
+        );
+        for comp in &sensor_components {
+            assert!(
+                main_engine.project().library.component(*comp).is_some(),
+                "component {comp:?} used only by sibling board 'sensor' must survive compact"
+            );
+        }
+
+        // Re-encoding `main` and reopening the entire multi-board container validates cleanly!
+        let tree = encode_tree(&main_engine.to_file())?;
+        let reloaded = decode_multi_board_tree(&tree, LoadMode::Full)?;
+        assert_eq!(reloaded.boards.len(), 2);
+        reloaded.validate()?;
         Ok(())
     }
 }

@@ -2326,16 +2326,15 @@ fn plan_update_reroute_ops(
     affected_nets: &[Id],
     refill_stale: bool,
 ) -> Result<Vec<Operation>, String> {
+    use sparksmith_core::layout;
     use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
-    use sparksmith_core::layout::{self, LayoutCommand};
 
     let nets: Vec<Id> = affected_nets
         .iter()
         .copied()
         .filter(|id| project.net(*id).is_some())
         .collect();
-    let mut ops = Vec::new();
-    let mut need_refill = refill_stale && !project.fills.is_empty();
+    let has_fills = !project.fills.is_empty();
     if !nets.is_empty() {
         project.rules.require().map_err(|e| e.to_string())?;
         let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
@@ -2352,26 +2351,11 @@ fn plan_update_reroute_ops(
             strategy.as_ref(),
         )
         .map_err(|e| e.to_string())?;
-        if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
-            ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
-                objects: plan.removed_vias,
-            }));
-        }
-        let has_edits = !plan.edits.add.is_empty()
-            || !plan.edits.replace.is_empty()
-            || !plan.edits.remove.is_empty()
-            || !plan.edits.vias.is_empty()
-            || !plan.edits.move_vias.is_empty();
-        if has_edits {
-            ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
-                edits: plan.edits,
-            }));
-        }
-        if plan.refill_pours && !project.fills.is_empty() {
-            need_refill = true;
-        }
+        let need_refill = (plan.refill_pours || refill_stale) && has_fills;
+        return Ok(plan.into_operations(need_refill));
     }
-    if need_refill {
+    let mut ops = Vec::new();
+    if refill_stale && has_fills {
         ops.push(Operation::Fill(FillCommand::Refill {
             target: RefillTarget::Stale,
         }));

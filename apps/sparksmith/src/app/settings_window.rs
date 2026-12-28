@@ -408,10 +408,12 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry {
         page: SettingsPage::AccountLibraries,
         label: "X25519 key",
-        description: "End-to-end encryption keypair and Recovery Key stored in your OS keychain",
+        description: "End-to-end encryption keypair, safe key rotation, and Recovery Key stored in your OS keychain",
         keywords: &[
             "e2ee",
             "recovery key",
+            "show recovery key",
+            "rotate",
             "encryption",
             "x25519",
             "keychain",
@@ -716,6 +718,12 @@ pub(crate) struct SettingsWindow {
     /// applies it after.
     pub updates: UpdatesPage,
     pub routing_prior: RoutingPriorPage,
+    /// In-flight background two-phase E2EE key rotation worker (`SYNC-01`).
+    e2ee_rotation_job: Option<
+        std::sync::mpsc::Receiver<
+            Result<super::e2ee_rotation::RotationOutcome, super::e2ee_rotation::RotationError>,
+        >,
+    >,
 }
 
 /// Settings › Routing: the learned routing prior (GPU).
@@ -817,6 +825,8 @@ pub(crate) struct LibrariesPage {
     pub confirm: Option<crate::online_library::PartAction>,
     /// Short fingerprint of the local OS-keychain X25519 E2EE keypair, if set.
     pub e2ee_fingerprint: Option<String>,
+    /// Number of archived previous X25519 E2EE keypairs preserved in the OS keychain.
+    pub e2ee_archived_count: usize,
     /// Input field for importing a 24-word or `SSK1-...` Recovery Key into the OS keychain.
     pub e2ee_import_input: String,
     /// Status/error message for E2EE key actions.
@@ -825,6 +835,14 @@ pub(crate) struct LibrariesPage {
     pub e2ee_init_requested: bool,
     /// User clicked "Import Recovery Key" in Settings › Libraries.
     pub e2ee_import_requested: bool,
+    /// User clicked "Show Recovery Key" in Settings › Libraries (`SYNC-03`).
+    pub e2ee_show_recovery_requested: bool,
+    /// Confirmation modal open for two-phase E2EE key rotation (`SYNC-01`).
+    pub e2ee_rotate_confirm_open: bool,
+    /// User confirmed "Rotate & Re-wrap Projects" inside the confirmation modal (`SYNC-01`).
+    pub e2ee_rotate_confirmed: bool,
+    /// Whether a background two-phase E2EE key rotation worker is currently running.
+    pub e2ee_rotating: bool,
 }
 
 impl Default for LibrariesPage {
@@ -846,10 +864,15 @@ impl Default for LibrariesPage {
             my_parts: None,
             confirm: None,
             e2ee_fingerprint: None,
+            e2ee_archived_count: 0,
             e2ee_import_input: String::new(),
             e2ee_note: None,
             e2ee_init_requested: false,
             e2ee_import_requested: false,
+            e2ee_show_recovery_requested: false,
+            e2ee_rotate_confirm_open: false,
+            e2ee_rotate_confirmed: false,
+            e2ee_rotating: false,
         }
     }
 }
@@ -882,6 +905,7 @@ impl Default for SettingsWindow {
             libraries: LibrariesPage::default(),
             updates: UpdatesPage::default(),
             routing_prior: RoutingPriorPage::default(),
+            e2ee_rotation_job: None,
         }
     }
 }
@@ -898,6 +922,7 @@ impl SettingsWindow {
         if !self.open {
             self.recording = None;
             self.pending = None;
+            self.libraries.e2ee_rotate_confirm_open = false;
             self.search.clear();
         }
     }
@@ -1375,7 +1400,10 @@ impl SettingsWindow {
             self.open = false;
             self.recording = None;
             self.pending = None;
+            self.libraries.e2ee_rotate_confirm_open = false;
             self.search.clear();
+        } else if self.libraries.e2ee_rotate_confirm_open {
+            e2ee_rotate_confirm_modal(ctx, &mut self.libraries);
         }
         (action, reveal_changed, waiver_changed, profile_changed)
     }
@@ -2170,7 +2198,9 @@ impl super::App {
     /// Settings › Libraries from the user settings and the running registry.
     fn libraries_page(&mut self) {
         use crate::online_library::OnlineStatus;
+        let e2ee_rotating = self.settings_window.e2ee_rotation_job.is_some();
         let page = &mut self.settings_window.libraries;
+        page.e2ee_rotating = e2ee_rotating;
         page.changed = false;
         page.auto_save_changed = false;
         page.auto_save_designed_parts = self.sources.library_settings().auto_save_designed_parts;
@@ -2188,15 +2218,24 @@ impl super::App {
         if page.my_parts.is_none() {
             page.confirm = None;
         }
-        if self.settings_window.open && self.settings_window.page == SettingsPage::AccountLibraries
+        if self.settings_window.open
+            && self.settings_window.page == SettingsPage::AccountLibraries
+            && !page.e2ee_rotating
         {
-            page.e2ee_fingerprint = sparksmith_assist::e2ee::keychain_load_keypair(&page.url)
-                .ok()
-                .flatten()
-                .map(|kp| kp.fingerprint());
+            if let Ok(keyring) = sparksmith_assist::e2ee::load_keyring(&page.url) {
+                page.e2ee_fingerprint = keyring
+                    .active()
+                    .map(sparksmith_assist::e2ee::AccountKeypair::fingerprint);
+                page.e2ee_archived_count = keyring.archived().len();
+            } else {
+                page.e2ee_fingerprint = None;
+                page.e2ee_archived_count = 0;
+            }
         }
         page.e2ee_init_requested = false;
         page.e2ee_import_requested = false;
+        page.e2ee_show_recovery_requested = false;
+        page.e2ee_rotate_confirmed = false;
         page.may_sign_in = self.sources.online().is_some_and(|o| o.may_sign_in());
         page.account_note = self
             .sources
@@ -2236,8 +2275,45 @@ impl super::App {
         };
     }
 
+    /// Poll an in-flight background two-phase E2EE key rotation worker (`SYNC-01`).
+    fn poll_e2ee_rotation(&mut self) {
+        let Some(rx) = &self.settings_window.e2ee_rotation_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(outcome)) => {
+                self.settings_window.e2ee_rotation_job = None;
+                self.settings_window.libraries.e2ee_rotating = false;
+                self.settings_window.libraries.e2ee_fingerprint =
+                    Some(outcome.active_fingerprint.clone());
+                self.settings_window.libraries.e2ee_archived_count =
+                    outcome.report.archived_count;
+                self.settings_window.libraries.e2ee_note =
+                    Some((outcome.report.summary_message(), false));
+                self.project_sync
+                    .show_recovery_modal(outcome.recovery_modal());
+            }
+            Ok(Err(err)) => {
+                self.settings_window.e2ee_rotation_job = None;
+                self.settings_window.libraries.e2ee_rotating = false;
+                self.settings_window.libraries.e2ee_note = Some((err.to_string(), true));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.settings_window.e2ee_rotation_job = None;
+                self.settings_window.libraries.e2ee_rotating = false;
+                self.settings_window.libraries.e2ee_note = Some((
+                    "E2EE key rotation worker stopped unexpectedly. Existing key left untouched."
+                        .to_owned(),
+                    true,
+                ));
+            }
+        }
+    }
+
     /// The Settings window while open.
     pub(super) fn settings(&mut self, ctx: &egui::Context) {
+        self.poll_e2ee_rotation();
         let mut keyboard = self.sources.keyboard().clone();
         let mut require_reason = self.sources.require_waiver_reason();
         let mut default_profile = self.sources.default_rule_profile();
@@ -2398,6 +2474,8 @@ impl super::App {
         let libraries = &mut self.settings_window.libraries;
         let want_e2ee_init = std::mem::take(&mut libraries.e2ee_init_requested);
         let want_e2ee_import = std::mem::take(&mut libraries.e2ee_import_requested);
+        let want_e2ee_show_recovery = std::mem::take(&mut libraries.e2ee_show_recovery_requested);
+        let want_e2ee_rotate = std::mem::take(&mut libraries.e2ee_rotate_confirmed);
         if libraries.auto_save_changed {
             let mut lib = self.sources.library_settings();
             lib.auto_save_designed_parts = libraries.auto_save_designed_parts;
@@ -2426,13 +2504,41 @@ impl super::App {
                 }
             }
         }
+        if want_e2ee_show_recovery {
+            let url = self.sources.registry_setting().url;
+            match super::e2ee_rotation::load_active_recovery_key_for_display(&url) {
+                Ok(modal) => {
+                    self.settings_window.libraries.e2ee_note = None;
+                    self.project_sync.show_recovery_modal(modal);
+                }
+                Err(err) => {
+                    self.settings_window.libraries.e2ee_note = Some((err, true));
+                }
+            }
+        }
+        if want_e2ee_rotate && self.settings_window.e2ee_rotation_job.is_none() {
+            let url = self.sources.registry_setting().url;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            self.settings_window.e2ee_rotation_job = Some(rx);
+            self.settings_window.libraries.e2ee_rotating = true;
+            self.settings_window.libraries.e2ee_note = Some((
+                "Rotating E2EE key and re-wrapping encrypted projects on Hub…".to_owned(),
+                false,
+            ));
+            std::thread::spawn(move || {
+                let res = super::e2ee_rotation::run_safe_e2ee_key_rotation(&url);
+                let _ = tx.send(res);
+                wake.request_repaint();
+            });
+        }
         if want_e2ee_import {
             let url = self.sources.registry_setting().url;
             let raw = std::mem::take(&mut self.settings_window.libraries.e2ee_import_input);
             match sparksmith_assist::e2ee::AccountKeypair::from_recovery_key(&raw) {
-                Ok(kp) => match sparksmith_assist::e2ee::keychain_store_keypair(&url, &kp) {
-                    Ok(()) => {
-                        let fp = kp.fingerprint();
+                Ok(kp) => match sparksmith_assist::e2ee::activate_and_archive_previous(&url, &kp) {
+                    Ok(activation) => {
+                        let fp = activation.active_fingerprint.clone();
                         let wire = kp.to_wire_public_keys(None);
                         std::thread::spawn(move || {
                             if let Some(c) =
@@ -2441,6 +2547,9 @@ impl super::App {
                                 let _ = c.put_account_keys(&wire);
                             }
                         });
+                        self.settings_window.libraries.e2ee_fingerprint = Some(fp.clone());
+                        self.settings_window.libraries.e2ee_archived_count =
+                            activation.archived_count;
                         self.settings_window.libraries.e2ee_note = Some((
                             format!("Imported Recovery Key into OS keychain ({fp})."),
                             false,
@@ -2724,28 +2833,42 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
 
 fn e2ee_keys_card(ui: &mut egui::Ui, page: &mut LibrariesPage) {
     sc::card(ui, "settings-e2ee-card", |ui| {
-        sc::setting_row(
-            ui,
-            "X25519 key",
-            page.e2ee_fingerprint
-                .as_deref()
-                .unwrap_or("Not initialized"),
-            None,
-            180.0,
-            |ui| {
-                if page.e2ee_fingerprint.is_none() {
-                    if ui_kit::button(ui, "Initialize E2EE Key…", Button::Normal).clicked() {
-                        page.e2ee_init_requested = true;
-                    }
-                } else {
-                    ui.label(egui::RichText::new("Active in OS keychain").small().weak());
+        let key_desc = match (&page.e2ee_fingerprint, page.e2ee_archived_count) {
+            (Some(fp), n) if n > 0 => {
+                format!(
+                    "{fp} · {} archived",
+                    kit::counted(n, "previous key", "previous keys")
+                )
+            }
+            (Some(fp), _) => fp.clone(),
+            (None, _) => "Not initialized".to_owned(),
+        };
+        sc::setting_row(ui, "X25519 key", &key_desc, None, 180.0, |ui| {
+            if page.e2ee_fingerprint.is_none() {
+                if ui_kit::button(ui, "Initialize E2EE Key…", Button::Normal).clicked() {
+                    page.e2ee_init_requested = true;
                 }
-            },
-        );
+            } else if page.e2ee_rotating {
+                ui.label(egui::RichText::new("Rotating key…").small().weak());
+            } else {
+                ui.label(egui::RichText::new("Active in OS keychain").small().weak());
+            }
+        });
         if page.e2ee_fingerprint.is_some() {
+            ui.add_space(4.0);
+            kit::actions(ui, |ui| {
+                let ready = !page.e2ee_rotating;
+                if ui_kit::button(ui, "Show Recovery Key", Button::Enabled(ready)).clicked() {
+                    page.e2ee_show_recovery_requested = true;
+                }
+                if ui_kit::button(ui, "Rotate E2EE Key…", Button::Enabled(ready)).clicked() {
+                    page.e2ee_rotate_confirm_open = true;
+                }
+            });
+            ui.add_space(4.0);
             kit::note(
                 ui,
-                "Your E2EE key is active in the OS keychain. Key rotation requires project key re-wrap and is not yet enabled.",
+                "Your E2EE key is active in the OS keychain. Rotating generates a new keypair, re-wraps all writable encrypted projects on Hub, archives previous keys locally so read-only projects remain readable, and displays a new Recovery Key.",
             );
             ui.add_space(4.0);
         }
@@ -2761,7 +2884,7 @@ fn e2ee_keys_card(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         );
         ui.add_space(4.0);
         kit::actions(ui, |ui| {
-            let can_import = !page.e2ee_import_input.trim().is_empty();
+            let can_import = !page.e2ee_import_input.trim().is_empty() && !page.e2ee_rotating;
             if ui_kit::button(ui, "Import Recovery Key", Button::Enabled(can_import)).clicked() {
                 page.e2ee_import_requested = true;
             }
@@ -2779,6 +2902,51 @@ fn e2ee_keys_card(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         }
         ui.add_space(6.0);
     });
+}
+
+/// Confirmation modal shown before starting a two-phase E2EE key rotation (`SYNC-01`).
+fn e2ee_rotate_confirm_modal(ctx: &egui::Context, page: &mut LibrariesPage) {
+    let modal_id = egui::Id::unique("settings-e2ee-rotate-confirm");
+    let mut keep_open = true;
+    let closed = ui_kit::Window::new(modal_id, "warning", "Rotate E2EE Key?").show_body(ctx, |ui| {
+        ctx.move_to_top(ui.layer_id());
+        kit::refusal_wrapped(
+            ui,
+            "Rotating your E2EE key generates a new X25519 keypair and re-wraps all writable encrypted projects on Sparksmith Hub before activating the new key.",
+        );
+        if let Some(fp) = &page.e2ee_fingerprint {
+            kit::value_row(ui, "Current key", fp);
+        }
+        kit::note(
+            ui,
+            "• All writable encrypted projects on Hub will be re-wrapped to your new keypair.",
+        );
+        kit::note(
+            ui,
+            "• Previous keys are archived locally in your OS keychain so read-only / viewer projects remain readable.",
+        );
+        kit::note(
+            ui,
+            "• If Hub is unreachable or rejects the update, your current active keypair stays untouched.",
+        );
+        kit::note(
+            ui,
+            "• A new 24-word / hex Recovery Key will be shown immediately after rotation — save it offline.",
+        );
+        ui.add_space(4.0);
+        kit::actions(ui, |ui| {
+            if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                keep_open = false;
+            }
+            if ui_kit::button(ui, "Rotate & Re-wrap Projects", Button::Primary).clicked() {
+                page.e2ee_rotate_confirmed = true;
+                keep_open = false;
+            }
+        });
+    });
+    if closed || !keep_open {
+        page.e2ee_rotate_confirm_open = false;
+    }
 }
 
 /// "My parts": the parts the person published, each with its visibility
@@ -4056,7 +4224,7 @@ mod tests {
     }
 
     #[test]
-    fn sync01_e2ee_settings_hides_rotate_button_when_key_exists()
+    fn sync01_and_sync03_e2ee_settings_show_recovery_and_confirmed_rotation()
     -> Result<(), Box<dyn std::error::Error>> {
         fn collect_all_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {
@@ -4074,7 +4242,8 @@ mod tests {
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
 
-        // 1. When no key exists, "Initialize E2EE Key…" is offered.
+        // 1. When no key exists, "Initialize E2EE Key…" is offered; neither
+        //    "Show Recovery Key" nor "Rotate E2EE Key…" is rendered.
         let mut page = LibrariesPage {
             e2ee_fingerprint: None,
             ..Default::default()
@@ -4098,15 +4267,19 @@ mod tests {
             "expected Initialize E2EE Key button when uninitialized: {texts_empty:?}"
         );
         assert!(
-            !texts_empty
-                .iter()
-                .any(|t| t.contains("Rotate / New E2EE Key")),
-            "must never render Rotate / New E2EE Key: {texts_empty:?}"
+            !texts_empty.iter().any(|t| t.contains("Show Recovery Key")),
+            "must not show Show Recovery Key when uninitialized: {texts_empty:?}"
+        );
+        assert!(
+            !texts_empty.iter().any(|t| t.contains("Rotate E2EE Key")),
+            "must not show Rotate E2EE Key when uninitialized: {texts_empty:?}"
         );
 
-        // 2. When a key already exists, "Rotate / New E2EE Key…" MUST NOT be shown,
-        //    and a dim note explaining rotation requires project re-wrap must be visible.
-        page.e2ee_fingerprint = Some("ab12-cd34".into());
+        // 2. When a key exists, "Show Recovery Key" (SYNC-03) and safe
+        //    "Rotate E2EE Key…" (SYNC-01) are offered, and the legacy one-click
+        //    "Rotate / New E2EE Key" button is never shown.
+        page.e2ee_fingerprint = Some("AB12:CD34:EF56:7890".into());
+        page.e2ee_archived_count = 2;
         let out_existing = crate::test_frame::run(
             &ctx,
             egui::RawInput {
@@ -4125,7 +4298,7 @@ mod tests {
             !texts_existing
                 .iter()
                 .any(|t| t.contains("Rotate / New E2EE Key")),
-            "SYNC-01: must NOT render one-click Rotate / New E2EE Key button when key exists: {texts_existing:?}"
+            "SYNC-01: must NOT render legacy one-click Rotate / New E2EE Key button: {texts_existing:?}"
         );
         assert!(
             !texts_existing
@@ -4136,8 +4309,82 @@ mod tests {
         assert!(
             texts_existing
                 .iter()
-                .any(|t| t.to_ascii_lowercase().contains("re-wrap")),
-            "SYNC-01: expected note explaining key rotation requires project re-wrap: {texts_existing:?}"
+                .any(|t| t.contains("Show Recovery Key")),
+            "SYNC-03: expected Show Recovery Key button when key exists: {texts_existing:?}"
+        );
+        assert!(
+            texts_existing
+                .iter()
+                .any(|t| t.contains("Rotate E2EE Key")),
+            "SYNC-01: expected safe Rotate E2EE Key… button when key exists: {texts_existing:?}"
+        );
+        assert!(
+            texts_existing
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("re-wraps")),
+            "SYNC-01: expected note explaining project key re-wrapping: {texts_existing:?}"
+        );
+        assert!(
+            texts_existing
+                .iter()
+                .any(|t| t.contains("2 previous keys archived")),
+            "SYNC-01: expected archived key count in X25519 key row: {texts_existing:?}"
+        );
+        assert!(
+            !page.e2ee_rotate_confirmed,
+            "opening card must never auto-confirm rotation"
+        );
+
+        // 3. Confirmation modal explains re-wrap, local archive for read-only
+        //    projects, and new Recovery Key display before rotation runs.
+        //    Run two frames because `egui::Window` sizes on pass 1 and paints
+        //    its body on pass 2.
+        page.e2ee_rotate_confirm_open = true;
+        let _warmup = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                e2ee_rotate_confirm_modal(ui.ctx(), &mut page);
+            },
+        );
+        let out_confirm = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                e2ee_rotate_confirm_modal(ui.ctx(), &mut page);
+            },
+        );
+        let mut texts_confirm = Vec::new();
+        for c in &out_confirm.shapes {
+            collect_all_texts(&c.shape, &mut texts_confirm);
+        }
+        assert!(
+            texts_confirm
+                .iter()
+                .any(|t| t.contains("Rotate & Re-wrap Projects")),
+            "expected Rotate & Re-wrap Projects confirmation action: {texts_confirm:?}"
+        );
+        assert!(
+            texts_confirm.iter().any(|t| t.contains("Cancel")),
+            "expected Cancel button in rotation confirmation modal: {texts_confirm:?}"
+        );
+        assert!(
+            texts_confirm
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("archived locally")),
+            "expected confirmation modal to explain local archive keeps read-only projects readable: {texts_confirm:?}"
+        );
+        assert!(
+            texts_confirm
+                .iter()
+                .any(|t| t.contains("Recovery Key")),
+            "expected confirmation modal to mention new Recovery Key: {texts_confirm:?}"
         );
         Ok(())
     }

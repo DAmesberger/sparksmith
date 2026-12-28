@@ -12,18 +12,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_assembly::{
-    AssemblyCheckOptions, AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblySpec,
-    BoardEntry, BoardSourceRef, CompatibilityMode, CompatibilityReport, ConductorKind,
-    CrossBoardNet, FfcCableType, HarnessWire, MateConflict, MateKind, MateSolveError, NetBridge,
-    NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly, check_placed_port_compatibility,
-    check_resolved_assembly_with_mechanical_meshes, check_resolved_assembly_with_options,
+    AssemblyCheckOptions, AssemblyCommand, AssemblyConnection, AssemblyFinding, AssemblyMate,
+    AssemblySpec, BoardEntry, BoardSourceRef, CompatibilityReport, ConnectionBuildSpec,
+    CrossBoardNet, DEFAULT_FFC_MIN_BEND_RADIUS_NM, DEFAULT_FFC_SLACK_NM, DEFAULT_FFC_THICKNESS_NM,
+    DEFAULT_HARNESS_EXTRA_TERM_NM, FfcCableType, HarnessWire, MateConflict, MateKind,
+    MateSolveError, NetBridge, NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly,
+    compatible_modes_for_pair, execute_command_with,
 };
 use sparksmith_core::diagnostics::Error as CoreError;
 use sparksmith_core::format::{
     DEFAULT_BOARD_ID, DEFAULT_BOARD_PREFIX, FILE_VERSION, MultiBoardFile,
 };
 use sparksmith_core::library::port::{Keying, PortGender, PortInterface};
-use sparksmith_core::model::board::BoardFeatureId;
 use sparksmith_core::model::{
     AssemblyManifestEntry, BoardManifestEntry, ContainerState, Layer, PreservedEntry, Project,
     ProjectKind,
@@ -64,42 +64,9 @@ impl PortRefInput {
     }
 }
 
-/// Parse a shorthand `PortRef` label:
-/// - `board:designator:port` -> `PortRef::Component`
-/// - `board:hole_<id>:top|bottom` -> `PortRef::BoardHole`
-/// - `mech:<mechanical>:<port>` -> `PortRef::Mechanical`
+/// Parse a shorthand `PortRef` label via [`sparksmith_assembly::parse_port_ref`].
 fn parse_port_ref(raw: &str) -> Result<PortRef> {
-    let parts: Vec<&str> = raw.split(':').collect();
-    let [a, b, c] = parts.as_slice() else {
-        return Err(invalid(format!(
-            "invalid port ref '{raw}': expected 'board:designator:port', 'board:hole_<id>:top|bottom', or 'mech:<id>:<port>'"
-        )));
-    };
-    if *a == "mech" {
-        if b.is_empty() || c.is_empty() {
-            return Err(invalid(format!("invalid mechanical port ref '{raw}'")));
-        }
-        return Ok(PortRef::mechanical(*b, *c));
-    }
-    if let Some(id_str) = b.strip_prefix("hole_") {
-        let id: u32 = id_str
-            .parse()
-            .map_err(|_| invalid(format!("invalid board hole id in '{raw}'")))?;
-        let face = match c.to_ascii_lowercase().as_str() {
-            "top" => Layer::Top,
-            "bottom" => Layer::Bottom,
-            _ => {
-                return Err(invalid(format!(
-                    "invalid board hole face '{c}' in '{raw}': expected 'top' or 'bottom'"
-                )));
-            }
-        };
-        return Ok(PortRef::board_hole(*a, BoardFeatureId(id), face));
-    }
-    if a.is_empty() || b.is_empty() || c.is_empty() {
-        return Err(invalid(format!("invalid component port ref '{raw}'")));
-    }
-    Ok(PortRef::component(*a, *b, *c))
+    sparksmith_assembly::parse_port_ref(raw).map_err(invalid)
 }
 
 /// Parameters for `assembly.ports`.
@@ -437,33 +404,9 @@ fn compatibility_modes_for_pair(
     a: &sparksmith_core::interface::package::PlacedPort,
     b: &sparksmith_core::interface::package::PlacedPort,
 ) -> Vec<String> {
-    let modes = [
-        (
-            "mechanical_mate",
-            CompatibilityMode::MechanicalMate {
-                clocking_mdeg: Angle::ZERO,
-            },
-        ),
-        (
-            "direct_mate",
-            CompatibilityMode::DirectMate {
-                clocking_mdeg: Angle::ZERO,
-            },
-        ),
-        (
-            "flex_interconnect",
-            CompatibilityMode::FlexInterconnect {
-                cable_thickness_nm: None,
-            },
-        ),
-        ("cable_harness", CompatibilityMode::CableHarness),
-    ];
-    modes
+    compatible_modes_for_pair(a, b)
         .into_iter()
-        .filter_map(|(label, mode)| {
-            let report = check_placed_port_compatibility(a, b, mode);
-            report.compatible.then(|| label.to_owned())
-        })
+        .map(str::to_owned)
         .collect()
 }
 
@@ -1048,11 +991,12 @@ impl Session {
         )
         .map_err(invalid)?;
         let mech_meshes = mechanicals.solid_meshes(&resolved);
-        let report = check_resolved_assembly_with_options(
+        let report = sparksmith_assembly::erc::check_resolved_assembly_with_mechanical_state(
             &loaded.spec,
             &resolved,
             &refs,
             &mech_meshes,
+            &mechanicals.load_failures,
             AssemblyCheckOptions {
                 check_mating_plugs: params.check_mating_plugs,
             },
@@ -1091,57 +1035,46 @@ impl Session {
         )?;
         let port_a = params.from.into_port_ref()?;
         let port_b = params.to.into_port_ref()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-
-        let pre_resolved =
-            ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-                .map_err(invalid)?;
-        let rp_a = pre_resolved.resolve_port(&port_a, &refs).map_err(invalid)?;
-        let rp_b = pre_resolved.resolve_port(&port_b, &refs).map_err(invalid)?;
-        let compat = check_placed_port_compatibility(
-            &rp_a.local,
-            &rp_b.local,
-            CompatibilityMode::MechanicalMate {
-                clocking_mdeg: params.rotation_mdeg,
-            },
-        );
-        if !compat.compatible {
-            let msg = compat
-                .issues
+        let mechanicals = self.load_assembly_mechanicals("assembly.mate", &loaded)?;
+        let mech_ports = mechanicals.named_origin_ports();
+        let solved = {
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
                 .iter()
-                .map(|i| i.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(invalid(format!("incompatible mate ports: {msg}")));
-        }
-
-        let replace_existing = params.id.is_some();
-        let id = params
-            .id
-            .unwrap_or_else(|| loaded.spec.next_mate_id("mate_"));
-        let mate = AssemblyMate {
-            id: id.clone(),
-            port_a,
-            port_b,
-            kind: params.kind,
-            clocking_mdeg: params.rotation_mdeg,
-            offset_nm: params.offset_nm,
-            suppressed: params.suppressed,
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            execute_command_with(
+                &loaded.spec,
+                &refs,
+                &mech_ports,
+                &SolidCraftAssemblySolver,
+                AssemblyCommand::AddOrUpdateMate {
+                    id: params.id,
+                    replace_existing: true,
+                    port_a,
+                    port_b,
+                    kind: params.kind,
+                    clocking_mdeg: params.rotation_mdeg,
+                    offset_nm: params.offset_nm,
+                    suppressed: params.suppressed,
+                    unground_bodies: Vec::new(),
+                    check_compatibility: true,
+                },
+            )
+            .map_err(invalid)?
         };
-        if replace_existing {
-            loaded.spec.mates.retain(|m| m.id != id);
-        }
-        loaded.spec.mates.push(mate.clone());
-        loaded.spec.validate().map_err(invalid)?;
 
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-                .map_err(invalid)?;
-        let dof: BTreeMap<String, usize> = resolved
+        loaded.spec = solved.command.spec;
+        let mate = solved
+            .command
+            .mate
+            .ok_or_else(|| invalid("assembly.mate did not return mate"))?;
+        let compat = solved
+            .command
+            .compatibility
+            .ok_or_else(|| invalid("assembly.mate did not return compatibility report"))?;
+        let dof: BTreeMap<String, usize> = solved
+            .resolved
             .boards
             .iter()
             .map(|(k, v)| (k.clone(), v.dof))
@@ -1156,8 +1089,8 @@ impl Session {
             mate_count,
             compatibility: compat,
             dof,
-            conflicts: resolved.conflicts,
-            solver_errors: resolved.solver_errors,
+            conflicts: solved.resolved.conflicts,
+            solver_errors: solved.resolved.solver_errors,
         };
         Ok(serde_json::to_value(reply)?)
     }
@@ -1171,179 +1104,94 @@ impl Session {
         )?;
         let port_a = params.from.into_port_ref()?;
         let port_b = params.to.into_port_ref()?;
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-                .map_err(invalid)?;
-        let rp_a = resolved.resolve_port(&port_a, &refs).map_err(invalid)?;
-        let rp_b = resolved.resolve_port(&port_b, &refs).map_err(invalid)?;
-
-        let replace_existing = params.id.is_some();
-        let (connection, compat) = match params.kind {
-            AssemblyConnectionKind::DirectMate => {
-                let compat = check_placed_port_compatibility(
-                    &rp_a.local,
-                    &rp_b.local,
-                    CompatibilityMode::DirectMate {
-                        clocking_mdeg: Angle::ZERO,
-                    },
-                );
-                if !compat.compatible {
-                    let msg = compat
-                        .issues
-                        .iter()
-                        .map(|i| i.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(invalid(format!("incompatible direct_mate ports: {msg}")));
-                }
-                let id = params
-                    .id
-                    .unwrap_or_else(|| loaded.spec.next_connection_id("b2b_"));
-                (
-                    AssemblyConnection::DirectMate {
-                        id,
-                        port_a,
-                        port_b,
-                        pin_map: params.pin_map,
-                        isolated: params.isolated,
-                    },
-                    compat,
-                )
-            }
+        let build_spec = match params.kind {
+            AssemblyConnectionKind::DirectMate => ConnectionBuildSpec::DirectMate {
+                pin_map: params.pin_map,
+                isolated: params.isolated,
+            },
             AssemblyConnectionKind::FlexInterconnect => {
                 let thickness_nm = match params.thickness_nm {
                     Some(nm) => nm,
-                    None => Nm::new(300_000).map_err(|e| invalid(e.to_string()))?,
+                    None => Nm::new(DEFAULT_FFC_THICKNESS_NM).map_err(|e| invalid(e.to_string()))?,
                 };
                 let min_bend_radius_nm = match params.min_bend_radius_nm {
                     Some(nm) => nm,
-                    None => Nm::new(2_000_000).map_err(|e| invalid(e.to_string()))?,
+                    None => Nm::new(DEFAULT_FFC_MIN_BEND_RADIUS_NM)
+                        .map_err(|e| invalid(e.to_string()))?,
                 };
                 let slack_nm = match params.slack_nm {
                     Some(nm) => nm,
-                    None => Nm::new(8_000_000).map_err(|e| invalid(e.to_string()))?,
+                    None => Nm::new(DEFAULT_FFC_SLACK_NM).map_err(|e| invalid(e.to_string()))?,
                 };
-                let compat = check_placed_port_compatibility(
-                    &rp_a.local,
-                    &rp_b.local,
-                    CompatibilityMode::FlexInterconnect {
-                        cable_thickness_nm: Some(thickness_nm),
-                    },
-                );
-                if !compat.compatible {
-                    let msg = compat
-                        .issues
-                        .iter()
-                        .map(|i| i.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(invalid(format!("incompatible FFC ports: {msg}")));
+                ConnectionBuildSpec::FlexInterconnect {
+                    cable_type: params.cable_type,
+                    thickness_nm,
+                    min_bend_radius_nm,
+                    nominal_length_nm: params.nominal_length_nm,
+                    slack_nm,
+                    part_number: params.part_number,
+                    expect_pin1_to_pin1: true,
+                    isolated: params.isolated,
                 }
-                let id = params
-                    .id
-                    .unwrap_or_else(|| loaded.spec.next_connection_id("ffc_"));
-                (
-                    AssemblyConnection::FlexInterconnect {
-                        id,
-                        port_a,
-                        port_b,
-                        cable_type: params.cable_type,
-                        thickness_nm,
-                        min_bend_radius_nm,
-                        nominal_length_nm: params.nominal_length_nm,
-                        slack_nm,
-                        waypoints_nm: Vec::new(),
-                        part_number: params.part_number,
-                        expect_pin1_to_pin1: true,
-                        isolated: params.isolated,
-                    },
-                    compat,
-                )
             }
             AssemblyConnectionKind::CableHarness => {
-                let compat = check_placed_port_compatibility(
-                    &rp_a.local,
-                    &rp_b.local,
-                    CompatibilityMode::CableHarness,
-                );
-                if !compat.compatible {
-                    let msg = compat
-                        .issues
-                        .iter()
-                        .map(|i| i.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(invalid(format!("incompatible cable_harness ports: {msg}")));
-                }
-                let id = params
-                    .id
-                    .unwrap_or_else(|| loaded.spec.next_connection_id("harness_"));
-                let name = params.name.unwrap_or_else(|| id.clone());
-                let mut wires = params.wires;
-                if wires.is_empty() {
-                    let count = rp_a.contacts.len().min(rp_b.contacts.len()).max(1);
-                    for idx in 1..=count {
-                        wires.push(HarnessWire {
-                            wire_id: format!("W{idx}"),
-                            from_port: port_a.clone(),
-                            from_pin: idx.to_string(),
-                            to_port: port_b.clone(),
-                            to_pin: idx.to_string(),
-                            awg: 24,
-                            color: "GRY".into(),
-                            signal_hint: None,
-                            waypoints_override_nm: None,
-                            conductor_kind: ConductorKind::DiscreteWire,
-                        });
-                    }
-                }
                 let extra_termination_length_nm =
-                    Nm::new(10_000_000).map_err(|e| invalid(e.to_string()))?;
-                (
-                    AssemblyConnection::CableHarness {
-                        id,
-                        name,
-                        wires,
-                        waypoints_nm: Vec::new(),
-                        extra_termination_length_nm,
-                        sleeve: params.sleeve,
-                        isolated: params.isolated,
-                    },
-                    compat,
-                )
+                    Nm::new(DEFAULT_HARNESS_EXTRA_TERM_NM).map_err(|e| invalid(e.to_string()))?;
+                ConnectionBuildSpec::CableHarness {
+                    name: params.name,
+                    sleeve: params.sleeve,
+                    wires: params.wires,
+                    extra_termination_length_nm,
+                    default_awg: 24,
+                    isolated: params.isolated,
+                }
             }
         };
 
-        let conn_id = connection.id().to_owned();
-        if replace_existing {
-            loaded.spec.connections.retain(|c| c.id() != conn_id);
-        }
-        loaded.spec.connections.push(connection.clone());
-        loaded.spec.validate().map_err(invalid)?;
-
         let mechanicals = self.load_assembly_mechanicals("assembly.connect", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
-        let resolved_after = ResolvedAssembly::solve_with(
-            &loaded.spec,
-            &refs,
-            &mech_ports,
-            &SolidCraftAssemblySolver,
-        )
-        .map_err(invalid)?;
-        let mech_meshes = mechanicals.solid_meshes(&resolved_after);
-        let report = check_resolved_assembly_with_mechanical_meshes(
-            &loaded.spec,
-            &resolved_after,
-            &refs,
-            &mech_meshes,
-        )
-        .map_err(invalid)?;
+        let (solved, report) = {
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let solved = execute_command_with(
+                &loaded.spec,
+                &refs,
+                &mech_ports,
+                &SolidCraftAssemblySolver,
+                AssemblyCommand::ConnectPorts {
+                    id: params.id,
+                    replace_existing: true,
+                    port_a,
+                    port_b,
+                    spec: build_spec,
+                },
+            )
+            .map_err(invalid)?;
+            let mech_meshes = mechanicals.solid_meshes(&solved.resolved);
+            let report = sparksmith_assembly::erc::check_resolved_assembly_with_mechanical_state(
+                &solved.command.spec,
+                &solved.resolved,
+                &refs,
+                &mech_meshes,
+                &mechanicals.load_failures,
+                AssemblyCheckOptions::default(),
+            )
+            .map_err(invalid)?;
+            (solved, report)
+        };
+
+        loaded.spec = solved.command.spec;
+        let connection = solved
+            .command
+            .connection
+            .ok_or_else(|| invalid("assembly.connect did not return connection"))?;
+        let compat = solved
+            .command
+            .compatibility
+            .ok_or_else(|| invalid("assembly.connect did not return compatibility report"))?;
         let assembly = loaded.spec.name.clone();
         let connection_count = loaded.spec.connections.len();
         let cross_board_net_count = report.net_graph.nets.len();
@@ -1370,49 +1218,50 @@ impl Session {
             params.path.as_ref(),
             params.assembly.as_deref(),
         )?;
-        let replace_existing = params.id.is_some();
-        let id = params
-            .id
-            .unwrap_or_else(|| loaded.spec.next_bridge_id("bridge_"));
-        let bridge = NetBridge {
-            id: id.clone(),
-            connection_id: params.connection_id,
-            board_a: params.board_a,
-            net_a: params.net_a,
-            board_b: params.board_b,
-            net_b: params.net_b,
-            purpose: params.purpose,
-            note: params.note,
-        };
-        if replace_existing {
-            loaded.spec.net_bridges.retain(|b| b.id != id);
-        }
-        loaded.spec.net_bridges.push(bridge.clone());
-        loaded.spec.validate().map_err(invalid)?;
-
         let mechanicals = self.load_assembly_mechanicals("assembly.bridge_net", &loaded)?;
         let mech_ports = mechanicals.named_origin_ports();
-        let refs: BTreeMap<String, &Project> = loaded
-            .projects
-            .iter()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        let resolved = ResolvedAssembly::solve_with(
-            &loaded.spec,
-            &refs,
-            &mech_ports,
-            &SolidCraftAssemblySolver,
-        )
-        .map_err(invalid)?;
-        let mech_meshes = mechanicals.solid_meshes(&resolved);
-        let report = check_resolved_assembly_with_options(
-            &loaded.spec,
-            &resolved,
-            &refs,
-            &mech_meshes,
-            AssemblyCheckOptions::default(),
-        )
-        .map_err(invalid)?;
+        let (solved, report) = {
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let solved = execute_command_with(
+                &loaded.spec,
+                &refs,
+                &mech_ports,
+                &SolidCraftAssemblySolver,
+                AssemblyCommand::AddOrUpdateNetBridge {
+                    id: params.id,
+                    replace_existing: true,
+                    connection_id: params.connection_id,
+                    board_a: params.board_a,
+                    net_a: params.net_a,
+                    board_b: params.board_b,
+                    net_b: params.net_b,
+                    purpose: params.purpose,
+                    note: params.note,
+                },
+            )
+            .map_err(invalid)?;
+            let mech_meshes = mechanicals.solid_meshes(&solved.resolved);
+            let report = sparksmith_assembly::erc::check_resolved_assembly_with_mechanical_state(
+                &solved.command.spec,
+                &solved.resolved,
+                &refs,
+                &mech_meshes,
+                &mechanicals.load_failures,
+                AssemblyCheckOptions::default(),
+            )
+            .map_err(invalid)?;
+            (solved, report)
+        };
+
+        loaded.spec = solved.command.spec;
+        let bridge = solved
+            .command
+            .net_bridge
+            .ok_or_else(|| invalid("assembly.bridge_net did not return net_bridge"))?;
         let remaining_net_name_mismatches = report
             .findings
             .iter()

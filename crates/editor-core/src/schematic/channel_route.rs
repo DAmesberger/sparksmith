@@ -1357,47 +1357,59 @@ pub(super) fn surgically_demote_nets(
         .flat_map(|n| n.sheet_terminals.iter().copied())
         .collect();
 
-    // Remove non-rigid, non-protected wires touching offending terminals or nets.
+    // Remove non-rigid, non-protected wires touching offending terminals or nets
+    // (transitively across routed junctions) while preserving protected labels
+    // and re-attaching each net's original per-pin/per-label `LabelKind`.
     let point_nets = nets::point_nets(project);
     let mut doomed_wires = BTreeSet::new();
     let mut doomed_junctions = BTreeSet::new();
     let mut doomed_labels = BTreeSet::new();
 
-    for w in project.wires.iter().filter(|w| w.sheet == sheet) {
-        if rigid_wire_ids.contains(&w.id) || protected_wires.contains(&w.id) {
-            continue;
-        }
-        let touches_offending = |end: WireEnd| match end {
-            WireEnd::Terminal(ep) => offending_terms.contains(&ep),
-            _ => point_nets
-                .get(&end)
-                .is_some_and(|nid| offending_nets.contains(nid)),
-        };
-        if touches_offending(w.from) || touches_offending(w.to) {
-            doomed_wires.insert(w.id);
-            if let WireEnd::Junction(j) = w.from
-                && !rigid_junction_ids.contains(&j.junction)
-                && !protected_junctions.contains(&j.junction)
+    let mut dirty = true;
+    while dirty {
+        dirty = false;
+        for w in project.wires.iter().filter(|w| w.sheet == sheet) {
+            if doomed_wires.contains(&w.id)
+                || rigid_wire_ids.contains(&w.id)
+                || protected_wires.contains(&w.id)
             {
-                doomed_junctions.insert(j.junction);
+                continue;
             }
-            if let WireEnd::Junction(j) = w.to
-                && !rigid_junction_ids.contains(&j.junction)
-                && !protected_junctions.contains(&j.junction)
-            {
-                doomed_junctions.insert(j.junction);
-            }
-            if let WireEnd::Label(l) = w.from
-                && !rigid_label_ids.contains(&l.label)
-                && !protected_labels.contains(&l.label)
-            {
-                doomed_labels.insert(l.label);
-            }
-            if let WireEnd::Label(l) = w.to
-                && !rigid_label_ids.contains(&l.label)
-                && !protected_labels.contains(&l.label)
-            {
-                doomed_labels.insert(l.label);
+            let touches_offending = |end: WireEnd| match end {
+                WireEnd::Terminal(ep) => offending_terms.contains(&ep),
+                WireEnd::Junction(j) => {
+                    doomed_junctions.contains(&j.junction)
+                        || point_nets
+                            .get(&end)
+                            .is_some_and(|nid| offending_nets.contains(nid))
+                }
+                WireEnd::Label(l) => {
+                    doomed_labels.contains(&l.label)
+                        || point_nets
+                            .get(&end)
+                            .is_some_and(|nid| offending_nets.contains(nid))
+                }
+                _ => point_nets
+                    .get(&end)
+                    .is_some_and(|nid| offending_nets.contains(nid)),
+            };
+            if touches_offending(w.from) || touches_offending(w.to) {
+                doomed_wires.insert(w.id);
+                dirty = true;
+                for end in [w.from, w.to] {
+                    if let WireEnd::Junction(j) = end
+                        && !rigid_junction_ids.contains(&j.junction)
+                        && !protected_junctions.contains(&j.junction)
+                    {
+                        doomed_junctions.insert(j.junction);
+                    }
+                    if let WireEnd::Label(l) = end
+                        && !rigid_label_ids.contains(&l.label)
+                        && !protected_labels.contains(&l.label)
+                    {
+                        doomed_labels.insert(l.label);
+                    }
+                }
             }
         }
     }

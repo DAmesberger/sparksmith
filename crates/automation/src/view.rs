@@ -187,6 +187,10 @@ pub struct SnapshotParams {
     /// Optional camera preset (`top`, `bottom`, `iso`, or `current`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<SnapshotCamera>,
+    /// Optional schematic sheet selector (sheet name, 1-based page index such as
+    /// `"2"`, or sheet ID). Defaults to page 1 when omitted; ignored for PCB views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
     /// Overlay Set-of-Mark `[1]..[N]` net callout badges, `V1..Vk` via markers,
     /// and a board-edge mm coordinate ruler on 2D `layout` snapshots (returning
     /// the paired `som_legend` JSON mapping in the reply).
@@ -222,6 +226,7 @@ impl SnapshotParams {
             width_px: Some(w),
             height_px: Some(h),
             camera: self.camera,
+            sheet: self.sheet.clone(),
             som_overlay: self.som_overlay,
             highlight_nets: self.highlight_nets.clone(),
         }
@@ -243,6 +248,15 @@ pub struct SnapshotReply {
     /// (populated when `som_overlay` or `highlight_nets` is active in `layout` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub som_legend: Option<serde_json::Value>,
+    /// Name of the rendered schematic sheet (populated for `workspace: "schematic"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_name: Option<String>,
+    /// 1-based page index of the rendered schematic sheet (populated for `workspace: "schematic"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_index: Option<usize>,
+    /// Total number of printed schematic sheets (populated for `workspace: "schematic"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_count: Option<usize>,
 }
 
 /// Canonical headless offscreen renderer for `view.render_snapshot`.
@@ -268,14 +282,26 @@ pub fn render_headless_snapshot(
 
     let (width_px, height_px) = params.clamped_dimensions();
     if params.workspace == SnapshotWorkspace::Schematic {
-        let png_base64 = snapshot::render_schematic_png_base64(project, width_px, height_px)
-            .map_err(|why| {
-                Box::new(gate::refusal(
+        let (png_base64, sheet_name, sheet_index, sheet_count) =
+            snapshot::render_schematic_snapshot_base64(
+                project,
+                params.sheet.as_deref(),
+                width_px,
+                height_px,
+            )
+            .map_err(|why| match why {
+                sparksmith_solidcraft::Error::Invalid(msg) => Box::new(gate::refusal(
+                    "view.unknown_object",
+                    "view.render_snapshot",
+                    &msg,
+                    "Pass a valid schematic sheet name, 1-based page index, or sheet ID.",
+                )),
+                other => Box::new(gate::refusal(
                     "host.unavailable",
                     "view.render_snapshot",
-                    &format!("headless schematic snapshot render failed: {why}"),
+                    &format!("headless schematic snapshot render failed: {other}"),
                     "Ensure the project contains a valid schematic sheet and retry.",
-                ))
+                )),
             })?;
         return Ok(SnapshotReply {
             png_base64,
@@ -283,6 +309,9 @@ pub fn render_headless_snapshot(
             height_px,
             view: "schematic".to_owned(),
             som_legend: None,
+            sheet_name: Some(sheet_name),
+            sheet_index: Some(sheet_index),
+            sheet_count: Some(sheet_count),
         });
     }
 
@@ -330,6 +359,9 @@ pub fn render_headless_snapshot(
         height_px,
         view: view_label.to_owned(),
         som_legend,
+        sheet_name: None,
+        sheet_index: None,
+        sheet_count: None,
     })
 }
 
@@ -933,6 +965,9 @@ mod snapshot_tests {
                 height_px,
                 view,
                 som_legend,
+                sheet_name: None,
+                sheet_index: None,
+                sheet_count: None,
             })
         }
     }
@@ -958,6 +993,7 @@ mod snapshot_tests {
             width_px: Some(0),
             height_px: Some(32),
             camera: Some(SnapshotCamera::Top),
+            sheet: None,
             som_overlay: false,
             highlight_nets: Vec::new(),
         };
@@ -969,6 +1005,7 @@ mod snapshot_tests {
             width_px: Some(4096),
             height_px: Some(2048),
             camera: Some(SnapshotCamera::Iso),
+            sheet: None,
             som_overlay: true,
             highlight_nets: vec!["USB_DP".to_owned()],
         };
@@ -983,6 +1020,7 @@ mod snapshot_tests {
             width_px: None,
             height_px: None,
             camera: None,
+            sheet: Some("Power".to_owned()),
             som_overlay: false,
             highlight_nets: Vec::new(),
         };
@@ -990,6 +1028,109 @@ mod snapshot_tests {
             defaults.clamped_dimensions(),
             (DEFAULT_SNAPSHOT_WIDTH_PX, DEFAULT_SNAPSHOT_HEIGHT_PX)
         );
+        assert_eq!(defaults.clamped().sheet.as_deref(), Some("Power"));
+    }
+
+    #[test]
+    fn headless_schematic_snapshot_supports_multi_sheet_selector_and_metadata()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut engine = Engine::demo()?;
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::AddSheet {
+                    name: Some("Power".into()),
+                    paper: None,
+                    orientation: None,
+                },
+            ),
+        )?;
+        let project = engine.project();
+
+        // Default page 1 when `sheet` is omitted.
+        let p1 = render_headless_snapshot(
+            project,
+            &SnapshotParams {
+                workspace: SnapshotWorkspace::Schematic,
+                mode: None,
+                width_px: Some(320),
+                height_px: Some(240),
+                camera: None,
+                sheet: None,
+                som_overlay: false,
+                highlight_nets: Vec::new(),
+            },
+        )
+        .map_err(|e| format!("page 1 snapshot failed: {}", e.message))?;
+        assert_eq!(p1.view, "schematic");
+        assert_eq!(p1.sheet_name.as_deref(), Some("Sheet 1"));
+        assert_eq!(p1.sheet_index, Some(1));
+        assert_eq!(p1.sheet_count, Some(2));
+
+        // Sheet 2 by name.
+        let by_name = render_headless_snapshot(
+            project,
+            &SnapshotParams {
+                workspace: SnapshotWorkspace::Schematic,
+                mode: None,
+                width_px: Some(320),
+                height_px: Some(240),
+                camera: None,
+                sheet: Some("Power".to_owned()),
+                som_overlay: false,
+                highlight_nets: Vec::new(),
+            },
+        )
+        .map_err(|e| format!("sheet 2 by name failed: {}", e.message))?;
+        assert_eq!(by_name.sheet_name.as_deref(), Some("Power"));
+        assert_eq!(by_name.sheet_index, Some(2));
+        assert_eq!(by_name.sheet_count, Some(2));
+        assert_ne!(p1.png_base64, by_name.png_base64);
+
+        // Sheet 2 by 1-based index.
+        let by_index = render_headless_snapshot(
+            project,
+            &SnapshotParams {
+                workspace: SnapshotWorkspace::Schematic,
+                mode: None,
+                width_px: Some(320),
+                height_px: Some(240),
+                camera: None,
+                sheet: Some("2".to_owned()),
+                som_overlay: false,
+                highlight_nets: Vec::new(),
+            },
+        )
+        .map_err(|e| format!("sheet 2 by index failed: {}", e.message))?;
+        assert_eq!(by_index.sheet_name.as_deref(), Some("Power"));
+        assert_eq!(by_index.sheet_index, Some(2));
+        assert_eq!(by_index.sheet_count, Some(2));
+        assert_eq!(by_index.png_base64, by_name.png_base64);
+
+        // Unknown sheet returns a clean refusal naming available sheets.
+        let Err(err) = render_headless_snapshot(
+            project,
+            &SnapshotParams {
+                workspace: SnapshotWorkspace::Schematic,
+                mode: None,
+                width_px: Some(320),
+                height_px: Some(240),
+                camera: None,
+                sheet: Some("DoesNotExist".to_owned()),
+                som_overlay: false,
+                highlight_nets: Vec::new(),
+            },
+        ) else {
+            return Err("expected refusal for unknown schematic sheet".into());
+        };
+        assert_eq!(err.code, "view.unknown_object");
+        assert!(
+            err.message.contains("Sheet 1") && err.message.contains("Power"),
+            "refusal should list available sheets, got: {}",
+            err.message
+        );
+        Ok(())
     }
 
     #[test]

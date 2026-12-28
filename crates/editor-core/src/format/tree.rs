@@ -1548,6 +1548,88 @@ fn decode_board_subtree(
     })
 }
 
+/// Decode every sibling board stored in `project.container_state().preserved_entries`
+/// so multi-board operations (such as `library.compact`) can union all sibling
+/// roots and validate every sibling board against the shared library.
+///
+/// Returns `Ok(Vec::new())` for single-board projects. Fails closed if the
+/// container marks multiple boards and any declared or preserved sibling board
+/// is missing, incomplete, or fails to decode.
+pub fn decode_preserved_sibling_boards(project: &Project) -> Result<Vec<(String, Project)>> {
+    let Some(container) = project.container_state() else {
+        return Ok(Vec::new());
+    };
+    if !container.is_multi_board() {
+        return Ok(Vec::new());
+    }
+    if !container.boards.is_empty() {
+        validate_manifest_boards(&container.boards)?;
+    }
+
+    let mut siblings: Vec<(String, String)> = Vec::new();
+    for entry in &container.boards {
+        if entry.id != container.active_board_id && entry.path != container.active_board_path {
+            siblings.push((entry.id.clone(), entry.path.clone()));
+        }
+    }
+    for slug in container.sibling_board_slugs() {
+        if slug != container.active_board_id && !siblings.iter().any(|(id, _)| id == &slug) {
+            validate_board_slug(&slug)?;
+            siblings.push((slug.clone(), format!("boards/{slug}")));
+        }
+    }
+    if siblings.is_empty() {
+        return Err(Error::Invalid(
+            "multi-board container lists no decodable sibling boards".into(),
+        ));
+    }
+
+    let mut files = FileSet::new();
+    for (path, entry) in &container.preserved_entries {
+        files.insert(path, file_bytes_from_preserved(entry))?;
+    }
+
+    let mut remaining: BTreeSet<&str> = files.iter().map(|(path, _)| path).collect();
+    let mut used_assets: BTreeSet<ContentHash> = BTreeSet::new();
+    let mut out = Vec::with_capacity(siblings.len());
+
+    for (sibling_id, sibling_path) in siblings {
+        let _ = validate_board_path(&sibling_path)?;
+        let decoded = decode_board_subtree(
+            &files,
+            &mut remaining,
+            &mut used_assets,
+            &sibling_path,
+            LoadMode::Full,
+        )
+        .map_err(|e| {
+            Error::Invalid(format!(
+                "sibling board '{sibling_id}' ('{sibling_path}') could not be decoded: {e}"
+            ))
+        })?;
+        let prefix_slash = format!("{sibling_path}/");
+        if let Some(extra) = remaining.iter().find(|p| p.starts_with(&prefix_slash)) {
+            return Err(Error::Invalid(format!(
+                "sibling board '{sibling_id}' contains unknown file '{extra}'"
+            )));
+        }
+        let (mut sibling_project, occurrence_parts) = decoded.into_project(
+            project.name.clone(),
+            project.production.project_id.clone(),
+            project.material_table,
+            project.next_definition_id,
+            project.library.clone(),
+            None,
+        );
+        super::unpack_occurrence_parts(&mut sibling_project, occurrence_parts)?;
+        validate::adopt_single_use_sheets(&mut sibling_project)?;
+        order::sort(&mut sibling_project);
+        out.push((sibling_id, sibling_project));
+    }
+
+    Ok(out)
+}
+
 /// Every asset hash referenced anywhere in a project tree (packed library
 /// assets + clearance-grid blobs across all boards). Used by `sparksmith-io`
 /// summary-mode ZIP verification.

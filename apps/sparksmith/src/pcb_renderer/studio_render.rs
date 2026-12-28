@@ -817,12 +817,12 @@ fn encode_studio_png(
                 .map_err(|e| format!("PNG encoding failed: {e}"))?;
         }
         StudioBitDepth::Png16 => {
-            let mut be_bytes = Vec::with_capacity(rgba16.len().saturating_mul(2));
+            let mut ne_bytes = Vec::with_capacity(rgba16.len().saturating_mul(2));
             for &sample in rgba16 {
-                be_bytes.extend_from_slice(&sample.to_be_bytes());
+                ne_bytes.extend_from_slice(&sample.to_ne_bytes());
             }
             encoder
-                .write_image(&be_bytes, width, height, image::ExtendedColorType::Rgba16)
+                .write_image(&ne_bytes, width, height, image::ExtendedColorType::Rgba16)
                 .map_err(|e| format!("16-bit PNG encoding failed: {e}"))?;
         }
     }
@@ -922,5 +922,35 @@ mod tests {
         assert_eq!(f16_bits_to_f32(0x0000), 0.0);
         assert!((f16_bits_to_f32(0x3c00) - 1.0).abs() < 1e-6);
         assert!((f16_bits_to_f32(0x3800) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn png16_encode_roundtrips_exact_u16_samples() -> Result<(), Box<dyn std::error::Error>> {
+        // Non-palindromic 16-bit samples so any endianness byte swap is caught immediately.
+        let expected: [u16; 8] = [
+            0x0102, 0x1234, 0x8001, 0xFFFE,
+            0x00FF, 0xFF00, 0xABCD, 0xFFFF,
+        ];
+        let png = encode_studio_png(2, 1, StudioBitDepth::Png16, &[], &expected)?;
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
+        let rgba16 = decoded
+            .as_rgba16()
+            .ok_or("decoded 16-bit PNG should be Rgba16")?;
+        assert_eq!(rgba16.dimensions(), (2, 1));
+        assert_eq!(rgba16.as_raw().as_slice(), &expected);
+
+        // Confirm high bytes of decoded 16-bit samples match an 8-bit PNG encode.
+        let rgba8: [u8; 8] = [0x01, 0x12, 0x80, 0xFF, 0x00, 0xFF, 0xAB, 0xFF];
+        let png8 = encode_studio_png(2, 1, StudioBitDepth::Png8, &rgba8, &[])?;
+        let decoded8 =
+            image::load_from_memory_with_format(&png8, image::ImageFormat::Png)?.into_rgba8();
+        for (s16, s8) in rgba16.as_raw().iter().zip(decoded8.as_raw().iter()) {
+            let hi = (*s16 >> 8) as u8;
+            assert_eq!(
+                hi, *s8,
+                "16-bit high byte {hi:#04x} must match 8-bit {s8:#04x}"
+            );
+        }
+        Ok(())
     }
 }

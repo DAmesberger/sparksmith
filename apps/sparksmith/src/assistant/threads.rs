@@ -18,12 +18,13 @@
 use super::RunDone;
 use super::conversation::{Conversation, Item};
 use serde_json::{Value, json};
-use sparksmith_assist::model::{Message, Part, Role};
+use sparksmith_assist::model::{DocumentSource, Message, Part, Role};
 use sparksmith_core::Engine;
 use sparksmith_core::help::{Block, HelpEntry, Inline};
 use sparksmith_help_search::{Audience, Search};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum named chat threads kept per open project.
 pub const MAX_THREADS_PER_PROJECT: usize = 16;
@@ -46,8 +47,16 @@ pub const QUICK_ASK_DIGEST_ISSUES: usize = 5;
 pub const DEFAULT_MAIN_THREAD_TITLE: &str = "Main Design";
 /// Prefix for ephemeral per-session untitled document thread keys.
 const UNTITLED_PROJECT_KEY_PREFIX: &str = "untitled-";
+/// Prefix for stable `project.production.project_id` thread store keys.
+const PROJECT_ID_KEY_PREFIX: &str = "id:";
 /// Persistence file schema version.
 const PERSIST_FORMAT: u32 = 1;
+/// Marker appended when an oversized tool output or message part is trimmed
+/// to stay within [`MAX_PERSIST_BYTES`] on save.
+const TRUNCATED_SUFFIX: &str = "… [truncated for saved history size limit]";
+/// Replacement text when an inline base64 image is stripped on save to fit
+/// within [`MAX_PERSIST_BYTES`].
+const OMITTED_IMAGE_NOTE: &str = "[image omitted from saved chat history]";
 
 /// Generate a fresh unique 128-bit UUIDv4 key for an unsaved untitled document
 /// so two untitled documents never collide within or across app launches.
@@ -63,7 +72,54 @@ pub fn fresh_untitled_project_key() -> String {
 pub fn is_untitled_project_key(key: &str) -> bool {
     key == "untitled" || key.starts_with(UNTITLED_PROJECT_KEY_PREFIX)
 }
-/// Maximum persisted thread file size read back from disk (8 MiB).
+
+/// Whether `key` is a stable `project_id`-based thread store key (`id:<uuid>`).
+#[allow(dead_code)]
+pub fn is_project_id_key(key: &str) -> bool {
+    key.starts_with(PROJECT_ID_KEY_PREFIX)
+}
+
+/// Build the canonical persisted thread workspace key for a project:
+/// - Prefers stable `project.production.project_id` (`"id:<uuid>"`) when non-empty,
+///   so renaming/moving a file preserves its chats and reusing a path for a new
+///   project never inherits an old project's chats (`APP-01-b`).
+/// - Falls back to the file path string only when `project_id` is absent/empty.
+/// - Returns `None` for unsaved untitled documents (callers allocate a fresh
+///   unique `untitled-<uuid>` key).
+#[allow(dead_code)]
+pub fn project_thread_key(project_id: Option<&str>, path: Option<&Path>) -> Option<String> {
+    if let Some(id) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("{PROJECT_ID_KEY_PREFIX}{id}"));
+    }
+    path.map(|p| p.display().to_string())
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Legacy filesystem-path keys that an existing project with a `project_id` may
+/// have been persisted under before `APP-01-b` switched primary keying to
+/// `project_id`.
+#[allow(dead_code)]
+pub fn legacy_path_keys(project_id: Option<&str>, path: Option<&Path>) -> Vec<String> {
+    if project_id.map(str::trim).is_none_or(str::is_empty) {
+        return Vec::new();
+    }
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    let raw = path.display().to_string();
+    if !raw.trim().is_empty() {
+        keys.push(raw);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon_str = canon.display().to_string();
+        if !canon_str.trim().is_empty() && !keys.iter().any(|k| k == &canon_str) {
+            keys.push(canon_str);
+        }
+    }
+    keys
+}
+/// Maximum persisted thread file size read back from and written to disk (8 MiB).
 const MAX_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum length of a user-edited thread title.
 pub const MAX_THREAD_TITLE_CHARS: usize = 48;
@@ -185,6 +241,12 @@ pub struct ProjectThreadWorkspace {
     archived_projects: VecDeque<ArchivedProject>,
     next_thread_seq: u64,
     next_order: u64,
+    /// User-facing warning from the most recent unreadable thread load or save
+    /// failure (for example, a corrupt/oversize file moved to `.corrupt-<ts>.bak`).
+    persistence_warning: Option<String>,
+    /// True when an unreadable file at the active project key could not be
+    /// safely backed up, pausing auto-save for this project so we never overwrite it.
+    persistence_read_only: bool,
 }
 
 impl Default for ProjectThreadWorkspace {
@@ -198,6 +260,8 @@ impl Default for ProjectThreadWorkspace {
             archived_projects: VecDeque::new(),
             next_thread_seq: 2,
             next_order: 2,
+            persistence_warning: None,
+            persistence_read_only: false,
         }
     }
 }
@@ -206,6 +270,23 @@ impl ProjectThreadWorkspace {
     #[cfg(test)]
     pub fn project_key(&self) -> &str {
         &self.project_key
+    }
+
+    /// Last non-fatal warning from loading or saving persisted chat history.
+    pub fn persistence_warning(&self) -> Option<&str> {
+        self.persistence_warning.as_deref()
+    }
+
+    /// Dismiss the current persistence status warning banner.
+    pub fn clear_persistence_warning(&mut self) {
+        self.persistence_warning = None;
+    }
+
+    /// Whether auto-save is paused for the active project to protect an
+    /// unreadable history file that could not be backed up.
+    #[allow(dead_code)]
+    pub fn is_persistence_read_only(&self) -> bool {
+        self.persistence_read_only
     }
 
     pub fn is_untitled(&self) -> bool {
@@ -400,9 +481,36 @@ impl ProjectThreadWorkspace {
     /// Archive the current project's threads (up to [`MAX_ARCHIVED_PROJECTS`])
     /// and restore any archived threads for `new_project_key` (or start a fresh
     /// `"Main Design"` thread if none exist).
+    #[cfg(test)]
     pub fn switch_project(
         &mut self,
         new_project_key: String,
+        slot: ActiveThreadSlot<'_>,
+        persist_dir: Option<&Path>,
+    ) {
+        self.switch_project_with_legacy(new_project_key, &[], slot, persist_dir);
+    }
+
+    /// Switch to the project identified by stable `project_id` (preferred) or
+    /// filesystem `path` fallback, with automatic one-time migration from any
+    /// legacy path-keyed thread file to the `project_id` key (`APP-01-b`).
+    #[allow(dead_code)]
+    pub fn switch_project_for(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&Path>,
+        slot: ActiveThreadSlot<'_>,
+        persist_dir: Option<&Path>,
+    ) {
+        let primary = project_thread_key(project_id, path).unwrap_or_default();
+        let legacy = legacy_path_keys(project_id, path);
+        self.switch_project_with_legacy(primary, &legacy, slot, persist_dir);
+    }
+
+    fn switch_project_with_legacy(
+        &mut self,
+        new_project_key: String,
+        legacy_keys: &[String],
         slot: ActiveThreadSlot<'_>,
         persist_dir: Option<&Path>,
     ) {
@@ -413,9 +521,10 @@ impl ProjectThreadWorkspace {
         };
 
         // Persist the outgoing project before archiving it (never persist untitled
-        // documents to disk: they have no stable user path and cannot be reopened).
+        // documents to disk, and never overwrite a read-only unreadable file).
         if let Some(dir) = persist_dir
             && !self.is_untitled()
+            && !self.persistence_read_only
         {
             let _ = self.save_current_project(dir, slot.conversation, slot.history);
         }
@@ -463,14 +572,26 @@ impl ProjectThreadWorkspace {
         }
 
         self.project_key = new_key.clone();
+        self.persistence_read_only = false;
+        self.persistence_warning = None;
 
-        // 1. Try restoring from in-memory archive (exact full Conversation + history).
-        if let Some(pos) = self
+        // 1. Try restoring from in-memory archive (exact full Conversation + history),
+        //    checking primary key first and then any legacy path keys.
+        let archived_pos = self
             .archived_projects
             .iter()
             .position(|p| p.project_key == new_key)
+            .or_else(|| {
+                legacy_keys.iter().find_map(|legacy| {
+                    self.archived_projects
+                        .iter()
+                        .position(|p| p.project_key == *legacy)
+                })
+            });
+        if let Some(pos) = archived_pos
             && let Some(mut restored) = self.archived_projects.remove(pos)
         {
+            let migrated_key = restored.project_key != new_key;
             let active_idx = restored
                 .threads
                 .iter()
@@ -488,18 +609,44 @@ impl ProjectThreadWorkspace {
                 *slot.expanded = active.expanded;
                 *slot.expanded_groups = active.expanded_groups;
                 self.parked_threads = restored.threads;
+                if migrated_key
+                    && let Some(dir) = persist_dir
+                    && !self.is_untitled()
+                {
+                    let old_legacy_file = project_threads_path(dir, &restored.project_key);
+                    if self.save_current_project_or_warn(dir, slot.conversation, slot.history) {
+                        let _ = std::fs::remove_file(old_legacy_file);
+                    }
+                }
                 return;
             }
         }
 
-        // 2. Try loading persisted threads from disk if available (never for untitled docs).
+        // 2. Try loading persisted threads from disk if available (never for untitled docs),
+        //    with automatic one-time migration from legacy path keys to `project_id` keys
+        //    and corrupt/oversize/incompatible file preservation (`APP-03`).
         if let Some(dir) = persist_dir
             && !is_untitled_project_key(&new_key)
-            && let Ok(Some(loaded)) = load_persisted_project(dir, &new_key)
-            && !loaded.threads.is_empty()
         {
-            self.restore_persisted(loaded, slot);
-            return;
+            match load_project_with_legacy(dir, &new_key, legacy_keys) {
+                LoadWithLegacy::Loaded {
+                    payload,
+                    migrated_from_legacy_path,
+                } if !payload.threads.is_empty() => {
+                    let mut slot = slot;
+                    self.restore_persisted(payload, &mut slot);
+                    if let Some(legacy_file) = migrated_from_legacy_path
+                        && self.save_current_project_or_warn(dir, slot.conversation, slot.history)
+                    {
+                        let _ = std::fs::remove_file(legacy_file);
+                    }
+                    return;
+                }
+                LoadWithLegacy::Unreadable { path, reason } => {
+                    self.handle_unreadable_load(&path, &reason);
+                }
+                LoadWithLegacy::Loaded { .. } | LoadWithLegacy::NotFound => {}
+            }
         }
 
         // 3. Fresh project: start a clean "Main Design" thread.
@@ -512,12 +659,55 @@ impl ProjectThreadWorkspace {
     }
 
     /// Re-key the active project's threads when a document is saved for the first
-    /// time (untitled -> path) or saved to a new path (`Save As`), keeping the live
-    /// conversation, `history`, and parked threads intact and persisting them under
-    /// the new path key.
+    /// time (untitled -> `project_id` / path) or saved to a new path (`Save As`),
+    /// keeping the live conversation, `history`, and parked threads intact and
+    /// non-destructively preserving any pre-existing threads at the target key.
+    #[cfg(test)]
     pub fn migrate_project_key(
         &mut self,
         new_project_key: String,
+        active_conv: &Conversation,
+        active_history: &[Message],
+        persist_dir: Option<&Path>,
+    ) -> bool {
+        self.migrate_project_key_inner(new_project_key, None, active_conv, active_history, persist_dir)
+    }
+
+    /// Re-key the active project's threads using stable `project_id` (falling
+    /// back to `path` only when `project_id` is absent/empty) after a Save /
+    /// FirstSave / Save As. Preserves any existing threads at the target key
+    /// and cleans up a superseded same-path legacy file after atomic migration.
+    #[allow(dead_code)]
+    pub fn migrate_project_identity(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&Path>,
+        active_conv: &Conversation,
+        active_history: &[Message],
+        persist_dir: Option<&Path>,
+    ) -> bool {
+        let Some(next_key) = project_thread_key(project_id, path) else {
+            return false;
+        };
+        let legacy = legacy_path_keys(project_id, path);
+        let superseded_legacy = if is_project_id_key(&next_key) {
+            legacy.iter().find(|k| *k == &self.project_key).cloned()
+        } else {
+            None
+        };
+        self.migrate_project_key_inner(
+            next_key,
+            superseded_legacy.as_deref(),
+            active_conv,
+            active_history,
+            persist_dir,
+        )
+    }
+
+    fn migrate_project_key_inner(
+        &mut self,
+        new_project_key: String,
+        superseded_legacy_key: Option<&str>,
         active_conv: &Conversation,
         active_history: &[Message],
         persist_dir: Option<&Path>,
@@ -528,8 +718,63 @@ impl ProjectThreadWorkspace {
         }
         let next_key = trimmed.to_owned();
         self.project_key = next_key.clone();
-        self.archived_projects
-            .retain(|p| p.project_key != next_key);
+        self.persistence_read_only = false;
+
+        // Non-destructive guard: if the destination key already has archived or
+        // persisted threads (e.g., Save As over a legacy path), preserve them in
+        // `parked_threads` instead of silently destroying them.
+        let mut existing_target = Vec::new();
+        if let Some(pos) = self
+            .archived_projects
+            .iter()
+            .position(|p| p.project_key == next_key)
+            && let Some(restored) = self.archived_projects.remove(pos)
+        {
+            existing_target = restored.threads;
+        } else if let Some(dir) = persist_dir
+            && !is_untitled_project_key(&next_key)
+        {
+            match load_persisted_project_status(dir, &next_key) {
+                LoadPersisted::Loaded(loaded) if !loaded.threads.is_empty() => {
+                    let mut policy_template = Conversation::default();
+                    copy_policy_settings(active_conv, &mut policy_template);
+                    existing_target = loaded
+                        .threads
+                        .into_iter()
+                        .map(|p| p.into_live(&policy_template))
+                        .collect();
+                }
+                LoadPersisted::Unreadable { path, reason } => {
+                    self.handle_unreadable_load(&path, &reason);
+                }
+                LoadPersisted::Loaded(_) | LoadPersisted::NotFound => {}
+            }
+        }
+        if !existing_target.is_empty() {
+            let existing_ids: HashSet<String> =
+                existing_target.iter().map(|t| t.id.clone()).collect();
+            let max_existing_seq = existing_target
+                .iter()
+                .filter_map(|t| t.id.strip_prefix("t-").and_then(|s| s.parse::<u64>().ok()))
+                .max()
+                .unwrap_or(0);
+            self.next_thread_seq = self.next_thread_seq.max(max_existing_seq.saturating_add(1));
+            if existing_ids.contains(&self.active_thread_id) {
+                let seq = self.next_thread_seq;
+                self.next_thread_seq = self.next_thread_seq.saturating_add(1);
+                self.active_thread_id = format!("t-{seq}");
+            }
+            for parked in &mut self.parked_threads {
+                if existing_ids.contains(&parked.id) {
+                    let seq = self.next_thread_seq;
+                    self.next_thread_seq = self.next_thread_seq.saturating_add(1);
+                    parked.id = format!("t-{seq}");
+                }
+            }
+            self.parked_threads.extend(existing_target);
+            self.enforce_thread_limit();
+            self.sync_sequence_counters();
+        }
 
         let has_content = !active_history.is_empty()
             || !active_conv.items.is_empty()
@@ -537,8 +782,11 @@ impl ProjectThreadWorkspace {
         if has_content
             && let Some(dir) = persist_dir
             && !self.is_untitled()
+            && self.save_current_project_or_warn(dir, active_conv, active_history)
+            && let Some(legacy_key) = superseded_legacy_key
+            && !is_untitled_project_key(legacy_key)
         {
-            let _ = self.save_current_project(dir, active_conv, active_history);
+            let _ = std::fs::remove_file(project_threads_path(dir, legacy_key));
         }
         true
     }
@@ -546,31 +794,50 @@ impl ProjectThreadWorkspace {
     /// Switch the workspace to `new_project_key` after the assistant itself opened
     /// another project (`FileChange::Opened` / `FileChange::New` with `own = true`)
     /// while its turn continues:
-    /// - Saves and archives the outgoing project's threads under the outgoing key.
-    /// - Loads the target project's archived or persisted threads into
-    ///   `parked_threads` without deleting or overwriting them.
-    /// - Keeps the active assistant turn running cleanly as a fresh non-colliding
-    ///   thread alongside the target project's preserved threads.
-    pub fn assistant_opened_project(
+    /// Non-destructive switch for when the assistant itself opens another
+    /// project or starts a new unsaved project (`for_run`, `FileChange::Opened`,
+    /// `FileChange::New` with `own = true`), keyed by stable `project_id` with
+    /// automatic one-time legacy path migration and unique untitled keys when
+    /// both `project_id` and `path` are `None` (`APP-01-a`, `APP-01-b`).
+    pub fn assistant_opened_project_for(
         &mut self,
-        new_project_key: Option<&str>,
+        project_id: Option<&str>,
+        path: Option<&Path>,
         active_conv: &Conversation,
         active_history: &[Message],
         persist_dir: Option<&Path>,
     ) -> bool {
-        let next_key = match new_project_key.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(key) => key.to_owned(),
-            None => fresh_untitled_project_key(),
-        };
-        if next_key == self.project_key {
+        let next_key = project_thread_key(project_id, path)
+            .unwrap_or_else(fresh_untitled_project_key);
+        let legacy = legacy_path_keys(project_id, path);
+        self.assistant_opened_project_with_legacy(
+            next_key,
+            &legacy,
+            active_conv,
+            active_history,
+            persist_dir,
+        )
+    }
+
+    fn assistant_opened_project_with_legacy(
+        &mut self,
+        next_key: String,
+        legacy_keys: &[String],
+        active_conv: &Conversation,
+        active_history: &[Message],
+        persist_dir: Option<&Path>,
+    ) -> bool {
+        if next_key == self.project_key && !is_untitled_project_key(&next_key) {
             return false;
         }
 
         // 1. Preserve outgoing project A's threads (persist on disk if non-untitled
-        //    and archive in memory) without clearing the active turn's live slot.
+        //    and not read-only, and archive in memory) without clearing the active
+        //    turn's live slot.
         let outgoing_has_active = !active_history.is_empty() || !active_conv.items.is_empty();
         if let Some(dir) = persist_dir
             && !self.is_untitled()
+            && !self.persistence_read_only
             && (outgoing_has_active || !self.parked_threads.is_empty())
         {
             let _ = self.save_current_project(dir, active_conv, active_history);
@@ -603,27 +870,56 @@ impl ProjectThreadWorkspace {
             }
         }
 
+        self.persistence_read_only = false;
+        self.persistence_warning = None;
+
         // 2. Load target project B's existing archived or persisted threads into
-        //    `parked_threads` without deleting or overwriting them.
-        let mut target_threads: Vec<DesignThread> = if let Some(pos) = self
+        //    `parked_threads` without deleting or overwriting them (checking
+        //    legacy path keys on disk/memory for one-time migration).
+        let mut migrated_legacy_file: Option<PathBuf> = None;
+        let archived_pos = self
             .archived_projects
             .iter()
             .position(|p| p.project_key == next_key)
+            .or_else(|| {
+                legacy_keys.iter().find_map(|legacy| {
+                    self.archived_projects
+                        .iter()
+                        .position(|p| p.project_key == *legacy)
+                })
+            });
+        let mut target_threads: Vec<DesignThread> = if let Some(pos) = archived_pos
             && let Some(restored) = self.archived_projects.remove(pos)
         {
+            if restored.project_key != next_key
+                && let Some(dir) = persist_dir
+            {
+                migrated_legacy_file = Some(project_threads_path(dir, &restored.project_key));
+            }
             restored.threads
         } else if let Some(dir) = persist_dir
             && !is_untitled_project_key(&next_key)
-            && let Ok(Some(loaded)) = load_persisted_project(dir, &next_key)
-            && !loaded.threads.is_empty()
         {
-            let mut policy_template = Conversation::default();
-            copy_policy_settings(active_conv, &mut policy_template);
-            loaded
-                .threads
-                .into_iter()
-                .map(|p| p.into_live(&policy_template))
-                .collect()
+            match load_project_with_legacy(dir, &next_key, legacy_keys) {
+                LoadWithLegacy::Loaded {
+                    payload,
+                    migrated_from_legacy_path,
+                } if !payload.threads.is_empty() => {
+                    migrated_legacy_file = migrated_from_legacy_path;
+                    let mut policy_template = Conversation::default();
+                    copy_policy_settings(active_conv, &mut policy_template);
+                    payload
+                        .threads
+                        .into_iter()
+                        .map(|p| p.into_live(&policy_template))
+                        .collect()
+                }
+                LoadWithLegacy::Unreadable { path, reason } => {
+                    self.handle_unreadable_load(&path, &reason);
+                    Vec::new()
+                }
+                LoadWithLegacy::Loaded { .. } | LoadWithLegacy::NotFound => Vec::new(),
+            }
         } else {
             Vec::new()
         };
@@ -646,13 +942,16 @@ impl ProjectThreadWorkspace {
         if let Some(dir) = persist_dir
             && !self.is_untitled()
             && (outgoing_has_active || !self.parked_threads.is_empty())
+            && self.save_current_project_or_warn(dir, active_conv, active_history)
+            && let Some(legacy_file) = migrated_legacy_file
         {
-            let _ = self.save_current_project(dir, active_conv, active_history);
+            let _ = std::fs::remove_file(legacy_file);
         }
         true
     }
 
-    /// Save the current project's threads (active + parked) to `dir` as JSON.
+    /// Save the current project's threads (active + parked) to `dir` as
+    /// atomically written, size-bounded JSON (`<= MAX_PERSIST_BYTES`).
     pub fn save_current_project(
         &self,
         dir: &Path,
@@ -661,6 +960,11 @@ impl ProjectThreadWorkspace {
     ) -> Result<PathBuf, String> {
         if self.is_untitled() {
             return Err("untitled documents are not persisted to disk".into());
+        }
+        if self.persistence_read_only {
+            return Err(
+                "chat history auto-save is paused to preserve an unreadable history file".into(),
+            );
         }
         let mut threads = Vec::with_capacity(self.thread_count());
         threads.push(PersistedThread::from_live(
@@ -688,6 +992,50 @@ impl ProjectThreadWorkspace {
         save_persisted_project(dir, &payload)
     }
 
+    /// Save the current project's threads and record any non-untitled save
+    /// failure in [`Self::persistence_warning`] so errors are never silent.
+    pub fn save_current_project_or_warn(
+        &mut self,
+        dir: &Path,
+        active_conv: &Conversation,
+        active_history: &[Message],
+    ) -> bool {
+        if self.is_untitled() {
+            return false;
+        }
+        match self.save_current_project(dir, active_conv, active_history) {
+            Ok(_) => true,
+            Err(err) => {
+                if !self.persistence_read_only {
+                    self.persistence_warning =
+                        Some(format!("Could not save assistant chat history: {err}"));
+                }
+                false
+            }
+        }
+    }
+
+    fn handle_unreadable_load(&mut self, path: &Path, reason: &str) {
+        match preserve_unreadable_file(path) {
+            Ok(backup) => {
+                let name = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| backup.display().to_string());
+                self.persistence_read_only = false;
+                self.persistence_warning = Some(format!(
+                    "Previous assistant chat history could not be loaded ({reason}). The original file was preserved as {name}."
+                ));
+            }
+            Err(backup_err) => {
+                self.persistence_read_only = true;
+                self.persistence_warning = Some(format!(
+                    "Previous assistant chat history could not be loaded ({reason}) and could not be backed up ({backup_err}). Auto-saving chat history is paused for this project to avoid overwriting the file."
+                ));
+            }
+        }
+    }
+
     /// Load persisted threads for `project_key` into the active workspace if
     /// present on disk.
     #[cfg(test)]
@@ -705,20 +1053,24 @@ impl ProjectThreadWorkspace {
         if self.is_untitled() {
             return Ok(false);
         }
-        let Some(loaded) = load_persisted_project(dir, &self.project_key)? else {
-            return Ok(false);
-        };
-        if loaded.threads.is_empty() {
-            return Ok(false);
+        match load_persisted_project_status(dir, &self.project_key) {
+            LoadPersisted::NotFound => Ok(false),
+            LoadPersisted::Unreadable { reason, .. } => Err(reason),
+            LoadPersisted::Loaded(loaded) => {
+                if loaded.threads.is_empty() {
+                    return Ok(false);
+                }
+                let mut slot = slot;
+                self.restore_persisted(loaded, &mut slot);
+                Ok(true)
+            }
         }
-        self.restore_persisted(loaded, slot);
-        Ok(true)
     }
 
     fn restore_persisted(
         &mut self,
         mut loaded: PersistedProjectThreads,
-        slot: ActiveThreadSlot<'_>,
+        slot: &mut ActiveThreadSlot<'_>,
     ) {
         let mut policy_template = Conversation::default();
         copy_policy_settings(slot.conversation, &mut policy_template);
@@ -790,14 +1142,20 @@ impl ProjectThreadWorkspace {
 }
 
 impl super::Assistant {
-    /// Switch the assistant's thread workspace when the assistant itself opened
-    /// another project (`FileChange::Opened` / `FileChange::New` with `own = true`):
-    /// preserves outgoing project A's threads and target project B's existing
-    /// archived/persisted threads while keeping the active turn running.
-    pub fn document_assistant_opened(&mut self, project_key: Option<&str>) {
+    /// Non-destructive switch for when the assistant itself opens another
+    /// project or creates a new unsaved project (`for_run`, `FileChange::Opened`,
+    /// `FileChange::New` with `own = true`), keyed by stable `project_id` with
+    /// automatic one-time legacy path migration and a fresh unique untitled key
+    /// when both `project_id` and `path` are `None` (`APP-01-a`, `APP-01-b`).
+    pub fn document_assistant_opened_for(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&Path>,
+    ) {
         let persist_dir = self.threads_persist_dir();
-        let _ = self.threads.assistant_opened_project(
-            project_key,
+        let _ = self.threads.assistant_opened_project_for(
+            project_id,
+            path,
             &self.conversation,
             &self.history,
             persist_dir.as_deref(),
@@ -999,15 +1357,28 @@ fn project_threads_path(dir: &Path, project_key: &str) -> PathBuf {
         .join(format!("{hash:016x}.json"))
 }
 
-fn save_persisted_project(
-    dir: &Path,
+enum LoadPersisted {
+    NotFound,
+    Loaded(PersistedProjectThreads),
+    Unreadable { path: PathBuf, reason: String },
+}
+
+enum LoadWithLegacy {
+    NotFound,
+    Loaded {
+        payload: PersistedProjectThreads,
+        migrated_from_legacy_path: Option<PathBuf>,
+    },
+    Unreadable {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+fn encode_payload_json(
     payload: &PersistedProjectThreads,
-) -> Result<PathBuf, String> {
-    let path = project_threads_path(dir, &payload.project_key);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create thread store folder: {e}"))?;
-    }
+    pretty: bool,
+) -> Result<Vec<u8>, String> {
     let mut encoded_threads = Vec::with_capacity(payload.threads.len());
     for thread in &payload.threads {
         encoded_threads.push(thread.to_json()?);
@@ -1018,38 +1389,294 @@ fn save_persisted_project(
         "active_thread_id": payload.active_thread_id,
         "threads": encoded_threads,
     });
-    let bytes = serde_json::to_vec_pretty(&root)
-        .map_err(|e| format!("could not encode assistant threads: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("could not write assistant threads: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("could not commit assistant threads file: {e}"))?;
+    if pretty {
+        serde_json::to_vec_pretty(&root)
+    } else {
+        serde_json::to_vec(&root)
+    }
+    .map_err(|e| format!("could not encode assistant threads: {e}"))
+}
+
+fn truncate_string_with_suffix(text: &mut String, max_body_bytes: usize) -> bool {
+    if text.len() <= max_body_bytes {
+        return false;
+    }
+    let prefix = truncate_utf8_bytes(text, max_body_bytes).to_owned();
+    text.clear();
+    text.push_str(&prefix);
+    text.push_str(TRUNCATED_SUFFIX);
+    true
+}
+
+fn strip_inline_images(payload: &mut PersistedProjectThreads) -> bool {
+    let mut changed = false;
+    for thread in &mut payload.threads {
+        for message in &mut thread.history {
+            for part in &mut message.content {
+                match part {
+                    Part::Image { .. } => {
+                        *part = Part::text(OMITTED_IMAGE_NOTE);
+                        changed = true;
+                    }
+                    Part::ToolResult { text, images, .. } if !images.is_empty() => {
+                        images.clear();
+                        if !text.contains(OMITTED_IMAGE_NOTE) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(OMITTED_IMAGE_NOTE);
+                        }
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn trim_large_parts(payload: &mut PersistedProjectThreads, max_body_bytes: usize) -> bool {
+    let mut changed = false;
+    for thread in &mut payload.threads {
+        for message in &mut thread.history {
+            for part in &mut message.content {
+                match part {
+                    Part::ToolResult { text, .. } => {
+                        changed |= truncate_string_with_suffix(text, max_body_bytes);
+                    }
+                    Part::Document {
+                        source: DocumentSource::Text { text },
+                        ..
+                    } => {
+                        changed |= truncate_string_with_suffix(text, max_body_bytes);
+                    }
+                    Part::Text { text, replay } => {
+                        if truncate_string_with_suffix(text, max_body_bytes) {
+                            *replay = None;
+                            changed = true;
+                        }
+                    }
+                    Part::Reasoning { text, replay } => {
+                        if truncate_string_with_suffix(text, max_body_bytes) {
+                            *replay = None;
+                            changed = true;
+                        }
+                    }
+                    Part::ToolCall { input, replay, .. } if max_body_bytes <= 1024 => {
+                        if input.to_string().len() > max_body_bytes {
+                            *input = json!({ "_truncated": true });
+                            *replay = None;
+                            changed = true;
+                        }
+                    }
+                    Part::Opaque { replay }
+                        if max_body_bytes <= 1024
+                            && replay.to_string().len() > max_body_bytes =>
+                    {
+                        *replay = Value::Null;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for item in &mut thread.transcript {
+            match item {
+                PersistedTranscriptItem::You { text, .. }
+                | PersistedTranscriptItem::Reply { text } => {
+                    changed |= truncate_string_with_suffix(text, max_body_bytes);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Serialize `payload` to UTF-8 JSON guaranteed to be `<= max_bytes` so that
+/// every file written by [`save_persisted_project`] can always be loaded back
+/// by [`load_persisted_project_status`] (`APP-03` / `AUI-8`).
+fn shrink_payload_to_fit(
+    payload: &PersistedProjectThreads,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let pretty = encode_payload_json(payload, true)?;
+    if pretty.len() <= max_bytes {
+        return Ok(pretty);
+    }
+    let compact = encode_payload_json(payload, false)?;
+    if compact.len() <= max_bytes {
+        return Ok(compact);
+    }
+
+    let mut trimmed = payload.clone();
+
+    // 1. Strip inline base64 images first (single largest contributor to oversize files).
+    if strip_inline_images(&mut trimmed) {
+        let bytes = encode_payload_json(&trimmed, false)?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+    }
+
+    // 2. Progressively trim oversized tool outputs, attached documents, and text blocks.
+    for cap in [4096usize, 1024, 256] {
+        if trim_large_parts(&mut trimmed, cap) {
+            let bytes = encode_payload_json(&trimmed, false)?;
+            if bytes.len() <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 3. Prune oldest inactive (parked) threads one by one.
+    while trimmed.threads.len() > 1 {
+        let Some((oldest_idx, _)) = trimmed
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != trimmed.active_thread_id)
+            .min_by_key(|(_, t)| t.updated_order)
+        else {
+            break;
+        };
+        let _ = trimmed.threads.remove(oldest_idx);
+        let bytes = encode_payload_json(&trimmed, false)?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+    }
+
+    // 4. Prune oldest history messages and transcript items from the remaining thread.
+    while trimmed
+        .threads
+        .first()
+        .is_some_and(|a| !a.history.is_empty() || !a.transcript.is_empty())
+    {
+        if let Some(active) = trimmed.threads.first_mut() {
+            if !active.history.is_empty() {
+                let drop_n = (active.history.len() / 2).max(1);
+                active.history.drain(..drop_n);
+            }
+            if !active.transcript.is_empty() {
+                let drop_n = (active.transcript.len() / 2).max(1);
+                active.transcript.drain(..drop_n);
+            }
+        }
+        let bytes = encode_payload_json(&trimmed, false)?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+    }
+
+    let final_bytes = encode_payload_json(&trimmed, false)?;
+    if final_bytes.len() <= max_bytes {
+        Ok(final_bytes)
+    } else {
+        Err(format!(
+            "assistant threads payload ({} bytes) could not fit within {max_bytes} bytes",
+            final_bytes.len()
+        ))
+    }
+}
+
+fn save_persisted_project(
+    dir: &Path,
+    payload: &PersistedProjectThreads,
+) -> Result<PathBuf, String> {
+    let max_bytes = usize::try_from(MAX_PERSIST_BYTES).unwrap_or(usize::MAX);
+    save_persisted_project_bounded(dir, payload, max_bytes)
+}
+
+fn save_persisted_project_bounded(
+    dir: &Path,
+    payload: &PersistedProjectThreads,
+    max_bytes: usize,
+) -> Result<PathBuf, String> {
+    let path = project_threads_path(dir, &payload.project_key);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create thread store folder: {e}"))?;
+    }
+    let bytes = shrink_payload_to_fit(payload, max_bytes)?;
+    sparksmith_io::persistence::atomic_write(&path, &bytes)
+        .map_err(|e| format!("could not atomically save assistant threads: {e}"))?;
     Ok(path)
 }
 
-fn load_persisted_project(
-    dir: &Path,
-    project_key: &str,
-) -> Result<Option<PersistedProjectThreads>, String> {
+fn preserve_unreadable_file(path: &Path) -> Result<PathBuf, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("threads");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = parent.join(format!("{stem}.corrupt-{ts}.bak"));
+    if candidate.exists() {
+        let mut found = None;
+        for idx in 1..=999u32 {
+            let next = parent.join(format!("{stem}.corrupt-{ts}-{idx}.bak"));
+            if !next.exists() {
+                found = Some(next);
+                break;
+            }
+        }
+        candidate = found.ok_or_else(|| "could not allocate unique corrupt backup name".to_owned())?;
+    }
+    std::fs::rename(path, &candidate)
+        .map_err(|e| format!("could not move unreadable file aside: {e}"))?;
+    Ok(candidate)
+}
+
+fn load_persisted_project_status(dir: &Path, project_key: &str) -> LoadPersisted {
     let path = project_threads_path(dir, project_key);
     let meta = match std::fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("could not read assistant threads metadata: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LoadPersisted::NotFound,
+        Err(err) => {
+            return LoadPersisted::Unreadable {
+                path,
+                reason: format!("could not read metadata: {err}"),
+            };
+        }
     };
     if meta.len() > MAX_PERSIST_BYTES {
-        return Err(format!(
-            "assistant threads file exceeded {} bytes",
-            MAX_PERSIST_BYTES
-        ));
+        return LoadPersisted::Unreadable {
+            path,
+            reason: format!(
+                "file exceeded {} bytes ({} bytes)",
+                MAX_PERSIST_BYTES,
+                meta.len()
+            ),
+        };
     }
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("could not read assistant threads file: {e}"))?;
-    let root: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid assistant threads JSON: {e}"))?;
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            return LoadPersisted::Unreadable {
+                path,
+                reason: format!("could not read file: {err}"),
+            };
+        }
+    };
+    let root: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            return LoadPersisted::Unreadable {
+                path,
+                reason: format!("invalid JSON: {err}"),
+            };
+        }
+    };
     let format = u32::try_from(root["format"].as_u64().unwrap_or(0)).unwrap_or(0);
     if format != PERSIST_FORMAT {
-        return Ok(None);
+        return LoadPersisted::Unreadable {
+            path,
+            reason: format!("unsupported format v{format} (expected v{PERSIST_FORMAT})"),
+        };
     }
     let stored_key = root["project_key"]
         .as_str()
@@ -1062,15 +1689,53 @@ fn load_persisted_project(
     let mut threads = Vec::new();
     if let Some(arr) = root["threads"].as_array() {
         for item in arr {
-            threads.push(PersistedThread::from_json(item)?);
+            match PersistedThread::from_json(item) {
+                Ok(t) => threads.push(t),
+                Err(reason) => return LoadPersisted::Unreadable { path, reason },
+            }
         }
     }
-    Ok(Some(PersistedProjectThreads {
+    LoadPersisted::Loaded(PersistedProjectThreads {
         format,
         project_key: stored_key,
         active_thread_id,
         threads,
-    }))
+    })
+}
+
+fn load_project_with_legacy(
+    dir: &Path,
+    primary_key: &str,
+    legacy_keys: &[String],
+) -> LoadWithLegacy {
+    match load_persisted_project_status(dir, primary_key) {
+        LoadPersisted::Loaded(payload) => LoadWithLegacy::Loaded {
+            payload,
+            migrated_from_legacy_path: None,
+        },
+        LoadPersisted::Unreadable { path, reason } => LoadWithLegacy::Unreadable { path, reason },
+        LoadPersisted::NotFound => {
+            for legacy in legacy_keys {
+                if legacy == primary_key || is_untitled_project_key(legacy) {
+                    continue;
+                }
+                match load_persisted_project_status(dir, legacy) {
+                    LoadPersisted::Loaded(mut payload) => {
+                        payload.project_key = primary_key.to_owned();
+                        return LoadWithLegacy::Loaded {
+                            payload,
+                            migrated_from_legacy_path: Some(project_threads_path(dir, legacy)),
+                        };
+                    }
+                    LoadPersisted::Unreadable { path, reason } => {
+                        return LoadWithLegacy::Unreadable { path, reason };
+                    }
+                    LoadPersisted::NotFound => {}
+                }
+            }
+            LoadWithLegacy::NotFound
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2055,5 +2720,426 @@ mod tests {
         assert!(!qa.summarizing);
         assert!(!qa.running);
         assert!(qa.entries.is_empty());
+    }
+
+    #[test]
+    fn stable_project_id_keying_survives_rename_and_prevents_path_reuse_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path_a = dir.path().join("board.sparksmith");
+        let path_a_renamed = dir.path().join("board-v2.sparksmith");
+        let id_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let id_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let mut h = Harness::new();
+        h.ws.switch_project_for(
+            Some(id_a),
+            Some(&path_a),
+            ActiveThreadSlot {
+                conversation: &mut h.conv,
+                history: &mut h.history,
+                notes: &mut h.notes,
+                runs: &mut h.runs,
+                expanded: &mut h.expanded,
+                expanded_groups: &mut h.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert_eq!(h.ws.project_key(), format!("id:{id_a}"));
+        h.history.push(msg(Role::User, "Project A original chat"));
+        let expected_a = h.history.clone();
+        let _ = h.ws.save_current_project(dir.path(), &h.conv, &h.history)?;
+
+        // Moving/renaming the file keeps the same `project_id`, so cold-loading restores A's chat.
+        let mut renamed = Harness::new();
+        renamed.ws.switch_project_for(
+            Some(id_a),
+            Some(&path_a_renamed),
+            ActiveThreadSlot {
+                conversation: &mut renamed.conv,
+                history: &mut renamed.history,
+                notes: &mut renamed.notes,
+                runs: &mut renamed.runs,
+                expanded: &mut renamed.expanded,
+                expanded_groups: &mut renamed.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert_eq!(renamed.ws.project_key(), format!("id:{id_a}"));
+        assert_eq!(renamed.history, expected_a);
+
+        // Creating a new project at the reused path with a distinct `project_id` starts clean.
+        let mut reused_path = Harness::new();
+        reused_path.ws.switch_project_for(
+            Some(id_b),
+            Some(&path_a),
+            ActiveThreadSlot {
+                conversation: &mut reused_path.conv,
+                history: &mut reused_path.history,
+                notes: &mut reused_path.notes,
+                runs: &mut reused_path.runs,
+                expanded: &mut reused_path.expanded,
+                expanded_groups: &mut reused_path.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert_eq!(reused_path.ws.project_key(), format!("id:{id_b}"));
+        assert!(
+            reused_path.history.is_empty(),
+            "new project at a reused path must never inherit the old project's chats"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_path_key_migrates_once_to_project_id_key_on_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let legacy_path = dir.path().join("legacy-board.sparksmith");
+        let legacy_key = legacy_path.display().to_string();
+        let id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let id_key = format!("id:{id}");
+
+        // Seed a legacy path-keyed history file (pre-APP-01-b format).
+        let legacy_payload = PersistedProjectThreads {
+            format: PERSIST_FORMAT,
+            project_key: legacy_key.clone(),
+            active_thread_id: "t-1".into(),
+            threads: vec![PersistedThread {
+                id: "t-1".into(),
+                title: "Legacy Power".into(),
+                updated_order: 5,
+                harness_run_id: "run-legacy".into(),
+                harness_turn: 2,
+                history: vec![msg(Role::User, "Legacy 5V buck notes")],
+                transcript: vec![PersistedTranscriptItem::You {
+                    text: "Legacy 5V buck notes".into(),
+                    context: "PCB".into(),
+                }],
+            }],
+        };
+        let legacy_file = save_persisted_project(dir.path(), &legacy_payload)?;
+        assert!(legacy_file.exists());
+
+        // Opening with `project_id` + `legacy_path` migrates the file once to `id:<uuid>`.
+        let mut h = Harness::new();
+        h.ws.switch_project_for(
+            Some(id),
+            Some(&legacy_path),
+            ActiveThreadSlot {
+                conversation: &mut h.conv,
+                history: &mut h.history,
+                notes: &mut h.notes,
+                runs: &mut h.runs,
+                expanded: &mut h.expanded,
+                expanded_groups: &mut h.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert_eq!(h.ws.project_key(), id_key);
+        assert_eq!(h.ws.active_thread_title(), "Legacy Power");
+        assert_eq!(h.history.len(), 1);
+        assert!(project_threads_path(dir.path(), &id_key).exists());
+        assert!(
+            !legacy_file.exists(),
+            "legacy path file must be removed once atomically migrated to project_id key"
+        );
+
+        // A future distinct project saved at the same path does not inherit the migrated chat.
+        let mut fresh = Harness::new();
+        fresh.ws.switch_project_for(
+            Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+            Some(&legacy_path),
+            ActiveThreadSlot {
+                conversation: &mut fresh.conv,
+                history: &mut fresh.history,
+                notes: &mut fresh.notes,
+                runs: &mut fresh.runs,
+                expanded: &mut fresh.expanded,
+                expanded_groups: &mut fresh.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert!(fresh.history.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_migration_does_not_overwrite_existing_target_threads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target_key = "/projects/existing-target.sparksmith";
+
+        // Pre-populate saved threads at `target_key`.
+        let mut target = Harness::new();
+        target.switch_project(target_key, Some(dir.path()));
+        target
+            .history
+            .push(msg(Role::User, "Target project precious thread"));
+        let target_tid = target.ws.active_thread_id().to_owned();
+        let _ = target
+            .ws
+            .save_current_project(dir.path(), &target.conv, &target.history)?;
+
+        // Another project migrates onto `target_key` (e.g. Save As over a legacy path):
+        // must keep active conversation AND preserve target's existing saved thread!
+        let mut src = Harness::new();
+        src.history.push(msg(Role::User, "Source unsaved chat"));
+        let src_hist = src.history.clone();
+        assert!(src.ws.migrate_project_key(
+            target_key.to_owned(),
+            &src.conv,
+            &src.history,
+            Some(dir.path()),
+        ));
+        assert_eq!(src.history, src_hist);
+        assert!(src.switch_to(&target_tid));
+        assert_eq!(src.history.len(), 1);
+        assert_eq!(text_of(&src.history[0]), "Target project precious thread");
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_opened_for_run_new_unsaved_project_isolates_from_outgoing_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let id_a = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let path_a = dir.path().join("project-a.sparksmith");
+
+        let mut h = Harness::new();
+        h.ws.switch_project_for(
+            Some(id_a),
+            Some(&path_a),
+            ActiveThreadSlot {
+                conversation: &mut h.conv,
+                history: &mut h.history,
+                notes: &mut h.notes,
+                runs: &mut h.runs,
+                expanded: &mut h.expanded,
+                expanded_groups: &mut h.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        h.history.push(msg(Role::User, "Project A only note"));
+        let a_snapshot = h.history.clone();
+        let _ = h.ws.save_current_project(dir.path(), &h.conv, &h.history)?;
+
+        // Assistant creates a new unsaved project (`for_run` with `project_id = None, path = None`).
+        assert!(h.ws.assistant_opened_project_for(
+            None,
+            None,
+            &h.conv,
+            &h.history,
+            Some(dir.path()),
+        ));
+        assert!(
+            h.ws.is_untitled(),
+            "new unsaved project opened by assistant must move to a fresh untitled key"
+        );
+        assert_ne!(h.ws.project_key(), format!("id:{id_a}"));
+
+        // Further messages in the new project must NOT overwrite Project A's persisted file.
+        h.history
+            .push(msg(Role::User, "New unsaved project follow-up"));
+        assert!(
+            h.ws.save_current_project(dir.path(), &h.conv, &h.history)
+                .is_err()
+        );
+
+        let mut cold_a = Harness::new();
+        cold_a.ws.switch_project_for(
+            Some(id_a),
+            Some(&path_a),
+            ActiveThreadSlot {
+                conversation: &mut cold_a.conv,
+                history: &mut cold_a.history,
+                notes: &mut cold_a.notes,
+                runs: &mut cold_a.runs,
+                expanded: &mut cold_a.expanded,
+                expanded_groups: &mut cold_a.expanded_groups,
+            },
+            Some(dir.path()),
+        );
+        assert_eq!(cold_a.history, a_snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn save_persisted_project_enforces_max_persist_bytes_and_round_trips_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let project_key = "id:ffffffff-ffff-4fff-8fff-ffffffffffff".to_owned();
+
+        // Construct a > 8 MiB payload with an inline base64 image + huge tool output + parked thread.
+        let huge_image = sparksmith_assist::model::Image {
+            media_type: "image/png".into(),
+            data: "A".repeat(9 * 1024 * 1024),
+        };
+        let huge_tool_output = "Z".repeat(512 * 1024);
+        let payload = PersistedProjectThreads {
+            format: PERSIST_FORMAT,
+            project_key: project_key.clone(),
+            active_thread_id: "t-2".into(),
+            threads: vec![
+                PersistedThread {
+                    id: "t-1".into(),
+                    title: "Old Thread".into(),
+                    updated_order: 1,
+                    harness_run_id: "run-1".into(),
+                    harness_turn: 1,
+                    history: vec![Message {
+                        role: Role::User,
+                        content: vec![
+                            Part::text("Old board screenshot"),
+                            Part::Image { image: huge_image },
+                        ],
+                    }],
+                    transcript: vec![PersistedTranscriptItem::You {
+                        text: "Old board screenshot".into(),
+                        context: "PCB".into(),
+                    }],
+                },
+                PersistedThread {
+                    id: "t-2".into(),
+                    title: "Active Thread".into(),
+                    updated_order: 2,
+                    harness_run_id: "run-2".into(),
+                    harness_turn: 2,
+                    history: vec![Message {
+                        role: Role::Assistant,
+                        content: vec![Part::ToolResult {
+                            call_id: "c-1".into(),
+                            text: huge_tool_output,
+                            error: false,
+                            images: Vec::new(),
+                        }],
+                    }],
+                    transcript: vec![PersistedTranscriptItem::Reply {
+                        text: "Checked DRC.".into(),
+                    }],
+                },
+            ],
+        };
+
+        let saved_path = save_persisted_project(dir.path(), &payload)?;
+        let saved_len = std::fs::metadata(&saved_path)?.len();
+        assert!(
+            saved_len <= MAX_PERSIST_BYTES,
+            "saved file ({saved_len} bytes) must never exceed MAX_PERSIST_BYTES ({MAX_PERSIST_BYTES})"
+        );
+        assert!(
+            !saved_path.with_extension("json.tmp").exists(),
+            "atomic write must not leave .json.tmp behind"
+        );
+        match load_persisted_project_status(dir.path(), &project_key) {
+            LoadPersisted::Loaded(loaded) => {
+                assert_eq!(loaded.project_key, project_key);
+                assert!(!loaded.threads.is_empty());
+            }
+            LoadPersisted::NotFound => return Err("expected saved file to be found".into()),
+            LoadPersisted::Unreadable { reason, .. } => {
+                return Err(format!("saved file must always reload cleanly: {reason}").into());
+            }
+        }
+
+        // Tighter bound forces tool-output trimming + oldest thread pruning and still reloads cleanly.
+        let tight_key = "id:12345678-1234-4123-8123-1234567890ab".to_owned();
+        let mut tight_payload = payload;
+        tight_payload.project_key = tight_key.clone();
+        let tight_path = save_persisted_project_bounded(dir.path(), &tight_payload, 2048)?;
+        let tight_len = std::fs::metadata(&tight_path)?.len();
+        assert!(tight_len <= 2048, "expected <= 2048 bytes, got {tight_len}");
+        assert!(matches!(
+            load_persisted_project_status(dir.path(), &tight_key),
+            LoadPersisted::Loaded(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_oversize_and_incompatible_files_are_backed_up_and_never_silently_overwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store_dir = dir.path().join("assistant-threads");
+        std::fs::create_dir_all(&store_dir)?;
+
+        // 1. Corrupt JSON file: must be moved to `.corrupt-<ts>.bak` with warning,
+        //    and subsequent saves must not destroy the backup.
+        let corrupt_key = "id:11111111-2222-4333-8444-555555555555";
+        let corrupt_path = project_threads_path(dir.path(), corrupt_key);
+        let corrupt_bytes = b"{not valid json!!!";
+        std::fs::write(&corrupt_path, corrupt_bytes)?;
+
+        let mut h = Harness::new();
+        h.switch_project(corrupt_key, Some(dir.path()));
+        let warn = h.ws.persistence_warning().unwrap_or_default().to_owned();
+        assert!(
+            warn.contains("invalid JSON") && warn.contains(".corrupt-"),
+            "expected corrupt load warning with backup name, got: {warn}"
+        );
+        let stem = corrupt_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let mut backups: Vec<PathBuf> = std::fs::read_dir(&store_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(".bak"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one .corrupt-*.bak file");
+        let backup_path = backups.remove(0);
+        assert_eq!(std::fs::read(&backup_path)?, corrupt_bytes);
+
+        // Saving a fresh chat writes a clean file while leaving the backup intact.
+        h.history.push(msg(Role::User, "Fresh chat after recovery"));
+        let _ = h.ws.save_current_project(dir.path(), &h.conv, &h.history)?;
+        assert_eq!(std::fs::read(&backup_path)?, corrupt_bytes);
+
+        // 2. Incompatible format version (e.g. future format v99): must be backed up, NOT treated as NotFound.
+        let future_key = "id:66666666-7777-4888-8999-000000000000";
+        let future_path = project_threads_path(dir.path(), future_key);
+        let future_bytes = br#"{"format":99,"project_key":"id:66666666-7777-4888-8999-000000000000","threads":[]}"#;
+        std::fs::write(&future_path, future_bytes)?;
+        h.switch_project(future_key, Some(dir.path()));
+        let future_warn = h.ws.persistence_warning().unwrap_or_default().to_owned();
+        assert!(
+            future_warn.contains("v99") && future_warn.contains(".corrupt-"),
+            "expected incompatible format warning, got: {future_warn}"
+        );
+        let future_stem = future_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let future_bak_exists = std::fs::read_dir(&store_dir)?
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&format!("{future_stem}.corrupt-")) && n.ends_with(".bak"))
+            });
+        assert!(
+            future_bak_exists,
+            "incompatible format file must be backed up rather than silently dropped"
+        );
+
+        // 3. Oversize file (> MAX_PERSIST_BYTES): must be backed up with warning.
+        let oversize_key = "id:99999999-8888-4777-8666-555555555555";
+        let oversize_path = project_threads_path(dir.path(), oversize_key);
+        let oversize_file = std::fs::File::create(&oversize_path)?;
+        oversize_file.set_len(MAX_PERSIST_BYTES + 1024)?;
+        drop(oversize_file);
+        h.switch_project(oversize_key, Some(dir.path()));
+        let oversize_warn = h.ws.persistence_warning().unwrap_or_default().to_owned();
+        assert!(
+            oversize_warn.contains("exceeded") && oversize_warn.contains(".corrupt-"),
+            "expected oversize warning with backup, got: {oversize_warn}"
+        );
+        Ok(())
     }
 }

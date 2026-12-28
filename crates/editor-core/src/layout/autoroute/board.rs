@@ -386,6 +386,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             .iter()
             .filter(|v| {
                 !v.locked
+                    && in_scope(v.net)
                     && !own_plane_layers(&work, v.net)
                         .iter()
                         .any(|l| matches!(l, CopperLayer::Inner(_)))
@@ -1334,19 +1335,21 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             let spatial_drc =
                 stage4_spatial_drc.get_or_insert_with(|| SpatialDirtyBoxDrc::build(&work));
             spatial_drc.sync_from_project(&work);
-            let open_before = count_total_open(&work, &scope);
+            let open_before_scoped = count_total_open(&work, &scope);
+            let open_before_by_net = open_counts_by_net(&work);
+            let open_before_all: usize = open_before_by_net.values().sum();
             let findings_before_round = copper_finding_keys(&work);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::RipupReroute,
-                routed_nets: total_nets_count.saturating_sub(open_before),
+                routed_nets: total_nets_count.saturating_sub(open_before_scoped),
                 total_nets: total_nets_count,
-                open_connections: open_before,
+                open_connections: open_before_scoped,
                 pass: round + 1,
             });
             check_cancel(
-                total_nets_count.saturating_sub(open_before),
+                total_nets_count.saturating_sub(open_before_scoped),
                 total_nets_count,
-                open_before,
+                open_before_scoped,
                 round + 1,
             )?;
             ripup_rounds = round + 1;
@@ -1356,7 +1359,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             // 4a. Recover any open differential pairs by ripping up conflicting
             //     unlocked NON-PAIR nets around their endpoints/corridor.
             for pair_id in open_pairs_now {
-                check_cancel(0, total_nets_count, open_before, round + 1)?;
+                check_cancel(0, total_nets_count, open_before_scoped, round + 1)?;
                 let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
                     continue;
                 };
@@ -1386,6 +1389,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     ec,
                     None,
                     &cut_slice,
+                    scope.as_ref(),
                     &pair_nets,
                     &bp_commit.protected.nets,
                     &effective_net_stages,
@@ -1479,9 +1483,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     spatial_drc.sync_from_project(&work);
                     continue;
                 }
-                if let Some((open_after, _)) =
-                    stage4_trial_non_regressing(open_before, &findings_before_round, &work, &scope)
-                    && open_after < open_before
+                if let Some((open_after, _)) = stage4_trial_non_regressing(
+                    &open_before_by_net,
+                    &findings_before_round,
+                    &work,
+                    &scope,
+                ) && open_after < open_before_all
                 {
                     blockers.remove(&dp.positive);
                     blockers.remove(&dp.negative);
@@ -1518,7 +1525,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             }
 
             for (net, pa, pb) in rotated_open {
-                check_cancel(0, total_nets_count, open_before, round + 1)?;
+                check_cancel(0, total_nets_count, open_before_scoped, round + 1)?;
                 let blocker_obj = failed_tasks
                     .iter()
                     .find(|t| t.net == net)
@@ -1544,6 +1551,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     pb.position,
                     blocker_obj,
                     &cut_slice,
+                    scope.as_ref(),
                     &pair_nets,
                     &bp_commit.protected.nets,
                     &effective_net_stages,
@@ -1566,6 +1574,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         pb.position,
                         blocker_obj,
                         &cut_slice,
+                        scope.as_ref(),
                         &pair_nets,
                         &bp_commit.protected.nets,
                         &effective_net_stages,
@@ -1590,6 +1599,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         target_tier,
                         pa.position,
                         pb.position,
+                        scope.as_ref(),
                         &pair_nets,
                         &bp_commit.protected.nets,
                         &effective_net_stages,
@@ -1727,7 +1737,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     }
 
                     let Some((open_after, _)) = stage4_trial_non_regressing(
-                        open_before,
+                        &open_before_by_net,
                         &findings_before_round,
                         &work,
                         &scope,
@@ -1736,7 +1746,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         spatial_drc.sync_from_project(&work);
                         continue;
                     };
-                    if open_after < open_before {
+                    if open_after < open_before_all {
                         blockers.remove(&net);
                         failed_tasks.retain(|t| t.net != net);
                         for (vn, reason, cuts) in new_blockers {
@@ -1747,7 +1757,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         sideways_used = 0;
                         victim_budget = 2;
                         break;
-                    } else if open_after == open_before
+                    } else if open_after == open_before_all
                         && sideways_used < MAX_SIDEWAYS_MOVES
                         && best_sideways.is_none()
                     {
@@ -1812,6 +1822,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         let open_after_stage4 = remaining_open_connections(&work, &scope, &pair_nets);
         repair_summary = if !open_after_stage4.is_empty() {
             let open_before_repair = count_total_open(&work, &scope);
+            let open_before_repair_by_net = open_counts_by_net(&work);
             let findings_before_repair = copper_finding_keys(&work);
             hooks.emit(AutorouteProgress {
                 stage: AutorouteStage::WindowRepair,
@@ -1822,14 +1833,22 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             });
             check_cancel(0, total_nets_count, open_before_repair, ripup_rounds + 1)?;
             // Always rebuild a fresh RouteSpace before Stage 4b window repair!
-            // Protect Stages 1, 2, 3 and exact blueprints so Stage 4 window repair
-            // strictly obeys the monotonic `victim_stage >= target_stage` invariant
-            // (on 2-layer boards, non-poured power rails may be shifted locally
-            // when blocking a fine-pitch escape, still gated on non-regression).
+            // Protect Stages 1, 2, 3, out-of-scope nets, and exact blueprints so
+            // Stage 4 window repair strictly obeys both scope and the monotonic
+            // `victim_stage >= target_stage` invariant (on 2-layer boards,
+            // non-poured power rails may be shifted locally when blocking a
+            // fine-pitch escape, still gated on non-regression).
             space = RouteSpace::of(&work);
             let mut protected_repair_nets = pair_nets.clone();
             protected_repair_nets.extend(bp_commit.protected.nets.iter().copied());
             protected_repair_nets.extend(plane_net_set.iter().copied());
+            if let Some(sc) = &scope {
+                for n in &work.nets {
+                    if !sc.contains(&n.id) {
+                        protected_repair_nets.insert(n.id);
+                    }
+                }
+            }
             for (&nid, &st) in &effective_net_stages {
                 if st < RoutingStage::Slow
                     && !(is_two_layer && st == RoutingStage::Power && !plane_net_set.contains(&nid))
@@ -1850,7 +1869,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 hooks.cancel,
             );
             if stage4_trial_non_regressing(
-                open_before_repair,
+                &open_before_repair_by_net,
                 &findings_before_repair,
                 &repair_trial,
                 &scope,
@@ -1952,6 +1971,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                             b,
                             None,
                             &[],
+                            scope.as_ref(),
                             &pair_nets,
                             &bp_commit.protected.nets,
                             &effective_net_stages,
@@ -1972,12 +1992,13 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     .get(&v)
                     .copied()
                     .unwrap_or(RoutingStage::Slow);
-                v_stage >= target_stage
+                in_scope(v)
+                    && v_stage >= target_stage
                     && own_plane_layers(&work, v).is_empty()
                     && pad_counts.get(&v).copied().unwrap_or(0) <= MAX_VICTIM_PADS
             });
             victims.truncate(MAX_IMPROVEMENT_VICTIMS);
-            let open_now = count_total_open(&work, &scope);
+            let open_now_by_net = open_counts_by_net(&work);
             let is_hop = matches!(cand.kind, ImprovementKind::Hop { .. });
             let wrp_before_4d = if is_hop {
                 Some(audit_return_paths(&work, &signal_classes).weighted_return_path_penalty)
@@ -2103,12 +2124,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         &bp_plan.barriers,
                     );
                 }
-                let Some((open_after, trial_findings)) =
-                    stage4_trial_non_regressing(open_now, &findings_now, &trial, &scope)
+                let Some((_, trial_findings)) =
+                    stage4_trial_non_regressing(&open_now_by_net, &findings_now, &trial, &scope)
                 else {
                     continue;
                 };
-                if open_after > open_now || !ripup_improvement_kept(&work, &trial, &cand, used) {
+                if !ripup_improvement_kept(&work, &trial, &cand, used) {
                     continue;
                 }
                 if let Some(wrp0) = wrp_before_4d {
@@ -2192,7 +2213,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 }
                 let len_before = net_track_len(&work, net);
                 let max_len = (len_before * 1.35).min(len_before + 12.0);
-                let open_now = count_total_open(&work, &scope);
+                let open_now_by_net = open_counts_by_net(&work);
                 let wrp_before =
                     audit_return_paths(&work, &signal_classes).weighted_return_path_penalty;
                 let class = layout::net_class(&work, net);
@@ -2285,14 +2306,11 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     if len_after > max_len {
                         continue;
                     }
-                    let Some((open_after, trial_findings)) =
-                        stage4_trial_non_regressing(open_now, &findings_now, &trial, &scope)
+                    let Some((_, trial_findings)) =
+                        stage4_trial_non_regressing(&open_now_by_net, &findings_now, &trial, &scope)
                     else {
                         continue;
                     };
-                    if open_after > open_now {
-                        continue;
-                    }
                     let wrp1 =
                         audit_return_paths(&trial, &signal_classes).weighted_return_path_penalty;
                     if wrp1 > wrp_before + 0.01 {
@@ -2461,12 +2479,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 else {
                     continue;
                 };
-                let real_open_in_scope = |p: &Project| -> usize {
-                    CopperGraph::of(p)
-                        .airwires()
-                        .into_iter()
-                        .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
-                        .count()
+                let real_open_by_net = |p: &Project| -> BTreeMap<Id, usize> {
+                    let mut counts: BTreeMap<Id, usize> = BTreeMap::new();
+                    for (a, _) in CopperGraph::of(p).airwires() {
+                        *counts.entry(a.net).or_default() += 1;
+                    }
+                    counts
                 };
                 let mut failed_rem: BTreeSet<(usize, usize)> = BTreeSet::new();
                 for _pass in 0..4 {
@@ -2556,7 +2574,8 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                             if pass_progressed {
                                 refill_stale_pours_in_place(&mut work);
                             }
-                            let real_open_before = real_open_in_scope(&work);
+                            let real_open_before_by_net = real_open_by_net(&work);
+                            let real_open_before: usize = real_open_before_by_net.values().sum();
                             let findings_before_5b = copper_finding_keys(&work);
                             for &v_budget in &[2usize, 4usize] {
                                 let victims = choose_ripup_victims(
@@ -2568,6 +2587,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                     pb.position,
                                     blocker_obj,
                                     cuts,
+                                    scope.as_ref(),
                                     &pair_nets,
                                     &bp_commit.protected.nets,
                                     &effective_net_stages,
@@ -2637,7 +2657,17 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                                 let no_new_drc = !trial_findings
                                     .keys()
                                     .any(|k| !findings_before_5b.contains_key(k));
-                                if no_new_drc && real_open_in_scope(&trial) < real_open_before {
+                                let trial_open_by_net = real_open_by_net(&trial);
+                                let trial_open_total: usize = trial_open_by_net.values().sum();
+                                let no_oos_regression = !out_of_scope_open_regressed(
+                                    &real_open_before_by_net,
+                                    &trial_open_by_net,
+                                    &scope,
+                                );
+                                if no_new_drc
+                                    && no_oos_regression
+                                    && trial_open_total < real_open_before
+                                {
                                     work = trial;
                                     stitched_any = true;
                                     pass_progressed = true;
@@ -2707,23 +2737,29 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 }
             }
             if !dead_tracks.is_empty() || !dead_vias.is_empty() {
-                let open_before_5d = CopperGraph::of(&work)
-                    .airwires()
-                    .into_iter()
-                    .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
-                    .count();
+                let mut open_before_5d_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+                for (a, _) in CopperGraph::of(&work).airwires() {
+                    *open_before_5d_by_net.entry(a.net).or_default() += 1;
+                }
+                let open_before_5d: usize = open_before_5d_by_net.values().sum();
                 let mut trial = work.clone();
                 trial.tracks.retain(|t| !dead_tracks.contains(&t.id));
                 trial.vias.retain(|v| !dead_vias.contains(&v.id));
                 if do_refill {
                     refill_stale_pours_in_place(&mut trial);
                 }
-                let open_after_5d = CopperGraph::of(&trial)
-                    .airwires()
-                    .into_iter()
-                    .filter(|(a, _)| scope.as_ref().is_none_or(|s| s.contains(&a.net)))
-                    .count();
-                if open_after_5d <= open_before_5d {
+                let mut open_after_5d_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+                for (a, _) in CopperGraph::of(&trial).airwires() {
+                    *open_after_5d_by_net.entry(a.net).or_default() += 1;
+                }
+                let open_after_5d: usize = open_after_5d_by_net.values().sum();
+                if open_after_5d <= open_before_5d
+                    && !out_of_scope_open_regressed(
+                        &open_before_5d_by_net,
+                        &open_after_5d_by_net,
+                        &scope,
+                    )
+                {
                     work = trial;
                 }
             }
@@ -2914,10 +2950,11 @@ fn repair_open_nets_via_pin_swap(
 
     let pricing = PortalPricing::default();
     for open_net in open_nets {
-        let open_before = count_total_open(work, scope);
-        if open_before == 0 {
+        if count_total_open(work, scope) == 0 {
             break;
         }
+        let open_before_by_net = open_counts_by_net(work);
+        let open_before_all: usize = open_before_by_net.values().sum();
         let anchor_drc = super::connect::drc_defect_counts(work);
         let Some(net_ref) = work.net(open_net) else {
             continue;
@@ -3003,7 +3040,10 @@ fn repair_open_nets_via_pin_swap(
                         );
                     }
                 }
-                if count_total_open(&trial, scope) < open_before
+                let trial_by_net = open_counts_by_net(&trial);
+                let trial_all: usize = trial_by_net.values().sum();
+                if trial_all < open_before_all
+                    && !out_of_scope_open_regressed(&open_before_by_net, &trial_by_net, scope)
                     && !super::connect::adds_drc_defect(&anchor_drc, &trial)
                 {
                     let summary = pin_swap::build_swap_summary(
@@ -4272,10 +4312,47 @@ fn count_total_open(project: &Project, scope: &Option<BTreeSet<Id>>) -> usize {
     total
 }
 
+/// Per-net open connection counts across the entire board (matching
+/// [`count_total_open`] with `scope = &None`).
+fn open_counts_by_net(project: &Project) -> BTreeMap<Id, usize> {
+    let graph = CopperGraph::of(project);
+    let mut counts: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut plane_checked = BTreeSet::new();
+    for (pa, _) in graph.airwires() {
+        let net = pa.net;
+        if !own_plane_layers(project, net).is_empty() {
+            if plane_checked.insert(net) {
+                let groups = graph.pad_groups(project, net).saturating_sub(1);
+                if groups > 0 {
+                    counts.insert(net, groups);
+                }
+            }
+        } else {
+            *counts.entry(net).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// Returns `true` when `scope` is active and any out-of-scope net gained open
+/// connections between `before` and `after`.
+fn out_of_scope_open_regressed(
+    before: &BTreeMap<Id, usize>,
+    after: &BTreeMap<Id, usize>,
+    scope: &Option<BTreeSet<Id>>,
+) -> bool {
+    let Some(sc) = scope else {
+        return false;
+    };
+    after
+        .iter()
+        .any(|(&net, &after_cnt)| !sc.contains(&net) && after_cnt > before.get(&net).copied().unwrap_or(0))
+}
+
 /// Choose unlocked foreign nets blocking `pa -> pb` for selective rip-up,
-/// strictly enforcing the **hard monotonic rip-up invariant**
-/// (`victim_stage >= target_stage`: a later stage NEVER rips an earlier stage!),
-/// then preferring higher-tier (global) victims and L3a victim rank.
+/// strictly enforcing both net scope (`scope`) and the **hard monotonic rip-up
+/// invariant** (`victim_stage >= target_stage`: a later stage NEVER rips an
+/// earlier stage!), then preferring higher-tier (global) victims and L3a victim rank.
 #[allow(clippy::too_many_arguments)]
 fn choose_ripup_victims(
     project: &Project,
@@ -4286,6 +4363,7 @@ fn choose_ripup_victims(
     b: Point,
     blocker: Option<ObjectRef>,
     cuts: &[CutReport],
+    scope: Option<&BTreeSet<Id>>,
     pair_nets: &BTreeSet<Id>,
     protected_blueprint_nets: &BTreeSet<Id>,
     net_stages: &BTreeMap<Id, RoutingStage>,
@@ -4302,6 +4380,7 @@ fn choose_ripup_victims(
         b,
         blocker,
         cuts,
+        scope,
         pair_nets,
         protected_blueprint_nets,
         net_stages,
@@ -4322,6 +4401,7 @@ fn choose_ripup_victims_inner(
     b: Point,
     blocker: Option<ObjectRef>,
     cuts: &[CutReport],
+    scope: Option<&BTreeSet<Id>>,
     pair_nets: &BTreeSet<Id>,
     protected_blueprint_nets: &BTreeSet<Id>,
     net_stages: &BTreeMap<Id, RoutingStage>,
@@ -4332,6 +4412,7 @@ fn choose_ripup_victims_inner(
 ) -> Vec<Id> {
     let victim_eligible = |candidate: Id| -> bool {
         if candidate == net
+            || scope.is_some_and(|s| !s.contains(&candidate))
             || pair_nets.contains(&candidate)
             || protected_blueprint_nets.contains(&candidate)
             || !own_plane_layers(project, candidate).is_empty()
@@ -4512,6 +4593,7 @@ fn choose_endpoint_seal_victims(
     target_tier: RoutingTier,
     a: Point,
     b: Point,
+    scope: Option<&BTreeSet<Id>>,
     pair_nets: &BTreeSet<Id>,
     protected_blueprint_nets: &BTreeSet<Id>,
     net_stages: &BTreeMap<Id, RoutingStage>,
@@ -4522,6 +4604,7 @@ fn choose_endpoint_seal_victims(
 ) -> Vec<Id> {
     let victim_eligible = |candidate: Id| -> bool {
         if candidate == net
+            || scope.is_some_and(|s| !s.contains(&candidate))
             || pair_nets.contains(&candidate)
             || protected_blueprint_nets.contains(&candidate)
             || !own_plane_layers(project, candidate).is_empty()
@@ -4746,17 +4829,24 @@ fn fine_pitch_local_companion_nets(
     out.into_iter().map(|(_, net)| net).collect()
 }
 
-/// Hard non-regression guard for every Stage 4 / 4d trial commit:
-/// rejects any trial whose open-connection count exceeds `open_before` OR
-/// that introduces any copper DRC finding absent from `findings_before`.
+/// Hard non-regression guard for every Stage 4 / 4d / 4e trial commit:
+/// always measures whole-board open connections (`&None`) and rejects any trial
+/// whose whole-board open count exceeds `open_before_by_net`'s total, that
+/// causes any out-of-scope net to gain an open connection, OR that introduces
+/// any copper DRC finding absent from `findings_before`.
 fn stage4_trial_non_regressing(
-    open_before: usize,
+    open_before_by_net: &BTreeMap<Id, usize>,
     findings_before: &BTreeMap<String, String>,
     trial: &Project,
     scope: &Option<BTreeSet<Id>>,
 ) -> Option<(usize, BTreeMap<String, String>)> {
-    let open_after = count_total_open(trial, scope);
-    if open_after > open_before {
+    let open_before_total: usize = open_before_by_net.values().sum();
+    let open_after_by_net = open_counts_by_net(trial);
+    let open_after_total: usize = open_after_by_net.values().sum();
+    if open_after_total > open_before_total {
+        return None;
+    }
+    if out_of_scope_open_regressed(open_before_by_net, &open_after_by_net, scope) {
         return None;
     }
     let trial_findings = copper_finding_keys(trial);
@@ -4766,7 +4856,7 @@ fn stage4_trial_non_regressing(
     {
         return None;
     }
-    Some((open_after, trial_findings))
+    Some((open_after_total, trial_findings))
 }
 
 /// Real copper/DRC error-level findings on `project` (for findings diff & clean pass).
@@ -5063,7 +5153,9 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Engine;
+    use crate::layout::LayoutCommand;
+    use crate::layout::fill::{FillCommand, RefillTarget};
+    use crate::{Engine, Operation};
     use crate::units::{Angle, Nm, PointNm};
 
     fn pt_nm(p: Point) -> PointNm {
@@ -5234,6 +5326,7 @@ mod tests {
             [12.0, 15.0],
             Some(ObjectRef::Track { id: 5002 }), // explicit blocker on Stage 3 Critical net 2
             &[],
+            None,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &stages,
@@ -5257,6 +5350,7 @@ mod tests {
             [12.0, 15.0],
             Some(ObjectRef::Track { id: 5001 }), // explicit blocker on Stage 1 Power net 1
             &[],
+            None,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &stages,
@@ -5992,7 +6086,8 @@ mod tests {
             crate::layout::LayoutCommand::ApplyRoute { edits: plan.edits },
         )?;
         let scope = None;
-        let open_before = count_total_open(&base, &scope);
+        let open_before_by_net = open_counts_by_net(&base);
+        let open_before: usize = open_before_by_net.values().sum();
         assert_eq!(
             open_before, 0,
             "routed demo board should start with 0 opens"
@@ -6008,8 +6103,13 @@ mod tests {
             "demo project tracks removal should open connections"
         );
         assert!(
-            stage4_trial_non_regressing(open_before, &findings_before, &regressed_open, &scope)
-                .is_none(),
+            stage4_trial_non_regressing(
+                &open_before_by_net,
+                &findings_before,
+                &regressed_open,
+                &scope,
+            )
+            .is_none(),
             "trial that increases open_connections must never be committed"
         );
 
@@ -6028,14 +6128,20 @@ mod tests {
             locked: false,
         });
         assert!(
-            stage4_trial_non_regressing(open_before, &findings_before, &regressed_drc, &scope)
-                .is_none(),
+            stage4_trial_non_regressing(
+                &open_before_by_net,
+                &findings_before,
+                &regressed_drc,
+                &scope,
+            )
+            .is_none(),
             "trial that introduces a new copper DRC error must never be committed"
         );
 
         // 3. Equal-or-better open count with zero new DRC errors IS accepted.
         assert!(
-            stage4_trial_non_regressing(open_before, &findings_before, &base, &scope).is_some(),
+            stage4_trial_non_regressing(&open_before_by_net, &findings_before, &base, &scope)
+                .is_some(),
             "non-regressing DRC-clean trial should be accepted"
         );
         Ok(())
@@ -6182,6 +6288,7 @@ mod tests {
             [15.0, 11.5],
             Some(ObjectRef::Track { id: 99101 }),
             &[],
+            None,
             &pair_nets,
             &protected,
             &stages,
@@ -6202,6 +6309,7 @@ mod tests {
             [15.0, 11.5],
             Some(ObjectRef::Track { id: 99101 }),
             &[],
+            None,
             &pair_nets,
             &protected,
             &stages,
@@ -6560,6 +6668,7 @@ mod tests {
             [25.0, 10.0],
             None,
             &[],
+            None,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &stages,
@@ -6582,6 +6691,7 @@ mod tests {
             RoutingTier::GlobalSignal,
             [5.0, 10.0],
             [25.0, 10.0],
+            None,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &stages,
@@ -6694,6 +6804,530 @@ mod tests {
             &AutorouteHooks::default(),
         )?;
         assert_eq!(with_strat_opt_in.report.open_connections, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn autoroute_plan_into_operations_preserves_pin_swaps_and_order() {
+        use crate::ids::TerminalId;
+        use crate::layout::RouteRequest;
+        use crate::layout::pin_swap::PinSwapScope;
+
+        let report = AutorouteReport {
+            clean_pass: true,
+            profile: "default".into(),
+            nets_total: 1,
+            nets_routed: 1,
+            nets_open: 0,
+            open_connections: 0,
+            tracks_added: 1,
+            vias_added: 0,
+            total_tracks: 1,
+            total_vias: 0,
+            total_length_mm: 5.0,
+            negotiation_rounds: 0,
+            ripup_rounds: 0,
+            nets: Vec::new(),
+            cuts: Vec::new(),
+            findings_new: Vec::new(),
+            findings_resolved: 0,
+            summary_lines: Vec::new(),
+            diagnostics: None,
+            prior_backend: None,
+            prior_infer_ms: None,
+            prior_nets: None,
+            stage_grades: Vec::new(),
+            pin_swaps_applied: Vec::new(),
+        };
+        let swap = PinSwapRequest {
+            instance: 10,
+            scope: PinSwapScope::FunctionCompatible,
+            swaps: vec![PinSwapPair {
+                terminal_a: TerminalId(1),
+                terminal_b: TerminalId(2),
+            }],
+            allow_strapping: false,
+        };
+        let plan = AutoroutePlan {
+            pin_swaps: vec![swap.clone()],
+            removed_vias: Objects {
+                vias: vec![20],
+                ..Default::default()
+            },
+            edits: RouteEditSet {
+                add: vec![RouteRequest {
+                    net: 1,
+                    start: [0.0, 0.0],
+                    end: [5.0, 0.0],
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                }],
+                ..Default::default()
+            },
+            refill_pours: true,
+            report: report.clone(),
+        };
+
+        let (ops_with_refill, got_report) = plan.clone().into_operations_with_report(true);
+        assert_eq!(got_report, report);
+        assert_eq!(ops_with_refill.len(), 4);
+        assert!(matches!(
+            &ops_with_refill[0],
+            Operation::Layout(LayoutCommand::PinSwap { request }) if request == &swap
+        ));
+        assert!(matches!(
+            &ops_with_refill[1],
+            Operation::Layout(LayoutCommand::DeleteObjects { objects }) if objects.vias == vec![20]
+        ));
+        assert!(matches!(
+            &ops_with_refill[2],
+            Operation::Layout(LayoutCommand::ApplyRoute { edits }) if edits.add.len() == 1
+        ));
+        assert!(matches!(
+            &ops_with_refill[3],
+            Operation::Fill(FillCommand::Refill {
+                target: RefillTarget::Stale
+            })
+        ));
+
+        let ops_no_refill = plan.into_operations(false);
+        assert_eq!(ops_no_refill.len(), 3);
+        assert!(matches!(
+            &ops_no_refill[0],
+            Operation::Layout(LayoutCommand::PinSwap { .. })
+        ));
+        assert!(matches!(
+            &ops_no_refill[1],
+            Operation::Layout(LayoutCommand::DeleteObjects { .. })
+        ));
+        assert!(matches!(
+            &ops_no_refill[2],
+            Operation::Layout(LayoutCommand::ApplyRoute { .. })
+        ));
+
+        let empty_plan = AutoroutePlan {
+            pin_swaps: Vec::new(),
+            removed_vias: Objects::default(),
+            edits: RouteEditSet::default(),
+            refill_pours: false,
+            report,
+        };
+        assert!(empty_plan.into_operations(false).is_empty());
+    }
+
+    #[test]
+    fn scoped_ripup_guards_exclude_out_of_scope_victims_and_reject_oos_open_regression()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ids::{ComponentRef, Endpoint, Revision, TerminalId, UnitId};
+        use crate::instances::NewInstance;
+        use crate::model::Layer;
+        use crate::schematic::SchematicCommand;
+        use crate::{InstanceCommand, Outcome};
+
+        let mut engine = Engine::demo()?;
+        let template = engine
+            .project()
+            .instances
+            .first()
+            .cloned()
+            .ok_or("demo board missing instance")?;
+        let comp_ref = ComponentRef::new(template.component.id, Revision::FIRST);
+        let mut extra = Vec::new();
+        for (idx, pos) in [[-12.0, 15.0], [12.0, 15.0]].into_iter().enumerate() {
+            let rev = engine.revision();
+            let out = engine.apply(
+                rev,
+                Operation::Instance(InstanceCommand::Place(NewInstance {
+                    sheet: None,
+                    component: comp_ref,
+                    designator: Some(format!("R{}", idx + 3)),
+                    properties: Vec::new(),
+                    representation: Some(template.representation),
+                    unit: Some(UnitId(1)),
+                    position: Some(pt_nm(pos)),
+                    physical: template.physical,
+                })),
+            )?;
+            if let Outcome::InstancePlaced { instance, .. } = out {
+                extra.push(instance);
+            }
+        }
+        let [r3, r4] = extra[..] else {
+            return Err("expected 2 extra instances".into());
+        };
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Schematic(SchematicCommand::Connect {
+                from: Endpoint {
+                    instance: r3,
+                    terminal: TerminalId(2),
+                }
+                .into(),
+                to: Endpoint {
+                    instance: r4,
+                    terminal: TerminalId(1),
+                }
+                .into(),
+            }),
+        )?;
+        for (inst, pos) in [(r3, [12.0, 3.5]), (r4, [12.0, 12.5])] {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::Place {
+                    instance: inst,
+                    position: pos,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }),
+            )?;
+        }
+
+        let r1 = engine.project().instances[0].id;
+        let out_of_scope_net = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2 && n.terminals.iter().any(|e| e.instance == r1))
+            .map(|n| n.id)
+            .ok_or("missing R1-R2 net")?;
+        let in_scope_net = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2 && n.terminals.iter().any(|e| e.instance == r3))
+            .map(|n| n.id)
+            .ok_or("missing R3-R4 net")?;
+
+        // 1. Victim pickers must NEVER select an out-of-scope net even when it
+        //    is named as the explicit blocker and lies adjacent to the endpoints.
+        let mut probe = engine.project().clone();
+        probe.tracks.clear();
+        probe.vias.clear();
+        let in_scope_peer: Id = 99_701;
+        probe.tracks.push(crate::model::Track {
+            id: 99_710,
+            net: out_of_scope_net,
+            start: pt_nm([8.0, 8.0]),
+            end: pt_nm([16.0, 8.0]),
+            width_nm: nm_mm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        probe.tracks.push(crate::model::Track {
+            id: 99_711,
+            net: out_of_scope_net,
+            start: pt_nm([11.5, 4.0]),
+            end: pt_nm([12.5, 4.0]),
+            width_nm: nm_mm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        probe.tracks.push(crate::model::Track {
+            id: 99_712,
+            net: in_scope_peer,
+            start: pt_nm([11.5, 4.3]),
+            end: pt_nm([12.5, 4.3]),
+            width_nm: nm_mm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        let scope_set = BTreeSet::from([in_scope_net, in_scope_peer]);
+        let stages = BTreeMap::from([
+            (out_of_scope_net, RoutingStage::Slow),
+            (in_scope_net, RoutingStage::Slow),
+            (in_scope_peer, RoutingStage::Slow),
+        ]);
+        let victims = choose_ripup_victims(
+            &probe,
+            in_scope_net,
+            RoutingStage::Slow,
+            RoutingTier::GlobalSignal,
+            [12.0, 3.5],
+            [12.0, 12.5],
+            Some(ObjectRef::Track { id: 99_710 }),
+            &[],
+            Some(&scope_set),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &stages,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            4,
+        );
+        assert!(
+            !victims.contains(&out_of_scope_net),
+            "scoped choose_ripup_victims must exclude out-of-scope blocker: {victims:?}"
+        );
+        assert!(victims.contains(&in_scope_peer));
+
+        let seal = choose_endpoint_seal_victims(
+            &probe,
+            in_scope_net,
+            RoutingStage::Slow,
+            RoutingTier::GlobalSignal,
+            [12.0, 3.5],
+            [12.0, 12.5],
+            Some(&scope_set),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &stages,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            4,
+            None,
+        );
+        assert!(
+            !seal.contains(&out_of_scope_net),
+            "scoped choose_endpoint_seal_victims must exclude out-of-scope net: {seal:?}"
+        );
+        assert_eq!(seal, vec![in_scope_peer]);
+
+        // 2. stage4_trial_non_regressing must reject a trial that closes an
+        //    in-scope net while leaving an out-of-scope net newly open.
+        let profile = RoutingProfile::default();
+        let oos_plan = plan_autoroute(
+            engine.project(),
+            &AutorouteBrief {
+                nets: vec![out_of_scope_net],
+                rip_up_existing: true,
+                ..Default::default()
+            },
+            &profile,
+        )?;
+        let rev = engine.revision();
+        engine.apply_all_hosted(rev, oos_plan.into_operations(false), Default::default())?;
+        let base = engine.project().clone();
+        let open_before_by_net = open_counts_by_net(&base);
+        assert_eq!(
+            open_before_by_net.get(&out_of_scope_net).copied().unwrap_or(0),
+            0
+        );
+        assert_eq!(open_before_by_net.get(&in_scope_net).copied().unwrap_or(0), 1);
+        let findings_before = copper_finding_keys(&base);
+
+        // Build a trial where `in_scope_net` is routed straight across while
+        // `out_of_scope_net`'s copper was dropped (scoped open drops 1 -> 0,
+        // whole-board stays 1 -> 1, out-of-scope regresses 0 -> 1).
+        let mut regressed_oos = base.clone();
+        regressed_oos.tracks.retain(|t| t.net != out_of_scope_net);
+        regressed_oos.vias.retain(|v| v.net != out_of_scope_net);
+        let in_only_plan = plan_autoroute(
+            &regressed_oos,
+            &AutorouteBrief {
+                nets: vec![in_scope_net],
+                rip_up_existing: true,
+                ..Default::default()
+            },
+            &profile,
+        )?;
+        crate::layout::apply(
+            &mut regressed_oos,
+            LayoutCommand::ApplyRoute {
+                edits: in_only_plan.edits,
+            },
+        )?;
+        let scope = Some(BTreeSet::from([in_scope_net]));
+        assert_eq!(
+            count_total_open(&regressed_oos, &scope),
+            0,
+            "scoped open count dropped to 0"
+        );
+        assert_eq!(
+            open_counts_by_net(&regressed_oos)
+                .get(&out_of_scope_net)
+                .copied()
+                .unwrap_or(0),
+            1,
+            "out-of-scope net became open in regressed trial"
+        );
+        assert!(
+            stage4_trial_non_regressing(
+                &open_before_by_net,
+                &findings_before,
+                &regressed_oos,
+                &scope,
+            )
+            .is_none(),
+            "stage4_trial_non_regressing must reject trials that leave an out-of-scope net open"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_autoroute_never_leaves_routed_out_of_scope_net_open()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ids::{ComponentRef, Endpoint, Revision, TerminalId, UnitId};
+        use crate::instances::NewInstance;
+        use crate::model::Layer;
+        use crate::schematic::SchematicCommand;
+        use crate::{InstanceCommand, Outcome};
+
+        let mut engine = Engine::demo()?;
+        let template = engine
+            .project()
+            .instances
+            .first()
+            .cloned()
+            .ok_or("demo board missing instance")?;
+        let comp_ref = ComponentRef::new(template.component.id, Revision::FIRST);
+        let mut extra = Vec::new();
+        for (idx, pos) in [[-12.0, 15.0], [12.0, 15.0]].into_iter().enumerate() {
+            let rev = engine.revision();
+            let out = engine.apply(
+                rev,
+                Operation::Instance(InstanceCommand::Place(NewInstance {
+                    sheet: None,
+                    component: comp_ref,
+                    designator: Some(format!("R{}", idx + 3)),
+                    properties: Vec::new(),
+                    representation: Some(template.representation),
+                    unit: Some(UnitId(1)),
+                    position: Some(pt_nm(pos)),
+                    physical: template.physical,
+                })),
+            )?;
+            if let Outcome::InstancePlaced { instance, .. } = out {
+                extra.push(instance);
+            }
+        }
+        let [r3, r4] = extra[..] else {
+            return Err("expected 2 extra instances".into());
+        };
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Schematic(SchematicCommand::Connect {
+                from: Endpoint {
+                    instance: r3,
+                    terminal: TerminalId(2),
+                }
+                .into(),
+                to: Endpoint {
+                    instance: r4,
+                    terminal: TerminalId(1),
+                }
+                .into(),
+            }),
+        )?;
+        // R1 [8, 8] -- R2 [16, 8] is horizontal (`out_of_scope_net`).
+        // R3 [12, 3.5] -- R4 [12, 12.5] crosses directly across it (`in_scope_net`).
+        for (inst, pos) in [(r3, [12.0, 3.5]), (r4, [12.0, 12.5])] {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::Place {
+                    instance: inst,
+                    position: pos,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }),
+            )?;
+        }
+
+        let r1 = engine.project().instances[0].id;
+        let out_of_scope_net = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2 && n.terminals.iter().any(|e| e.instance == r1))
+            .map(|n| n.id)
+            .ok_or("missing R1-R2 net")?;
+        let in_scope_net = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2 && n.terminals.iter().any(|e| e.instance == r3))
+            .map(|n| n.id)
+            .ok_or("missing R3-R4 net")?;
+
+        let profile = RoutingProfile::default();
+        // Route the out-of-scope net cleanly on Top first.
+        let oos_plan = plan_autoroute(
+            engine.project(),
+            &AutorouteBrief {
+                nets: vec![out_of_scope_net],
+                rip_up_existing: true,
+                max_vias: Some(0),
+                ..Default::default()
+            },
+            &profile,
+        )?;
+        let rev = engine.revision();
+        engine.apply_all_hosted(rev, oos_plan.into_operations(false), Default::default())?;
+        assert_eq!(
+            open_counts_by_net(engine.project())
+                .get(&out_of_scope_net)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "out-of-scope net must start fully routed"
+        );
+
+        // 1. Constrained single-layer scoped autoroute (`max_vias: 0`, tight
+        //    detour) forces Stage 4 rip-up against the crossing out-of-scope
+        //    track. The out-of-scope net MUST remain fully routed (0 opens).
+        let constrained_plan = plan_autoroute(
+            engine.project(),
+            &AutorouteBrief {
+                nets: vec![in_scope_net],
+                rip_up_existing: true,
+                max_vias: Some(0),
+                max_detour: Some(1.1),
+                ..Default::default()
+            },
+            &profile,
+        )?;
+        let constrained_after =
+            super::super::synth::apply_plan_to_clone(engine.project(), &constrained_plan);
+        assert_eq!(
+            open_counts_by_net(&constrained_after)
+                .get(&out_of_scope_net)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "constrained scoped autoroute must never leave an out-of-scope net open"
+        );
+        let constrained_ops = constrained_plan.into_operations(false);
+        if !constrained_ops.is_empty() {
+            let rev = engine.revision();
+            engine.apply_all_hosted(rev, constrained_ops, Default::default())?;
+            assert_eq!(
+                open_counts_by_net(engine.project())
+                    .get(&out_of_scope_net)
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "committed constrained scoped autoroute must never leave an out-of-scope net open"
+            );
+            engine.undo()?;
+        }
+
+        // 2. Unconstrained scoped autoroute on `in_scope_net` finishes cleanly
+        //    with BOTH nets routed and 0 whole-board opens.
+        let full_plan = plan_autoroute(
+            engine.project(),
+            &AutorouteBrief {
+                nets: vec![in_scope_net],
+                rip_up_existing: true,
+                ..Default::default()
+            },
+            &profile,
+        )?;
+        let rev = engine.revision();
+        engine.apply_all_hosted(rev, full_plan.into_operations(false), Default::default())?;
+        assert_eq!(
+            count_total_open(engine.project(), &None),
+            0,
+            "unconstrained scoped autoroute must leave whole board with 0 opens"
+        );
         Ok(())
     }
 }

@@ -3364,14 +3364,16 @@ fn resolve_named_point(
 // 9. Height
 // ---------------------------------------------------------------------------
 
-/// Resolve a component instance's package envelope `[width_x, depth_y, height_z]`
-/// in millimetres when the package defines a positive finite height.
+/// Resolve a component instance's worst-case clearance package envelope
+/// `[width_x, depth_y, height_z]` in millimetres (`max_envelope_nm` when set,
+/// otherwise nominal `envelope_nm`) when the package defines a positive finite
+/// height.
 fn instance_envelope_mm(project: &Project, instance: Id) -> Option<[f64; 3]> {
     let env = project
         .instance(instance)
         .and_then(|inst| instances::resolve(&project.library, inst).ok())
         .and_then(|res| res.physical)
-        .map(|phys| phys.package.definition.envelope())?;
+        .map(|phys| phys.package.definition.clearance_envelope())?;
     (env[2].is_finite() && env[2] > 0.0).then_some(env)
 }
 
@@ -3759,6 +3761,96 @@ mod eval_height_tests {
         assert_eq!(note_outside.kind, NoteKind::Height);
         assert_eq!(note_outside.status, NoteStatus::Fits);
         assert!(note_outside.reason.contains("unobstructed"));
+        Ok(())
+    }
+
+    #[test]
+    fn eval_height_uses_worst_case_max_envelope_above_height_limit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut proj = crate::Engine::demo()?.project().clone();
+        let (inst_id, pkg_id, pkg_rev) = proj
+            .instances
+            .iter()
+            .find_map(|inst| {
+                let phys = instances::resolve(&proj.library, inst).ok()?.physical?;
+                Some((inst.id, phys.package.id, phys.package.revision))
+            })
+            .ok_or("demo has part with physical package")?;
+
+        // Set nominal envelope_nm.z = 2.0 mm, height_limit = 2.5 mm, max_envelope_nm.z = 3.2 mm
+        // so envelope_nm.z < height_limit < max_envelope_nm.z.
+        let pkg = proj
+            .library
+            .packages
+            .iter_mut()
+            .find(|p| p.id == pkg_id && p.revision == pkg_rev)
+            .ok_or("package revision in library")?;
+        pkg.definition.envelope_nm = [nm(4), nm(4), nm(2)];
+        pkg.definition.max_envelope_nm = Some([
+            Nm::from_mm_f64_rounded(4.2)?,
+            Nm::from_mm_f64_rounded(4.2)?,
+            Nm::from_mm_f64_rounded(3.2)?,
+        ]);
+
+        let limit_nm = Nm::from_mm_f64_rounded(2.5)?;
+        let mut clearance = half_board_clearance(3);
+        for slot in &mut clearance.grid.top_nm {
+            if slot.is_some() {
+                *slot = Some(limit_nm);
+            }
+        }
+        proj.assembly_links.push(AssemblyLink {
+            id: crate::model::AssemblyLinkId(2),
+            label: String::new(),
+            assembly_hint: "assembly.solidcraft".into(),
+            design_hint: "board.solidcraft".into(),
+            component: "Board".into(),
+            file_sha256: ContentHash([4; 32]),
+            board_revision: None,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            board_sha256: None,
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: Some(clearance),
+            next_ref: 1,
+        });
+
+        // Rough-position height check must catch the worst-case clearance violation.
+        let rough = RoughPosition {
+            instance: inst_id,
+            position: PointNm::new(nm(8), nm(10)),
+            rotation_mdeg: Angle::ZERO,
+            side: Layer::Top,
+        };
+        let note = eval_height(&proj, &rough);
+        assert_eq!(note.kind, NoteKind::Height);
+        assert_eq!(
+            note.status,
+            NoteStatus::Short,
+            "worst-case max_envelope_nm.z (3.2 mm) must violate 2.5 mm ceiling even when nominal envelope_nm.z (2.0 mm) fits"
+        );
+        assert!(note.reason.contains("exceeds"));
+        assert_eq!(note.need_value, Some(3.2));
+        assert_eq!(note.have_value, Some(2.5));
+
+        // Placed-component height check must also catch the worst-case violation.
+        let placement = Placement {
+            instance: inst_id,
+            position: PointNm::new(nm(8), nm(10)),
+            rotation_mdeg: Angle::ZERO,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: crate::model::fill::PadFillOverride::default(),
+            pad_fill_overrides: Vec::new(),
+        };
+        let clearances = assembly_clearances(&proj);
+        let placed_note = eval_placement_height(&proj, &placement, &clearances)
+            .ok_or("expected Short height note for placed part exceeding limit")?;
+        assert_eq!(placed_note.status, NoteStatus::Short);
+        assert_eq!(placed_note.need_value, Some(3.2));
         Ok(())
     }
 }

@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "barrel-jack.wasm",
-    "sha256": "42526d583e61fb3930f05405c7bef20c34a1fe2f54fa05ff9063c07881ac4810"
+    "sha256": "bf8fa871b8c167744417be3f9a8b0953af346584e3068089c939eac9e07efd0c"
   },
   "name": "barrel-jack",
   "parts": [

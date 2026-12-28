@@ -645,6 +645,15 @@ pub enum Request {
     /// One page of a document the host attached, rendered as an image.
     #[serde(rename = "assist.document_page")]
     DocumentPage(assist::DocumentPageParams),
+    /// List files and subdirectories inside granted attached folders.
+    #[serde(rename = "assist.folder_list")]
+    FolderList(folder_tools::FolderListParams),
+    /// Search text files inside granted attached folders.
+    #[serde(rename = "assist.folder_search")]
+    FolderSearch(folder_tools::FolderSearchParams),
+    /// Read a bounded UTF-8 text slice of a file inside a granted attached folder.
+    #[serde(rename = "assist.file_read")]
+    FileRead(folder_tools::FileReadParams),
     /// Build a working pinout document in chunks behind a handle.
     #[serde(rename = "assist.pinout_edit")]
     PinoutEdit(Box<assist::PinoutEditParams>),
@@ -857,6 +866,9 @@ declare_requests! {
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World)],
     ReviewReport "assist.review_report" Read "Review report from a run's ledger" [in assist, effect(Pure)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World)],
+    FolderList "assist.folder_list" Read "List files in a granted folder" [in assist, since(1, 3), link, effect(World)],
+    FolderSearch "assist.folder_search" Read "Search text files in a granted folder" [in assist, since(1, 3), link, effect(World)],
+    FileRead "assist.file_read" Read "Read lines of a text file in a granted folder" [in assist, since(1, 3), link, effect(World)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World)],
     PinoutRows "assist.pinout_rows" Read "Read rows of a working pinout document" [in assist, effect(World)],
     WorkingPreview "assist.pinout_preview" Read "Preview a working pinout document" [in assist, long, link, effect(World)],
@@ -1458,6 +1470,21 @@ impl Request {
                 "One page of an attached document rendered as a PNG (drawings, pin diagrams and land patterns are not in the text), for a model declared with vision; a run may view a limited number of pages.",
             ),
             entry!(
+                FolderList,
+                "List files and subdirectories inside folders granted to this session.",
+                "Walks granted attached folders up to max_depth (default 4, max 8) and returns sorted relative paths, sizes and file categories. Refuses any path outside the granted folders.",
+            ),
+            entry!(
+                FolderSearch,
+                "Search text files inside folders granted to this session for a substring.",
+                "Searches UTF-8 text files inside granted attached folders (skipping binary files and .git/target/node_modules) and returns matching file paths, line numbers and snippets. Refuses any path outside the granted folders.",
+            ),
+            entry!(
+                FileRead,
+                "Read a bounded slice of lines from a text file inside a granted folder.",
+                "Reads lines [start_line..start_line+max_lines) from a UTF-8 text file inside a granted attached folder (capped at 64 KiB). Refuses paths outside granted folders, rejects binary files, and directs PDF files to assist.document_text/assist.document_page.",
+            ),
+            entry!(
                 PinoutEdit,
                 "Build a working pinout document in chunks behind a handle; the project does not change.",
                 "Set the working pinout document's header fields (format, device, variants), upsert peripherals and rules by label and pin rows by row key (at most 40 rows a call), remove rows or rules; clear starts over, new starts another document. All or nothing. Answers with the handle, the counts and per variant the pin numbers still missing. The handle lasts as long as the session.",
@@ -1693,7 +1720,7 @@ impl Default for HostFile {
 /// What a session lent with [`Session::lend_file`] did to the host's file.
 /// The host takes each on with the engine it gets back: path, saved state
 /// and recovery identity change together with the document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FileChange {
     /// `project.open`: the engine holds this file's document at
     /// `revision`, history cleared.
@@ -1701,6 +1728,10 @@ pub enum FileChange {
         path: PathBuf,
         identity: sparksmith_io::DiskIdentity,
         revision: u64,
+        /// Full decoded multi-board container when opening a multi-board
+        /// `.sparksmith` file in a hosted session (`ASM-1`), so the host builds
+        /// its multi-board workspace with all sibling boards and assemblies.
+        multi_board: Option<Box<sparksmith_core::format::MultiBoardFile>>,
     },
     /// `project.new`: a new project at `revision`, which no file holds.
     New { revision: u64 },
@@ -1805,6 +1836,11 @@ pub struct Session {
     /// A `layout.autoroute` plan computed off the host's thread
     /// ([`Session::stage_autoroute_plan`]), taken by the call at the same revision.
     staged_autoroute: Option<(u64, sparksmith_core::layout::autoroute::AutoroutePlan)>,
+    /// Most recent `plan.sample_placements` result cached by document revision
+    /// so `plan.apply_option { option_id }` can commit exact verified poses
+    /// without requiring callers to echo large pose lists back over MCP.
+    pub(super) last_sampled_placements:
+        Option<(u64, sparksmith_core::plan::sample::SamplePlacementsResult)>,
     /// Last live document identity observed on this session (`Some("")` after a
     /// host board/project switch before the client reads the new board).
     live_document: std::sync::Mutex<Option<String>>,
@@ -1873,6 +1909,7 @@ impl Session {
             plan_history,
             prepared: None,
             staged_autoroute: None,
+            last_sampled_placements: None,
             live_document: std::sync::Mutex::new(None),
         }
     }
@@ -1995,6 +2032,7 @@ impl Session {
     pub fn note_live_document_changed(&mut self) {
         self.seen = rebase::Seen::default();
         self.baseline = None;
+        self.last_sampled_placements = None;
         *self
             .live_document
             .lock()
@@ -2373,6 +2411,7 @@ impl Session {
                 self.path = None;
                 self.disk = None;
                 self.unsaved = None;
+                self.last_sampled_placements = None;
                 self.host_changed(FileChange::New {
                     revision: self.engine.revision(),
                 });
@@ -2381,18 +2420,17 @@ impl Session {
                 self.host_allows(true)?;
                 let path = PathBuf::from(params.path);
                 let (file, identity) = sparksmith_io::open_project(&path)?;
-                if self.hosting.is_some()
+                let (identity, multi_board) = if self.hosting.is_some()
                     && file
                         .project
                         .container_state()
                         .is_some_and(sparksmith_core::model::ContainerState::is_multi_board)
                 {
-                    return Err(sparksmith_io::Error::Invalid(
-                        "Opening a multi-board project from the assistant is not supported yet; use File -> Open in Sparksmith so all boards stay loaded."
-                            .into(),
-                    )
-                    .into());
-                }
+                    let (multi, multi_identity) = sparksmith_io::open_multi_board_project(&path)?;
+                    (multi_identity, Some(Box::new(multi)))
+                } else {
+                    (identity, None)
+                };
                 self.started = None;
                 // Stage host data before replacing the document: a missing
                 // library must leave history and the previous save path intact.
@@ -2407,10 +2445,12 @@ impl Session {
                 self.path = Some(path.clone());
                 self.disk = Some(identity);
                 self.unsaved = None;
+                self.last_sampled_placements = None;
                 self.host_changed(FileChange::Opened {
                     path,
                     identity,
                     revision: self.engine.revision(),
+                    multi_board,
                 });
             }
             Request::Save(params) => {
@@ -2722,6 +2762,27 @@ impl Session {
             Request::KicadBuild(params) => return self.kicad_build(params),
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
+            Request::FolderList(params) => {
+                let allowed = self
+                    .active_grant()
+                    .map(|g| g.folders.as_slice())
+                    .unwrap_or(&[]);
+                return folder_tools::folder_list_value(allowed, &params);
+            }
+            Request::FolderSearch(params) => {
+                let allowed = self
+                    .active_grant()
+                    .map(|g| g.folders.as_slice())
+                    .unwrap_or(&[]);
+                return folder_tools::folder_search_value(allowed, &params);
+            }
+            Request::FileRead(params) => {
+                let allowed = self
+                    .active_grant()
+                    .map(|g| g.folders.as_slice())
+                    .unwrap_or(&[]);
+                return folder_tools::file_read_value(allowed, &params);
+            }
             Request::PinoutEdit(params) => return self.pinout_edit(*params),
             Request::PinoutRows(params) => return self.pinout_rows(params),
             Request::WorkingPreview(params) => return self.working_preview(params),
@@ -3244,27 +3305,31 @@ impl Session {
     }
 
     fn plan_sample_placements(
-        &self,
+        &mut self,
         params: sparksmith_core::plan::sample::SamplePlacementsRequest,
     ) -> Result<Value> {
-        let _context = self.engine.enter_context();
-        let strategy = self.routing_strategy();
-        let res = if let Some(ref backend) = self.flow_backend {
-            sparksmith_core::plan::sample::sample_placements_with_backend(
-                self.engine.project(),
-                &params,
-                strategy.as_ref(),
-                backend.as_ref(),
-            )?
-        } else {
-            sparksmith_core::plan::sample::sample_placements(
-                self.engine.project(),
-                &params,
-                strategy.as_ref(),
-            )?
+        let revision = self.engine.revision();
+        let res = {
+            let _context = self.engine.enter_context();
+            let strategy = self.routing_strategy();
+            if let Some(ref backend) = self.flow_backend {
+                sparksmith_core::plan::sample::sample_placements_with_backend(
+                    self.engine.project(),
+                    &params,
+                    strategy.as_ref(),
+                    backend.as_ref(),
+                )?
+            } else {
+                sparksmith_core::plan::sample::sample_placements(
+                    self.engine.project(),
+                    &params,
+                    strategy.as_ref(),
+                )?
+            }
         };
+        self.last_sampled_placements = Some((revision, res.clone()));
         Ok(serde_json::to_value(PlanSamplePlacementsReply {
-            revision: self.engine.revision(),
+            revision,
             batch_evaluated: res.batch_evaluated,
             flow_steps: res.flow_steps,
             used_l5_model: res.used_l5_model,
@@ -3384,6 +3449,7 @@ mod assembly_link;
 pub mod assembly_multi;
 pub use assembly_link::AutoReloadResult;
 pub mod assist;
+pub mod folder_tools;
 pub mod autoroute;
 pub mod body;
 pub mod bom;

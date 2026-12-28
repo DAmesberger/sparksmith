@@ -2788,8 +2788,12 @@ mod tests {
         assert_eq!(applied["ok"], true, "{applied}");
         verify_all_five_drafts_pass_check_and_publish(&mut session, &applied["result"])?;
         let fp_id = rev_id(&applied["result"], 3)?;
-        let Definition::Footprint(fp) = &session.engine().drafts().get(fp_id).unwrap().definition
-        else {
+        let fp_draft = session
+            .engine()
+            .drafts()
+            .get(fp_id)
+            .ok_or("missing footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
             return Err("expected footprint".into());
         };
         let mp1 = fp.pads.iter().find(|p| p.number == "MP1").ok_or("MP1")?;
@@ -2824,8 +2828,12 @@ mod tests {
         let usbc_applied = session.respond(Caller::Operator, usbc);
         assert_eq!(usbc_applied["ok"], true, "{usbc_applied}");
         let pkg_id = rev_id(&usbc_applied["result"], 2)?;
-        let Definition::Package(pkg) = &session.engine().drafts().get(pkg_id).unwrap().definition
-        else {
+        let pkg_draft = session
+            .engine()
+            .drafts()
+            .get(pkg_id)
+            .ok_or("missing package draft")?;
+        let Definition::Package(pkg) = &pkg_draft.definition else {
             return Err("expected package".into());
         };
         assert!((pkg.mid_mount_depth_mm() - 0.8).abs() < 1e-6);

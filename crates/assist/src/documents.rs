@@ -30,6 +30,7 @@ use sparksmith_automation::session::assist::{Documents, PageImage};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -1049,13 +1050,8 @@ pub fn prepare(datasheets: &[Datasheet], capabilities: &Capabilities) -> Result<
     if datasheets.is_empty() {
         return Err(Error::Config("give at least one datasheet".into()));
     }
-    let vision = capabilities.vision;
-    let mut total = 0u64;
+    let mut store = PageStore::new(capabilities.vision);
     let mut facts = Vec::new();
-    let mut store = PageStore {
-        vision,
-        ..PageStore::default()
-    };
     for sheet in datasheets {
         let path = match sheet {
             Datasheet::File(path) => path,
@@ -1065,95 +1061,8 @@ pub fn prepare(datasheets: &[Datasheet], capabilities: &Capabilities) -> Result<
                 )));
             }
         };
-        let title = file_title(path);
-        let bytes = Arc::new(read_pdf(path, &mut total)?);
-        let pdf_sha256 = page_map::sha256_hex(&bytes);
-        let text = extract_page_text(Arc::clone(&bytes));
-        let render_pages = if vision {
-            renderable_pages(Arc::clone(&bytes)).filter(|n| *n > 0)
-        } else {
-            None
-        };
-        if cancel::requested() {
-            return Err(Error::Config(format!("reading {title} was stopped")));
-        }
-        let (pages_text, why) = match text {
-            Ok(pages) => (pages, None),
-            Err(why) => (Vec::new(), Some(why)),
-        };
-        let chars: usize = pages_text.iter().map(String::len).sum();
-        let has_text = chars >= SPARSE_PAGE_CHARS;
-        let delivery = match (has_text, render_pages.is_some()) {
-            (true, true) => Delivery::TextAndPageViews,
-            (true, false) => Delivery::ExtractedText,
-            (false, true) => Delivery::PageViewsOnly,
-            (false, false) => {
-                let reason = why.unwrap_or_else(|| "it holds almost no text".to_owned());
-                return Err(Error::Unsupported(format!(
-                    "{title} cannot be read by this model: {reason}, it probably holds scanned pages, and the model {}",
-                    if vision {
-                        "cannot be shown its pages because they could not be rendered"
-                    } else {
-                        "is not declared to take images. Declare vision if it has it, or use a model that reads PDFs"
-                    }
-                )));
-            }
-        };
-        let physical_pages = render_pages
-            .unwrap_or_else(|| u32::try_from(pages_text.len()).unwrap_or(u32::MAX));
-        let loaded_map = page_map::discover_for_pdf(
-            path,
-            &pdf_sha256,
-            (physical_pages > 0).then_some(physical_pages),
-        );
-        let page_map = loaded_map.map.map(Arc::new);
-        let sparse_pages: Vec<u32> = pages_text
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.len() < SPARSE_PAGE_CHARS)
-            .filter_map(|(k, _)| u32::try_from(k + 1).ok())
-            .map(|physical| {
-                page_map
-                    .as_deref()
-                    .map_or(physical, |map| map.original_page(physical))
-            })
-            .collect();
-        let provenance = page_map
-            .as_deref()
-            .map(|map| map.provenance(u64::from(physical_pages)));
-        let reported_pages = match page_map.as_deref() {
-            Some(map) => u64::from(map.max_original_page()).max(u64::from(physical_pages)),
-            None => u64::from(physical_pages),
-        };
-        facts.push(DocumentFacts {
-            title: title.clone(),
-            delivery,
-            pages: reported_pages,
-            text_chars: chars as u64,
-            sparse_pages,
-            pages_viewed: Vec::new(),
-            sha256: Some(pdf_sha256.clone()),
-            provenance,
-            diagnostics: loaded_map.diagnostics,
-        });
-        store.titles.push(title.clone());
-        store.meta.push(DocumentMeta {
-            title: title.clone(),
-            sha256: pdf_sha256,
-            physical_pages,
-            page_map: page_map.clone(),
-        });
-        if has_text {
-            store.texts.push((title.clone(), pages_text.clone()));
-        }
-        if let Some(pages) = render_pages {
-            store.documents.push(RenderableDocument {
-                title: title.clone(),
-                bytes,
-                pages,
-                page_map,
-            });
-        }
+        let (_, doc_facts) = store.load_pdf_inner(path)?;
+        facts.push(doc_facts);
     }
     Ok(Prepared {
         facts,
@@ -1170,6 +1079,9 @@ pub struct PageStore {
     meta: Vec<DocumentMeta>,
     texts: Vec<(String, Vec<String>)>,
     documents: Vec<RenderableDocument>,
+    facts: Vec<DocumentFacts>,
+    loaded_paths: BTreeMap<PathBuf, String>,
+    total_bytes: u64,
     vision: bool,
     views: u32,
     rendered: RenderedPages,
@@ -1272,6 +1184,174 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl PageStore {
+    /// Create an empty store ready to lazily load PDFs on demand.
+    pub fn new(vision: bool) -> Self {
+        Self {
+            vision,
+            ..Self::default()
+        }
+    }
+
+    /// Facts for every document loaded into this store (both pre-attached and
+    /// loaded on demand via [`Self::ensure_pdf_loaded`]).
+    pub fn facts(&self) -> &[DocumentFacts] {
+        &self.facts
+    }
+
+    /// Lazily load and index the PDF at `path`, bounded by
+    /// [`MAX_DATASHEET_BYTES`] and [`MAX_TOTAL_DATASHEET_BYTES`], and return
+    /// its canonical document title.
+    ///
+    /// Deduplicates by canonical path: calling this repeatedly for the same
+    /// file returns the existing title without re-reading or re-indexing it.
+    pub fn ensure_pdf_loaded(&mut self, path: &Path) -> Result<String> {
+        let (title, _) = self.load_pdf_inner(path)?;
+        Ok(title)
+    }
+
+    fn allocate_title(&self, path: &Path) -> String {
+        let base = file_title(path);
+        let base = if base.is_empty() {
+            "document.pdf".to_owned()
+        } else {
+            base
+        };
+        if !self.titles.iter().any(|t| t == &base) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base} ({n})");
+            if !self.titles.iter().any(|t| t == &candidate) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    fn load_pdf_inner(&mut self, path: &Path) -> Result<(String, DocumentFacts)> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(existing) = self.loaded_paths.get(&key).cloned() {
+            let doc_facts = self
+                .facts
+                .iter()
+                .find(|f| f.title == existing)
+                .cloned()
+                .unwrap_or(DocumentFacts {
+                    title: existing.clone(),
+                    delivery: if self.vision {
+                        Delivery::TextAndPageViews
+                    } else {
+                        Delivery::ExtractedText
+                    },
+                    pages: 0,
+                    text_chars: 0,
+                    sparse_pages: Vec::new(),
+                    pages_viewed: Vec::new(),
+                    sha256: self.sha256(&existing).map(str::to_owned),
+                    provenance: self.provenance(&existing),
+                    diagnostics: Vec::new(),
+                });
+            return Ok((existing, doc_facts));
+        }
+
+        let title = self.allocate_title(&key);
+        let mut next_total = self.total_bytes;
+        let bytes = Arc::new(read_pdf(&key, &mut next_total)?);
+        let pdf_sha256 = page_map::sha256_hex(&bytes);
+        let text = extract_page_text(Arc::clone(&bytes));
+        let render_pages = if self.vision {
+            renderable_pages(Arc::clone(&bytes)).filter(|n| *n > 0)
+        } else {
+            None
+        };
+        if cancel::requested() {
+            return Err(Error::Config(format!("reading {title} was stopped")));
+        }
+        let (pages_text, why) = match text {
+            Ok(pages) => (pages, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let chars: usize = pages_text.iter().map(String::len).sum();
+        let has_text = chars >= SPARSE_PAGE_CHARS;
+        let delivery = match (has_text, render_pages.is_some()) {
+            (true, true) => Delivery::TextAndPageViews,
+            (true, false) => Delivery::ExtractedText,
+            (false, true) => Delivery::PageViewsOnly,
+            (false, false) => {
+                let reason = why.unwrap_or_else(|| "it holds almost no text".to_owned());
+                return Err(Error::Unsupported(format!(
+                    "{title} cannot be read by this model: {reason}, it probably holds scanned pages, and the model {}",
+                    if self.vision {
+                        "cannot be shown its pages because they could not be rendered"
+                    } else {
+                        "is not declared to take images. Declare vision if it has it, or use a model that reads PDFs"
+                    }
+                )));
+            }
+        };
+        let physical_pages = render_pages
+            .unwrap_or_else(|| u32::try_from(pages_text.len()).unwrap_or(u32::MAX));
+        let loaded_map = page_map::discover_for_pdf(
+            &key,
+            &pdf_sha256,
+            (physical_pages > 0).then_some(physical_pages),
+        );
+        let page_map = loaded_map.map.map(Arc::new);
+        let sparse_pages: Vec<u32> = pages_text
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.len() < SPARSE_PAGE_CHARS)
+            .filter_map(|(k, _)| u32::try_from(k + 1).ok())
+            .map(|physical| {
+                page_map
+                    .as_deref()
+                    .map_or(physical, |map| map.original_page(physical))
+            })
+            .collect();
+        let provenance = page_map
+            .as_deref()
+            .map(|map| map.provenance(u64::from(physical_pages)));
+        let reported_pages = match page_map.as_deref() {
+            Some(map) => u64::from(map.max_original_page()).max(u64::from(physical_pages)),
+            None => u64::from(physical_pages),
+        };
+        let doc_facts = DocumentFacts {
+            title: title.clone(),
+            delivery,
+            pages: reported_pages,
+            text_chars: chars as u64,
+            sparse_pages,
+            pages_viewed: Vec::new(),
+            sha256: Some(pdf_sha256.clone()),
+            provenance,
+            diagnostics: loaded_map.diagnostics,
+        };
+
+        self.total_bytes = next_total;
+        self.titles.push(title.clone());
+        self.meta.push(DocumentMeta {
+            title: title.clone(),
+            sha256: pdf_sha256,
+            physical_pages,
+            page_map: page_map.clone(),
+        });
+        if has_text {
+            self.texts.push((title.clone(), pages_text));
+        }
+        if let Some(pages) = render_pages {
+            self.documents.push(RenderableDocument {
+                title: title.clone(),
+                bytes,
+                pages,
+                page_map,
+            });
+        }
+        self.facts.push(doc_facts.clone());
+        self.loaded_paths.insert(key, title.clone());
+        Ok((title, doc_facts))
+    }
+
     fn meta_for(&self, document: &str) -> Option<&DocumentMeta> {
         self.meta.iter().find(|m| m.title == document)
     }
@@ -1440,6 +1520,10 @@ impl PageStore {
 impl Documents for PageStore {
     fn titles(&self) -> Vec<String> {
         self.titles.clone()
+    }
+
+    fn load_pdf(&mut self, path: &Path) -> std::result::Result<String, String> {
+        self.ensure_pdf_loaded(path).map_err(|e| e.to_string())
     }
 
     fn text(&mut self, document: &str, pages: &[u32]) -> std::result::Result<String, String> {
@@ -3210,6 +3294,68 @@ ET";
                 println!("EXTRACT_ERR={err}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_pdf_loaded_lazily_indexes_deduplicates_and_enforces_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub)?;
+
+        let pdf_a = dir.path().join("sensor.pdf");
+        std::fs::write(&pdf_a, text_pdf(&[&words("SENSOR_ALPHA")]))?;
+
+        let pdf_b = sub.join("sensor.pdf");
+        std::fs::write(&pdf_b, text_pdf(&[&words("SENSOR_BETA")]))?;
+
+        let not_pdf = dir.path().join("notes.txt");
+        std::fs::write(&not_pdf, b"plain text, not a PDF")?;
+
+        let mut store = PageStore::new(true);
+        assert!(store.titles().is_empty());
+
+        // First lazy load indexes text + renderable pages and assigns filename title.
+        let title_a = store.ensure_pdf_loaded(&pdf_a)?;
+        assert_eq!(title_a, "sensor.pdf");
+        assert_eq!(store.titles(), vec!["sensor.pdf".to_owned()]);
+        let total_after_a = store.total_bytes;
+        assert!(total_after_a > 0);
+        let text_a = store.text(&title_a, &[1]).map_err(Error::Protocol)?;
+        assert!(text_a.contains("SENSOR_ALPHA"), "{text_a}");
+        let view_a = store.page(&title_a, 1).map_err(Error::Protocol)?;
+        assert_eq!(view_a.media_type, "image/png");
+
+        // Second call for the exact same file deduplicates without double-counting bytes.
+        let title_a_again = store.ensure_pdf_loaded(&pdf_a)?;
+        assert_eq!(title_a_again, title_a);
+        assert_eq!(store.titles().len(), 1);
+        assert_eq!(store.total_bytes, total_after_a);
+
+        // Distinct file with colliding filename gets a deterministic disambiguated title.
+        let title_b = store.ensure_pdf_loaded(&pdf_b)?;
+        assert_eq!(title_b, "sensor.pdf (2)");
+        assert_eq!(store.titles(), vec!["sensor.pdf", "sensor.pdf (2)"]);
+        let text_b = store.text(&title_b, &[1]).map_err(Error::Protocol)?;
+        assert!(text_b.contains("SENSOR_BETA"), "{text_b}");
+
+        // Non-PDF file is rejected cleanly without mutating total_bytes.
+        let total_before_err = store.total_bytes;
+        let bad = store.ensure_pdf_loaded(&not_pdf);
+        assert!(matches!(bad, Err(Error::Config(ref msg)) if msg.contains("not a PDF")));
+        assert_eq!(store.total_bytes, total_before_err);
+
+        // Oversized PDF (> MAX_DATASHEET_BYTES) is rejected cleanly without mutating total_bytes.
+        let oversized = dir.path().join("huge.pdf");
+        {
+            let mut f = std::fs::File::create(&oversized)?;
+            std::io::Write::write_all(&mut f, b"%PDF-1.4\n")?;
+            f.set_len(MAX_DATASHEET_BYTES + 1)?;
+        }
+        let over = store.ensure_pdf_loaded(&oversized);
+        assert!(matches!(over, Err(Error::Config(ref msg)) if msg.contains("64 MiB")));
+        assert_eq!(store.total_bytes, total_before_err);
+
         Ok(())
     }
 }

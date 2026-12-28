@@ -24,7 +24,7 @@ pub use generated::{
 pub(crate) use instance::apply_instance;
 pub use instance::{BoardPlace, InstanceCommand};
 pub use library::{LibraryCommand, PartDatasheet, PrintedRating, parts_to_republish};
-pub(crate) use library::{apply_library, preview_footprint};
+pub(crate) use library::{apply_library, compact_with_siblings, preview_footprint};
 /// `instance.marking` as a pure function of a valid project, for hosts that
 /// lay out many instances at once (the model worker's decals) without an
 /// engine.

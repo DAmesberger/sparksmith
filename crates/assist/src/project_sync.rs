@@ -1615,12 +1615,27 @@ impl ProjectSyncClient {
                 let deks = e2ee_client
                     .get_project_deks(&req.project_ref)
                     .map_err(map_hub_err)?;
-                let dek =
-                    unwrap_project_dek(keypair, &deks, &project_id, active_epoch).map_err(|e| {
-                        SyncError::Integrity(format!(
-                            "could not unwrap project DEK for epoch {active_epoch}: {e}"
-                        ))
-                    })?;
+                let dek = match unwrap_project_dek(keypair, &deks, &project_id, active_epoch) {
+                    Ok(dek) => dek,
+                    Err(primary_err) => {
+                        let keyring = crate::e2ee::load_keyring(self.base_url())
+                            .unwrap_or_default()
+                            .with_additional_keypair(keypair);
+                        crate::e2ee::unwrap_project_dek_with_keyring(
+                            &keyring,
+                            &deks,
+                            &project_id,
+                            active_epoch,
+                            None,
+                        )
+                        .map(|(dek, _)| dek)
+                        .map_err(|_| {
+                            SyncError::Integrity(format!(
+                                "could not unwrap project DEK for epoch {active_epoch}: {primary_err}"
+                            ))
+                        })?
+                    }
+                };
                 (dek, active_epoch)
             } else {
                 // Existing private project enabling E2EE for the first time — guard with expected_epoch!
@@ -1808,16 +1823,17 @@ impl ProjectSyncClient {
 
             // Layer 4 Public Hub fab_zip & fab_compatibility hook:
             // ONLY when confirmed Public AND non-E2EE!
-            // Run `build_public_hub_fab_zip` FIRST so `readback_verified` reflects
-            // whether the 5 µm `readback::check` actually passed.
+            // Run `build_public_hub_fab_zip` FIRST so `compute_fab_compatibility`
+            // only sets `readback_verified` for providers whose own verified
+            // generated archive matches the uploaded public Hub ZIP byte-for-byte.
             let (fab_zip, fab_compatibility) = if effective_visibility == Visibility::Public
                 && let Some(fab) = req.public_fab
             {
-                let zip_bytes = match sparksmith_io::fab_order::build_public_hub_fab_zip(
+                let verified_pkg = match sparksmith_io::fab_order::build_public_hub_fab_zip(
                     fab.project,
                     fab.board_name,
                 ) {
-                    Ok(pkg) => Some(pkg.zip_bytes),
+                    Ok(pkg) => Some(pkg),
                     Err(err) => {
                         public_fab_zip_error = Some(err.to_string());
                         None
@@ -1827,9 +1843,9 @@ impl ProjectSyncClient {
                     fab.project,
                     fab.manifest,
                     fab.shipped_profiles,
-                    zip_bytes.is_some(),
+                    verified_pkg.as_ref(),
                 );
-                (zip_bytes, compat)
+                (verified_pkg.map(|pkg| pkg.zip_bytes), compat)
             } else {
                 (None, Vec::new())
             };
@@ -1905,27 +1921,34 @@ impl ProjectSyncClient {
         let Some(env) = resolved_envelope else {
             return Ok(raw);
         };
-        let owned_kp;
-        let kp: &AccountKeypair = match keypair {
-            Some(kp) => kp,
+        let keyring = match keypair {
+            Some(kp) => crate::e2ee::load_keyring(self.base_url())
+                .unwrap_or_default()
+                .with_additional_keypair(kp),
             None => {
-                owned_kp = crate::e2ee::keychain_load_keypair(self.base_url())
-                    .map_err(|e| SyncError::Config(format!("E2EE keychain read failed: {e}")))?
-                    .ok_or_else(|| {
-                        SyncError::Config(
-                            "This revision is end-to-end encrypted. Import your Recovery Key under Settings › Libraries first."
-                                .into(),
-                        )
-                    })?;
-                &owned_kp
+                let kr = crate::e2ee::load_keyring(self.base_url())
+                    .map_err(|e| SyncError::Config(format!("E2EE keychain read failed: {e}")))?;
+                if kr.is_empty() {
+                    return Err(SyncError::Config(
+                        "This revision is end-to-end encrypted. Import your Recovery Key under Settings › Libraries first."
+                            .into(),
+                    ));
+                }
+                kr
             }
         };
         let e2ee_client = HubE2eeClient::new(self.base_url(), self.token.clone())
             .map_err(|e| SyncError::Config(e.to_string()))?;
         let deks = e2ee_client.get_project_deks(project).map_err(map_hub_err)?;
         let project_id = project_aad_id(project);
-        let dek = unwrap_project_dek(kp, &deks, &project_id, env.key_epoch)
-            .map_err(|e| SyncError::Integrity(format!("could not unwrap project DEK: {e}")))?;
+        let (dek, _) = crate::e2ee::unwrap_project_dek_with_keyring(
+            &keyring,
+            &deks,
+            &project_id,
+            env.key_epoch,
+            None,
+        )
+        .map_err(|e| SyncError::Integrity(format!("could not unwrap project DEK: {e}")))?;
         decrypt_revision_asset(
             &dek,
             project.publisher.as_str(),
@@ -4853,6 +4876,110 @@ mod tests {
         let create_req2: CreateProjectRequest = serde_json::from_str(extract_http_body(&reqs2[3]))?;
         assert_eq!(create_req2.org_slug, Some(org_slug));
         assert!(create_req2.e2ee_init.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn public_push_marks_readback_verified_only_when_provider_archive_matches() -> TestResult {
+        use sparksmith_core::rules::{ProfileBoards, fixtures};
+
+        let mut engine = sparksmith_core::Engine::showcase()?;
+        engine.refill_stale()?;
+        let layer_count = engine.project().stackup.copper.len() as u32;
+        let make_profile = |id: &str, name: &str, fab: &str| -> Result<RuleProfile, Box<dyn std::error::Error>> {
+            let mut p = fixtures::prototype()?;
+            p.id = id.into();
+            p.name = name.into();
+            p.fabricator = Some(fab.into());
+            p.boards = Some(ProfileBoards {
+                copper_layers: vec![layer_count],
+                source: "Test fixture.".into(),
+            });
+            Ok(p)
+        };
+        let shipped_profiles = vec![
+            make_profile("aisler-4l", "AISLER 4-layer", "aisler")?,
+            make_profile("pcbway-4l", "PCBWay 4-layer", "pcbway")?,
+            make_profile("oshpark-4l", "OSH Park 4-layer", "oshpark")?,
+        ];
+
+        let pref = parse_project_ref("alice/public-fab-verify")?;
+        let sha =
+            ContentHash::parse("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+                .ok_or("sha")?;
+        let detail_public = serde_json::to_vec(&json!({
+            "project": { "publisher": "alice", "project": "public-fab-verify" },
+            "title": "Public Fab Verify",
+            "description": "",
+            "visibility": "public",
+            "licence": "MIT",
+            "role": "owner",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_000_000u64
+        }))?;
+        let policy_off = serde_json::to_vec(&json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": sha.to_string(),
+                "bytes": 16,
+                "uploaded_at": 1_765_000_100u64
+            },
+            "machine": "test"
+        }))?;
+        let (url, _seen, handle) = spawn_fixture(vec![
+            (200, "application/json", detail_public),
+            (200, "application/json", policy_off),
+            (200, "application/json", rev_reply),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_fab_verify").ok_or("tok")?)?;
+        let pushed = client.push_revision(PushRevisionRequest {
+            project_ref: pref,
+            board: BoardSlug::main(),
+            title: "Public Fab Verify",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04public-fab-verify",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: Some(PublicFabContext {
+                project: engine.project(),
+                board_name: "Public Fab Verify",
+                shipped_profiles: &shipped_profiles,
+                manifest: &FabProvidersManifest::builtin_defaults(),
+            }),
+            keypair: None,
+            recipient_id: None,
+            org_slug: None,
+            org_escrow: None,
+        })?;
+        let _ = handle.join();
+        assert!(pushed.public_fab_zip_sha256.is_some());
+        assert!(pushed.public_fab_zip_error.is_none());
+
+        let by_provider = |id: &str| {
+            pushed
+                .fab_compatibility
+                .iter()
+                .find(|e| e.provider == id)
+                .ok_or_else(|| format!("missing compatibility entry for {id}"))
+        };
+        assert!(by_provider("aisler")?.compatible);
+        assert!(!by_provider("aisler")?.readback_verified);
+        assert!(by_provider("pcbway")?.compatible);
+        assert!(!by_provider("pcbway")?.readback_verified);
+        assert!(by_provider("oshpark")?.compatible);
+        assert!(by_provider("oshpark")?.readback_verified);
         Ok(())
     }
 }

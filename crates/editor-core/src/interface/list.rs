@@ -97,13 +97,16 @@ fn part_frame(project: &Project, instance: Id) -> Option<Frame> {
     })
 }
 
-/// The package envelope's height of a placed part, mm.
+/// The worst-case clearance height of a placed part, mm (`max_envelope_nm.z`
+/// when set, otherwise nominal `envelope_nm.z`). Exported part-envelope and
+/// side-height volumes use worst-case clearance height for mechanical
+/// interference safety against linked designs.
 fn body_height(project: &Project, instance: Id) -> Option<f64> {
     let instance = project.instance(instance)?;
     let physical = crate::instances::resolve(&project.library, instance)
         .ok()?
         .physical?;
-    Some(physical.package.definition.envelope()[2])
+    Some(physical.package.definition.clearance_envelope()[2])
 }
 
 fn rectangle(min: PointNm, max: PointNm) -> Outline {
@@ -122,7 +125,7 @@ fn rectangle(min: PointNm, max: PointNm) -> Outline {
     }
 }
 
-/// Courtyard × body height in the part frame.
+/// Courtyard × worst-case clearance height in the part frame.
 fn envelope(project: &Project, instance: Id) -> Option<DatumGeometry> {
     let frame = part_frame(project, instance)?;
     let side = |side| {
@@ -603,4 +606,53 @@ pub fn checks(project: &Project) -> Vec<Finding> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod clearance_height_tests {
+    use super::*;
+    use crate::units::Nm;
+
+    #[test]
+    fn exported_body_and_side_height_use_worst_case_clearance_envelope()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut proj = crate::Engine::demo()?.project().clone();
+        let placement = proj
+            .placements
+            .first()
+            .cloned()
+            .ok_or("demo has a placement")?;
+        let inst = proj
+            .instance(placement.instance)
+            .ok_or("placed instance exists")?;
+        let phys = crate::instances::resolve(&proj.library, inst)?
+            .physical
+            .ok_or("placed instance has physical package")?;
+        let (pkg_id, pkg_rev) = (phys.package.id, phys.package.revision);
+
+        let pkg = proj
+            .library
+            .packages
+            .iter_mut()
+            .find(|p| p.id == pkg_id && p.revision == pkg_rev)
+            .ok_or("package revision in library")?;
+        let nominal_h = Nm::from_mm_f64_rounded(2.0)?;
+        let max_h = Nm::from_mm_f64_rounded(3.4)?;
+        pkg.definition.envelope_nm[2] = nominal_h;
+        let mut max_env = pkg.definition.envelope_nm;
+        max_env[2] = max_h;
+        pkg.definition.max_envelope_nm = Some(max_env);
+
+        let h = body_height(&proj, placement.instance).ok_or("body height")?;
+        assert!((h - 3.4).abs() < 1e-6, "expected worst-case 3.4 mm, got {h}");
+
+        let DatumGeometry::Volume { height, .. } = side_height(&proj, placement.layer) else {
+            return Err("expected Volume datum geometry for side_height".into());
+        };
+        assert!(
+            height >= 3.4 - 1e-6,
+            "side_height must reflect worst-case clearance height (>= 3.4 mm), got {height}"
+        );
+        Ok(())
+    }
 }

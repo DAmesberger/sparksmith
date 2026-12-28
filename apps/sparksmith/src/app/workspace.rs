@@ -412,6 +412,115 @@ impl ProjectWorkspace {
         ))
     }
 
+    /// Construct a multi-board workspace around an already-live active board
+    /// [`Engine`] (used when a hosted session opens a multi-board `.sparksmith`
+    /// file and returns `FileChange::Opened { multi_board: Some(..) }`),
+    /// hydrating every sibling board into a parked [`BoardSlot`] while keeping
+    /// `active_engine` (its revision, refilled copper, and any post-open edits)
+    /// intact (`ASM-1`).
+    pub(crate) fn from_multi_board_for_active_engine(
+        multi: MultiBoardFile,
+        active_engine: &Engine,
+        clean_revision: u64,
+        context: Option<Arc<sparksmith_core::library::standards::Context>>,
+        dk_estimates: &sparksmith_core::model::GlassDk,
+    ) -> sparksmith_core::Result<Self> {
+        let active_id = active_engine
+            .project()
+            .container_state()
+            .map(|c| c.active_board_id.as_str())
+            .filter(|id| multi.boards.contains_key(*id))
+            .unwrap_or_else(|| multi.primary_board_id())
+            .to_owned();
+
+        let mut order = Vec::with_capacity(multi.board_entries.len());
+        let mut slots = BTreeMap::new();
+        let active_clean = active_engine.revision() == clean_revision;
+
+        for entry in multi.board_entries {
+            if entry.id == active_id {
+                let rev = active_engine.content_revision();
+                let saved_revision = active_clean.then_some(rev);
+                let saved_document = active_clean.then(|| active_engine.document().clone());
+                order.push(entry.id.clone());
+                slots.insert(
+                    entry.id.clone(),
+                    BoardSlot {
+                        id: entry.id,
+                        name: entry.name,
+                        path: entry.path,
+                        renamed_title: None,
+                        engine: None,
+                        saved_revision,
+                        saved_document,
+                        current_revision: rev,
+                        library_generation: 0,
+                        view: BoardViewState::default(),
+                    },
+                );
+                continue;
+            }
+            let Some(file) = multi.boards.get(&entry.id).cloned() else {
+                continue;
+            };
+            let mut engine = Engine::from_file_with(file, dk_estimates)?;
+            if let Some(ctx) = context.as_ref() {
+                engine.set_context(Arc::clone(ctx));
+            }
+            let rev = engine.content_revision();
+            let saved_document = Some(engine.document().clone());
+            order.push(entry.id.clone());
+            slots.insert(
+                entry.id.clone(),
+                BoardSlot {
+                    id: entry.id,
+                    name: entry.name,
+                    path: entry.path,
+                    renamed_title: None,
+                    engine: Some(engine),
+                    saved_revision: Some(rev),
+                    saved_document,
+                    current_revision: rev,
+                    library_generation: 0,
+                    view: BoardViewState::default(),
+                },
+            );
+        }
+
+        if !slots.contains_key(&active_id) {
+            return Err(sparksmith_core::Error::Invalid(
+                "Project container has no loadable boards.".into(),
+            ));
+        }
+
+        let baseline_library = SharedLibraryState {
+            library: multi.library,
+            drafts: Arc::new(multi.drafts),
+            next_definition_id: multi.next_definition_id,
+            project_name: multi.name,
+            material_table: multi.material_table,
+        };
+        let mut ws = Self {
+            order,
+            boards: slots,
+            active_board: active_id,
+            kind: multi.kind,
+            min_reader_version: multi.min_reader_version,
+            required_features: multi.required_features,
+            assemblies: multi.assemblies,
+            mechanical: multi.mechanical,
+            extensions: multi.extensions,
+            extra_entries: multi.extra_entries,
+            structure_dirty: false,
+            generation: 0,
+            shared_library_generation: 0,
+            shared_library: baseline_library,
+            dialog: None,
+        };
+        ws.propagate_shared_library(active_engine);
+        Ok(ws)
+    }
+
     pub(crate) fn active_board_id(&self) -> &str {
         &self.active_board
     }
@@ -593,6 +702,137 @@ impl ProjectWorkspace {
         if propagated {
             self.generation = self.generation.saturating_add(1);
         }
+    }
+
+    /// Garbage-collect unreferenced library revisions and packed assets across
+    /// the entire workspace (the active board AND every live parked sibling
+    /// board), validating every board against the compacted library before
+    /// propagating it to all engines via `adopt_shared_library`.
+    #[allow(dead_code)]
+    pub(crate) fn compact_shared_library(
+        &mut self,
+        active_engine: &mut Engine,
+    ) -> Result<sparksmith_core::model::CompactReport, String> {
+        self.propagate_shared_library(active_engine);
+
+        let mut extra_roots = Vec::new();
+        let mut extra_assets = BTreeSet::new();
+
+        for id in &self.order {
+            if id == &self.active_board {
+                continue;
+            }
+            let slot = self.boards.get(id).ok_or_else(|| {
+                format!("Cannot compact shared library: board '{id}' is missing from workspace.")
+            })?;
+            let sibling_engine = slot.engine.as_ref().ok_or_else(|| {
+                format!("Cannot compact shared library: board '{id}' engine is unavailable.")
+            })?;
+            sparksmith_core::model::compact::collect_project_roots(
+                sibling_engine.project(),
+                sibling_engine.drafts(),
+                &mut extra_roots,
+                &mut extra_assets,
+            );
+        }
+
+        // Belt-and-suspenders: if this single-slot workspace wraps an unhydrated
+        // multi-board container, also decode its preserved sibling boards and fail
+        // closed if any sibling payload is missing or corrupt.
+        let preserved_siblings = if self.order.len() == 1
+            && active_engine
+                .project()
+                .container_state()
+                .is_some_and(sparksmith_core::model::ContainerState::is_multi_board)
+        {
+            let decoded = sparksmith_core::format::tree::decode_preserved_sibling_boards(
+                active_engine.project(),
+            )
+            .map_err(|e| {
+                format!(
+                    "Cannot compact shared library on multi-board project because sibling boards could not be decoded: {e}"
+                )
+            })?;
+            let empty_drafts = sparksmith_core::library::Drafts::default();
+            for (_, sibling) in &decoded {
+                sparksmith_core::model::compact::collect_project_roots(
+                    sibling,
+                    &empty_drafts,
+                    &mut extra_roots,
+                    &mut extra_assets,
+                );
+            }
+            decoded
+        } else {
+            Vec::new()
+        };
+
+        let mut candidate = active_engine.project().clone();
+        let shared_drafts = active_engine.drafts().clone();
+        let max_def = self
+            .max_definition_id(active_engine)
+            .max(candidate.next_definition_id);
+        let report = sparksmith_core::model::compact::compact_with_extra_roots(
+            &mut candidate,
+            &shared_drafts,
+            extra_roots,
+            extra_assets,
+        );
+        candidate.next_definition_id = max_def;
+
+        // Validate active board and every sibling board before adopting.
+        sparksmith_core::validate::document(&candidate, &shared_drafts).map_err(|e| {
+            format!(
+                "Shared library compact refused: active board '{}' failed validation: {e}",
+                self.active_board
+            )
+        })?;
+        for id in &self.order {
+            if id == &self.active_board {
+                continue;
+            }
+            let sibling_engine = self
+                .boards
+                .get(id)
+                .and_then(|s| s.engine.as_ref())
+                .ok_or_else(|| {
+                    format!("Cannot compact shared library: board '{id}' engine is unavailable.")
+                })?;
+            let mut sibling_candidate = sibling_engine.project().clone();
+            sibling_candidate.library = candidate.library.clone();
+            sibling_candidate.next_definition_id =
+                sibling_candidate.next_definition_id.max(max_def);
+            sparksmith_core::validate::document(&sibling_candidate, &shared_drafts).map_err(
+                |e| {
+                    format!(
+                        "Shared library compact refused: sibling board '{id}' failed validation: {e}"
+                    )
+                },
+            )?;
+        }
+        for (sibling_id, mut sibling) in preserved_siblings {
+            sibling.library = candidate.library.clone();
+            sibling.next_definition_id = sibling.next_definition_id.max(max_def);
+            sparksmith_core::validate::document(&sibling, &shared_drafts).map_err(|e| {
+                format!(
+                    "Shared library compact refused: preserved sibling board '{sibling_id}' failed validation: {e}"
+                )
+            })?;
+        }
+
+        if report.removed_revisions > 0 || report.removed_assets > 0 {
+            active_engine.adopt_shared_library(
+                &candidate.library,
+                &shared_drafts,
+                max_def,
+                &candidate.name,
+                candidate.material_table,
+            );
+            self.propagate_shared_library(active_engine);
+            self.structure_dirty = true;
+            self.generation = self.generation.saturating_add(1);
+        }
+        Ok(report)
     }
 
     /// Switch the active board to `target_id`, parking `active_engine` with its
@@ -1931,6 +2171,197 @@ mod tests {
             ws.removal_impact(&sensor_id, &engine).is_err(),
             "malformed assembly JSON must fail closed in removal_impact"
         );
+        Ok(())
+    }
+
+    /// ASM-1: Hydrating `ProjectWorkspace` from a hosted multi-board open
+    /// preserves every sibling board and embedded assembly so a subsequent
+    /// edit and desktop Save never drops siblings.
+    #[test]
+    fn hosted_multiboard_open_hydrates_all_siblings_and_preserves_them_on_save() -> Fallible {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("system.sparksmith");
+
+        // Build and save a 2-board project with an embedded assembly.
+        let mut build_engine = Engine::demo()?;
+        let mut build_ws = ProjectWorkspace::single_from_engine(&build_engine);
+        let (sensor_id, _) =
+            build_ws.add_board("Sensor Board", None, &mut build_engine, BoardViewState::default())?;
+        build_ws.assemblies.push(AssemblyManifestEntry {
+            id: "system".into(),
+            name: "Main + Sensor".into(),
+            path: "assemblies/system.json".into(),
+        });
+        let asm_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "format": "sparksmith/assembly",
+            "version": 1,
+            "name": "Main + Sensor",
+            "boards": [
+                { "id": "main", "board_id": "main", "grounded": true },
+                { "id": sensor_id, "board_id": sensor_id, "grounded": true }
+            ]
+        }))?;
+        build_ws.extra_entries.insert(
+            "assemblies/system.json".into(),
+            PreservedEntry::Text(Arc::from(asm_bytes)),
+        );
+        let original_multi = build_ws.to_multi_board_file(&build_engine);
+        sparksmith_io::write_multi_board_project(&path, &original_multi)?;
+
+        // Simulate hosted `Request::Open` returning the active Engine + decoded MultiBoardFile.
+        let (active_file, _) = sparksmith_io::open_project(&path)?;
+        let (decoded_multi, _) = sparksmith_io::open_multi_board_project(&path)?;
+        let mut active_engine = Engine::from_file(active_file)?;
+        let opened_rev = active_engine.revision();
+        let dk_estimates = active_engine.project().stackup.dk_estimates.0.clone();
+
+        let ws = ProjectWorkspace::from_multi_board_for_active_engine(
+            decoded_multi,
+            &active_engine,
+            opened_rev,
+            active_engine.context().cloned(),
+            &dk_estimates,
+        )?;
+        assert_eq!(ws.board_count(), 2);
+        assert!(ws.needs_multi_board_io(&active_engine));
+        assert!(!ws.is_any_dirty(&active_engine));
+        assert_eq!(ws.assemblies.len(), 1);
+        assert!(ws.extra_entries.contains_key("assemblies/system.json"));
+
+        // Edit active board and save through the workspace snapshot path.
+        active_engine.apply(
+            active_engine.revision(),
+            sparksmith_core::Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Edited System".into(),
+                },
+            ),
+        )?;
+        assert!(ws.is_any_dirty(&active_engine));
+        let saved_multi = ws.to_multi_board_file(&active_engine);
+        sparksmith_io::write_multi_board_project(&path, &saved_multi)?;
+
+        // Reopen from disk: BOTH boards and the embedded assembly MUST survive!
+        let (reloaded, _) = sparksmith_io::open_multi_board_project(&path)?;
+        assert_eq!(reloaded.board_entries.len(), 2);
+        assert!(reloaded.boards.contains_key("main"));
+        assert!(reloaded.boards.contains_key(&sensor_id));
+        assert_eq!(reloaded.name, "Edited System");
+        assert_eq!(reloaded.assemblies.len(), 1);
+        assert!(reloaded.extra_entries.contains_key("assemblies/system.json"));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_shared_library_prunes_unused_and_preserves_sibling_only_definitions() -> Fallible {
+        use sparksmith_core::fields::QuantityKind;
+        use sparksmith_core::quantity::{UnitOfMeasure, UnitSet};
+
+        let mut engine = Engine::demo()?;
+        // Discard any open demo drafts so only placed instances hold roots.
+        let draft_ids: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
+        for id in draft_ids {
+            engine.apply(
+                engine.revision(),
+                Operation::Library(LibraryCommand::DiscardDraft { id }),
+            )?;
+        }
+        // Publish one truly unused definition used by neither board.
+        let unused_qk = match engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: "WorkspaceUnusedKind".into(),
+                    ..Default::default()
+                },
+                definition: Definition::QuantityKind(QuantityKind {
+                    units: UnitSet {
+                        dimension: [0, 0, -1, 0, 0, 0, 0],
+                        units: vec![UnitOfMeasure {
+                            symbol: "Hz".into(),
+                            aliases: Vec::new(),
+                            scale: 1.0,
+                            offset: None,
+                            si_prefixes: true,
+                        }],
+                    },
+                    default_unit: "Hz".into(),
+                }),
+            }),
+        )? {
+            sparksmith_core::Outcome::DraftCreated { id } => id,
+            other => return Err(format!("expected DraftCreated, got {other:?}").into()),
+        };
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![unused_qk],
+                close: true,
+            }),
+        )?;
+
+        let main_components: BTreeSet<_> = engine
+            .project()
+            .instances
+            .iter()
+            .map(|inst| inst.component)
+            .collect();
+        assert!(!main_components.is_empty());
+
+        let mut ws = ProjectWorkspace::single_from_engine(&engine);
+        // Add a blank sibling board `sensor` and switch to it so `main` (with all
+        // placed components) is parked while active `sensor` has 0 instances!
+        let (sensor_id, _) = ws.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut engine,
+            BoardViewState::default(),
+        )?;
+        assert_eq!(ws.active_board_id(), sensor_id);
+        assert!(engine.project().instances.is_empty());
+
+        let report = ws.compact_shared_library(&mut engine)?;
+        assert_eq!(report.removed_revisions, 1);
+
+        // Active board (`sensor`) lost only the unused definition and kept every `main`-only component.
+        assert!(
+            !engine
+                .project()
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == unused_qk)
+        );
+        for comp in &main_components {
+            assert!(
+                engine.project().library.component(*comp).is_some(),
+                "component {comp:?} used only by parked sibling 'main' must survive workspace compact"
+            );
+        }
+
+        // Parked sibling (`main`) also received the compacted library via adopt_shared_library!
+        let _ = ws.switch_to("main", &mut engine, BoardViewState::default())?;
+        assert!(
+            !engine
+                .project()
+                .library
+                .quantity_kinds
+                .iter()
+                .any(|q| q.id == unused_qk),
+            "compacted library must propagate to parked sibling 'main'"
+        );
+        for comp in &main_components {
+            assert!(engine.project().library.component(*comp).is_some());
+        }
+
+        // Full multi-board save & reopen validates both boards cleanly.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("compacted-multiboard.sparksmith");
+        let multi = ws.to_multi_board_file(&engine);
+        sparksmith_io::write_multi_board_project(&path, &multi)?;
+        let (reloaded, _) = sparksmith_io::open_multi_board_project(&path)?;
+        assert_eq!(reloaded.boards.len(), 2);
+        reloaded.validate()?;
         Ok(())
     }
 }

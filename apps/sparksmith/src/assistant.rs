@@ -712,26 +712,33 @@ impl Assistant {
 
     /// Persist the active project's threads to disk when a data dir is available
     /// (skipped in tests unless `data_dir` is explicitly set, and skipped for
-    /// unsaved untitled documents).
-    pub fn persist_threads_if_configured(&self) {
+    /// unsaved untitled documents). Records any persistence error as a visible
+    /// warning on `self.threads` instead of swallowing it silently (`APP-03`).
+    pub fn persist_threads_if_configured(&mut self) {
         if self.threads.is_untitled() {
             return;
         }
         let dir = self.threads_persist_dir();
         if let Some(dir) = dir.as_deref() {
-            let _ = self
-                .threads
-                .save_current_project(dir, &self.conversation, &self.history);
+            let _ =
+                self.threads
+                    .save_current_project_or_warn(dir, &self.conversation, &self.history);
         }
     }
 
-    /// Migrate the active project's threads to `project_key` after saving an
-    /// untitled document for the first time or saving to a new path (`Save As`),
-    /// keeping the live conversation, history, and parked threads intact.
-    pub fn document_saved_to(&mut self, project_key: &str) {
+    /// Migrate the active project's threads using stable `project_id` (falling
+    /// back to `path` only when `project_id` is absent/empty) after saving a
+    /// document, keeping live history intact and never overwriting another
+    /// project's saved threads (`APP-01-b`).
+    pub fn document_saved_for_project(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&std::path::Path>,
+    ) {
         let persist_dir = self.threads_persist_dir();
-        let _ = self.threads.migrate_project_key(
-            project_key.to_owned(),
+        let _ = self.threads.migrate_project_identity(
+            project_id,
+            path,
             &self.conversation,
             &self.history,
             persist_dir.as_deref(),
@@ -777,17 +784,9 @@ impl Assistant {
 
     /// Switch project thread workspace to `project_key` (canonical path or
     /// stable untitled key), archiving the outgoing project's threads untouched.
+    #[cfg(test)]
     pub fn document_opened_for(&mut self, project_key: Option<&str>) {
-        self.stop();
-        if let Some(qa) = self.quick_ask_job.take() {
-            qa.stop();
-        }
-        if let Some(summary) = self.quick_ask_summary_job.take() {
-            summary.stop();
-        }
-        self.quick_ask.clear();
-        crate::spot_tool::clear_overlay();
-
+        self.prepare_document_switch();
         let persist_dir = self.threads_persist_dir();
         let next_key = project_key
             .map(str::trim)
@@ -805,7 +804,46 @@ impl Assistant {
         };
         self.threads
             .switch_project(next_key, slot, persist_dir.as_deref());
+        self.finish_document_switch();
+    }
 
+    /// Switch project thread workspace using stable `project_id` (falling back
+    /// to `path` only when `project_id` is absent/empty), with automatic
+    /// one-time migration from any legacy path-keyed thread file (`APP-01-b`).
+    #[allow(dead_code)]
+    pub fn document_opened_for_project(
+        &mut self,
+        project_id: Option<&str>,
+        path: Option<&std::path::Path>,
+    ) {
+        self.prepare_document_switch();
+        let persist_dir = self.threads_persist_dir();
+        let slot = threads::ActiveThreadSlot {
+            conversation: &mut self.conversation,
+            history: &mut self.history,
+            notes: &mut self.notes,
+            runs: &mut self.runs,
+            expanded: &mut self.expanded,
+            expanded_groups: &mut self.expanded_groups,
+        };
+        self.threads
+            .switch_project_for(project_id, path, slot, persist_dir.as_deref());
+        self.finish_document_switch();
+    }
+
+    fn prepare_document_switch(&mut self) {
+        self.stop();
+        if let Some(qa) = self.quick_ask_job.take() {
+            qa.stop();
+        }
+        if let Some(summary) = self.quick_ask_summary_job.take() {
+            summary.stop();
+        }
+        self.quick_ask.clear();
+        crate::spot_tool::clear_overlay();
+    }
+
+    fn finish_document_switch(&mut self) {
         let old = std::mem::take(self);
         *self = Self {
             open: old.open,
@@ -922,6 +960,25 @@ impl Assistant {
         }
         self.header(ui, &mut actions);
         self.render_thread_and_mode_bar(ui, &mut actions);
+        if let Some(warning) = self.threads.persistence_warning().map(str::to_owned) {
+            let mut dismiss = false;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_2 as i8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        kit::warning_row(ui, &warning);
+                        if ui_kit::button(ui, "×", Button::Small)
+                            .on_hover_text("Dismiss chat history warning")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if dismiss {
+                self.threads.clear_persistence_warning();
+            }
+        }
         kit::rule(ui);
         if self.chat_view == ChatView::QuickAsk {
             self.render_quick_ask_body(ui, &mut actions);
@@ -5915,6 +5972,63 @@ mod tests {
         assert_eq!(assistant.files, vec![folder]);
         assert!(assistant.mention_picker.is_none());
         assert!(ctx.memory(|m| m.has_focus(Assistant::composer_id())));
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_project_id_lifecycle_and_for_run_open_preserve_saved_threads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assist::model::{Message, Part, Role as ModelRole};
+
+        let dir = tempfile::tempdir()?;
+        let path_a = dir.path().join("alpha.sparksmith");
+        let path_b = dir.path().join("beta.sparksmith");
+        let id_a = "aaaa1111-1111-4111-8111-111111111111";
+        let id_b = "bbbb2222-2222-4222-8222-222222222222";
+
+        let mut assistant = Assistant {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Assistant::default()
+        };
+
+        // Start untitled, chat, then first-save with `id_a` + `path_a`.
+        assistant.history.push(Message {
+            role: ModelRole::User,
+            content: vec![Part::text("Alpha design notes")],
+        });
+        assistant.document_saved_for_project(Some(id_a), Some(&path_a));
+        assert_eq!(assistant.threads.project_key(), format!("id:{id_a}"));
+
+        // Open Project B by `id_b`, add a saved thread, persist.
+        assistant.document_opened_for_project(Some(id_b), Some(&path_b));
+        assert_eq!(assistant.threads.project_key(), format!("id:{id_b}"));
+        assert!(assistant.history.is_empty());
+        assistant.history.push(Message {
+            role: ModelRole::User,
+            content: vec![Part::text("Beta saved thread")],
+        });
+        let b_tid = assistant.threads.active_thread_id().to_owned();
+        assistant.persist_threads_if_configured();
+
+        // Switch back to A -> exact Alpha chat restored.
+        assistant.document_opened_for_project(Some(id_a), Some(&path_a));
+        assert_eq!(assistant.history.len(), 1);
+
+        // Assistant opens B during its own turn (`for_run`): keeps active turn
+        // AND preserves B's saved thread in parked_threads.
+        assistant.document_assistant_opened_for(Some(id_b), Some(&path_b));
+        assert_eq!(assistant.threads.project_key(), format!("id:{id_b}"));
+        assert!(assistant.switch_thread(&b_tid));
+        assert!(assistant.history.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|p| matches!(p, Part::Text { text, .. } if text == "Beta saved thread"))
+        }));
+
+        // Assistant starts a new unsaved project (`for_run` with None/None):
+        // switches to a fresh untitled key without corrupting B's saved threads.
+        assistant.document_assistant_opened_for(None, None);
+        assert!(assistant.threads.is_untitled());
         Ok(())
     }
 }
