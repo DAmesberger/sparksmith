@@ -9423,6 +9423,7 @@ struct PageVerifyCache<'a> {
     competing_options: Option<bool>,
     sparse_or_ocr: Option<bool>,
     artwork_only_heading: Option<bool>,
+    partial_artwork_scheme: Option<bool>,
     taping_table: Option<Option<TapingCodeTable>>,
     pin_count_widths: Option<Vec<usize>>,
 }
@@ -9447,6 +9448,7 @@ impl<'a> PageVerifyCache<'a> {
             competing_options: None,
             sparse_or_ocr: None,
             artwork_only_heading: None,
+            partial_artwork_scheme: None,
             taping_table: None,
             pin_count_widths: None,
         }
@@ -9511,6 +9513,15 @@ impl<'a> PageVerifyCache<'a> {
         v
     }
 
+    fn partial_artwork_scheme(&mut self) -> bool {
+        if let Some(v) = self.partial_artwork_scheme {
+            return v;
+        }
+        let v = page_has_partial_artwork_scheme(&self.raw);
+        self.partial_artwork_scheme = Some(v);
+        v
+    }
+
     fn taping_table(&mut self) -> Option<&TapingCodeTable> {
         if self.taping_table.is_none() {
             let may_have_taping = self.raw_norm.contains("taping code")
@@ -9558,6 +9569,293 @@ fn page_has_artwork_only_scheme_heading(raw: &str, page_tok: &PageTokens, part: 
         return false;
     }
     page_has_ordering_heading_extended(&page_tok.words)
+}
+
+/// Consume a leading unsigned decimal (`digits` with optional `.digits`),
+/// returning the unconsumed tail slice.
+fn parse_unsigned_decimal(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let dot = i;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == dot + 1 {
+            return None;
+        }
+    }
+    Some(&s[i..])
+}
+
+/// Consume an optional sign (`+`, `-`, `–`, `−`) followed by an unsigned decimal.
+fn parse_signed_decimal(s: &str) -> Option<&str> {
+    let rest = s
+        .strip_prefix(['+', '-', '\u{2013}', '\u{2212}'])
+        .unwrap_or(s);
+    parse_unsigned_decimal(rest)
+}
+
+/// Whether `s` begins with `± <num>`.
+fn starts_with_pm_decimal(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('±')?.trim_start();
+    parse_unsigned_decimal(rest)
+}
+
+/// Whether `s` begins with `<signed_num> ~ <signed_num>`.
+fn starts_with_tilde_range(s: &str) -> Option<&str> {
+    let rest = parse_signed_decimal(s)?.trim_start();
+    let rest = rest.strip_prefix('~')?.trim_start();
+    parse_signed_decimal(rest)
+}
+
+/// Whether `s` begins with `<num> x <num>` (with `x`, `X`, or `×`).
+fn starts_with_dim_pair(s: &str) -> Option<&str> {
+    let rest = parse_unsigned_decimal(s)?.trim_start();
+    let rest = rest.strip_prefix(['x', 'X', '×'])?.trim_start();
+    parse_unsigned_decimal(rest)
+}
+
+/// Standalone orphaned `± <num>` line (optionally followed only by `ppm` or `%`,
+/// never a degree tolerance like `±1°` or mechanical drawing label like `X.X ±0.25`).
+fn is_orphan_pm_value(trimmed: &str) -> bool {
+    let Some(rest) = starts_with_pm_decimal(trimmed) else {
+        return false;
+    };
+    let tail = rest.trim();
+    tail.is_empty() || tail.eq_ignore_ascii_case("ppm") || tail == "%"
+}
+
+/// Standalone orphaned `<signed_num> ~ <signed_num>` line (optionally `°C`/`C`).
+fn is_orphan_tilde_range(trimmed: &str) -> bool {
+    let Some(rest) = starts_with_tilde_range(trimmed) else {
+        return false;
+    };
+    let tail = rest.trim();
+    tail.is_empty() || tail.eq_ignore_ascii_case("c") || tail.eq_ignore_ascii_case("°c")
+}
+
+/// Standalone orphaned `<num> x <num>` line (optionally `mm`).
+fn is_orphan_dim_value(trimmed: &str) -> bool {
+    let Some(rest) = starts_with_dim_pair(trimmed) else {
+        return false;
+    };
+    let tail = rest.trim();
+    tail.is_empty() || tail.eq_ignore_ascii_case("mm")
+}
+
+/// Scan `line` for keyed structured option entries `<CODE> [:|=] <VAL>` (a single
+/// extracted PDF line may pack multiple columns such as `A:± 5 A: ± 5`).
+fn scan_keyed_structured_options(
+    line: &str,
+    keyed_pm: &mut usize,
+    keyed_rng: &mut usize,
+    keyed_dim: &mut usize,
+) {
+    for (idx, ch) in line.char_indices() {
+        if ch != ':' && ch != '=' {
+            continue;
+        }
+        let before = line[..idx].trim_end();
+        let key = before
+            .rsplit(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        let key_core = key.strip_prefix('-').unwrap_or(key);
+        if key_core.is_empty()
+            || key_core.len() > 3
+            || !key_core.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let rhs = line[idx + ch.len_utf8()..].trim_start();
+        if starts_with_pm_decimal(rhs).is_some() {
+            *keyed_pm += 1;
+        } else if starts_with_tilde_range(rhs).is_some() {
+            *keyed_rng += 1;
+        } else {
+            // Optional 1..=3 letter package prefix before `<num>x<num>` (e.g. `P:XD 1.6x1.0size`).
+            let dim_start = rhs.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let prefix_len = rhs.len() - dim_start.len();
+            if prefix_len <= 3 && starts_with_dim_pair(dim_start.trim_start()).is_some() {
+                *keyed_dim += 1;
+            }
+        }
+    }
+}
+
+/// Whether `raw` shows objective text-layer evidence of a mixed text+artwork
+/// ordering-scheme table where some option-code keys were outlined as vector
+/// artwork while sibling rows of the SAME structured option-value shape
+/// survived as searchable text:
+/// - `>= 2` keyed `<CODE>[:=] ±<num>` entries AND `>= 2` orphaned standalone `±<num>` lines, OR
+/// - `>= 2` keyed `<CODE>[:=] <num>~<num>` entries AND `>= 2` orphaned standalone `<num>~<num>` lines, OR
+/// - `>= 2` keyed `<CODE>[:=] <num>x<num>` entries AND `>= 2` orphaned standalone `<num>x<num>` lines.
+///
+/// Intact text-bearing ordering schemes on pages that merely also contain
+/// mechanical drawings or title blocks never exhibit paired keyed-vs-orphaned
+/// option rows of the same value shape and therefore return `false`.
+fn page_has_partial_artwork_scheme(raw: &str) -> bool {
+    let mut keyed_pm = 0usize;
+    let mut orphan_pm = 0usize;
+    let mut keyed_rng = 0usize;
+    let mut orphan_rng = 0usize;
+    let mut keyed_dim = 0usize;
+    let mut orphan_dim = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_orphan_pm_value(trimmed) {
+            orphan_pm += 1;
+            continue;
+        }
+        if is_orphan_tilde_range(trimmed) {
+            orphan_rng += 1;
+            continue;
+        }
+        if is_orphan_dim_value(trimmed) {
+            orphan_dim += 1;
+            continue;
+        }
+        scan_keyed_structured_options(trimmed, &mut keyed_pm, &mut keyed_rng, &mut keyed_dim);
+    }
+
+    (keyed_pm >= 2 && orphan_pm >= 2)
+        || (keyed_rng >= 2 && orphan_rng >= 2)
+        || (keyed_dim >= 2 && orphan_dim >= 2)
+}
+
+/// Compact ordering-scheme evidence so `Candidate::evidence` never exceeds
+/// `max` (ABI `limits::EVIDENCE`, 8), while keeping concise `<= max` lists
+/// intact and preserving document/page and text-vs-visual distinctions.
+///
+/// 1. Deduplicate identical `(source, reference, page, is_visual, quote)`
+///    entries in first-seen order.
+/// 2. If still `> max`, group entries by `(source, reference, page, is_visual)`
+///    and join distinct quotes with `"; "` (bounded via `crate::pins::cut`).
+/// 3. If still `> max` (e.g. a scheme spanning `> max` distinct pages), keep
+///    the first `max - 1` entries and summarize the rest into the final slot.
+fn compact_scheme_evidence(evidence: Vec<Evidence>, max: usize) -> Vec<Evidence> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut deduped: Vec<Evidence> = Vec::with_capacity(evidence.len());
+    for ev in evidence {
+        let is_vis = ev.location.contains("visual review");
+        let already = deduped.iter().any(|d| {
+            d.source == ev.source
+                && d.reference == ev.reference
+                && d.page == ev.page
+                && d.location.contains("visual review") == is_vis
+                && d.quote == ev.quote
+        });
+        if !already {
+            deduped.push(ev);
+        }
+    }
+    if deduped.len() <= max {
+        return deduped;
+    }
+
+    struct Group {
+        source: Source,
+        reference: String,
+        page: u32,
+        is_visual: bool,
+        count: usize,
+        quotes: Vec<String>,
+        first_location: String,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for ev in deduped {
+        let is_visual = ev.location.contains("visual review");
+        if let Some(g) = groups.iter_mut().find(|g| {
+            g.source == ev.source
+                && g.reference == ev.reference
+                && g.page == ev.page
+                && g.is_visual == is_visual
+        }) {
+            g.count += 1;
+            if !ev.quote.is_empty() && !g.quotes.iter().any(|q| q == &ev.quote) {
+                g.quotes.push(ev.quote);
+            }
+        } else {
+            let quotes = if ev.quote.is_empty() {
+                Vec::new()
+            } else {
+                vec![ev.quote]
+            };
+            groups.push(Group {
+                source: ev.source,
+                reference: ev.reference,
+                page: ev.page,
+                is_visual,
+                count: 1,
+                quotes,
+                first_location: ev.location,
+            });
+        }
+    }
+    let mut grouped: Vec<Evidence> = groups
+        .into_iter()
+        .map(|g| {
+            let location = if g.count == 1 {
+                crate::pins::cut(g.first_location)
+            } else if g.is_visual {
+                format!("page_image visual review ({} segments)", g.count)
+            } else {
+                format!("ordering scheme ({} segments)", g.count)
+            };
+            let quote = crate::pins::cut(g.quotes.join("; "));
+            Evidence {
+                source: g.source,
+                reference: g.reference,
+                page: g.page,
+                location,
+                quote,
+            }
+        })
+        .collect();
+    if grouped.len() <= max {
+        return grouped;
+    }
+
+    let overflow = grouped.split_off(max - 1);
+    let first_ref = overflow[0].reference.clone();
+    let first_page = overflow[0].page;
+    let first_src = overflow[0].source;
+    let any_vis = overflow
+        .iter()
+        .any(|e| e.location.contains("visual review"));
+    let summary_quote = crate::pins::cut(
+        overflow
+            .iter()
+            .map(|e| format!("p.{}: {}", e.page, e.quote))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    grouped.push(Evidence {
+        source: first_src,
+        reference: first_ref,
+        page: first_page,
+        location: if any_vis {
+            format!("page_image visual review (+{} more pages)", overflow.len())
+        } else {
+            format!("ordering scheme (+{} more pages)", overflow.len())
+        },
+        quote: summary_quote,
+    });
+    grouped
 }
 
 /// Strictly verify a composed order code derived from a printed ordering scheme:
@@ -9772,14 +10070,18 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                     || (cache.is_scheme
                         && line_contains_spaced_code(&cache.raw, quote_trim).is_some()));
             let is_first_seg = non_sep_seen == 0;
+            let partial_artwork_scheme = cache.partial_artwork_scheme();
             // Per-quote `from_image` on a mixed text+artwork ordering-scheme page (H4):
-            // allowed ONLY when the exact visual quote is absent from the page's text
-            // layer, the page does not list competing sibling devices, and the visual
-            // quote structurally defines `seg_text` (or `seg_text` is a separator).
+            // allowed ONLY when the page's ordering-scheme text layer itself shows
+            // objective missing/outlined option rows (`partial_artwork_scheme`), the
+            // exact visual quote is absent from the text layer, the page does not
+            // list competing sibling devices, and the visual quote structurally
+            // defines `seg_text` (or `seg_text` is a separator).
             // Always recorded strictly as `page_image` / `ok: false` / `Status::Unverified`.
             let case_c_missing_quote = !is_whole_page_image
                 && default_is_scheme
                 && cache.is_scheme
+                && partial_artwork_scheme
                 && !competing_siblings
                 && !quote_in_text_layer
                 && (is_literal_separator(&seg_text)
@@ -9809,6 +10111,7 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
                 if !is_whole_page_image
                     && default_is_scheme
                     && cache.is_scheme
+                    && partial_artwork_scheme
                     && !competing_siblings
                     && !is_literal_separator(&seg_text)
                     && (quote_trim.is_empty()
@@ -10283,6 +10586,7 @@ fn verify_composed_scheme(state: &mut State, text: &str) -> Vec<Request> {
             Status::Settled,
         )
     };
+    let evidence = compact_scheme_evidence(evidence, crate::limits::EVIDENCE);
     settled.candidates = asked.candidates;
     settled.candidates.retain(|c| c.value != canonical);
     settled.candidates.push(Candidate {
@@ -16958,6 +17262,24 @@ mod review_tests {
             })
             .ok_or("expected recorded decision for H4")?;
         assert_eq!(rec_1827.status, Status::Unverified);
+        assert!(
+            rec_1827.check().is_ok(),
+            "H4 12-segment decision must satisfy ABI limits (<= {} evidence): {:?}",
+            crate::limits::EVIDENCE,
+            rec_1827.check()
+        );
+        let cand_1827 = rec_1827
+            .candidates
+            .iter()
+            .find(|c| c.value == "XYDBPCNANF-12.000000")
+            .ok_or("missing H4 candidate")?;
+        assert!(
+            !cand_1827.evidence.is_empty() && cand_1827.evidence.len() <= crate::limits::EVIDENCE,
+            "H4 12-segment evidence must be compacted to 1..={} entries, got {}: {:?}",
+            crate::limits::EVIDENCE,
+            cand_1827.evidence.len(),
+            cand_1827.evidence
+        );
         let ans_1827 = rec_1827.answer.as_ref().ok_or("missing H4 answer")?;
         assert_eq!(ans_1827.by, "page_image");
         assert_eq!(ans_1827.confidence, Confidence::Low);
@@ -17279,6 +17601,209 @@ mod review_tests {
             st_h5_pkg_bad.mpn.is_empty(),
             "H5 package contradiction MUST be refused"
         );
+
+        // =========================================================================
+        // v0.3.8-rc2 Blocker #1 & #2 regressions:
+        // 1. `compact_scheme_evidence` never exceeds ABI `limits::EVIDENCE` (8),
+        //    even across > 8 distinct pages.
+        // 2. `2893@r2` fake `-Z` (`from_image: true` on text-bearing p. 1) MUST be
+        //    refused, while real `-07` on artwork Table 1 (p. 6) still PASSES as
+        //    Unverified / Low / page_image / ok: false.
+        // 3. `1857@orig` fake `999` (`from_image: true` on text-bearing Ordering
+        //    Grid p. 1) MUST be refused, while real `140` still PASSES as Settled.
+        // =========================================================================
+        let multi_page_ev: Vec<Evidence> = (1..=12u32)
+            .map(|pg| Evidence {
+                source: Source::Document,
+                reference: "doc.pdf".into(),
+                page: pg,
+                location: format!("ordering scheme segment \"S{pg}\""),
+                quote: format!("S{pg}: option {pg}"),
+            })
+            .collect();
+        let compacted = compact_scheme_evidence(multi_page_ev, crate::limits::EVIDENCE);
+        assert_eq!(
+            compacted.len(),
+            crate::limits::EVIDENCE,
+            "multi-page evidence > 8 must fold cleanly to exactly {}",
+            crate::limits::EVIDENCE
+        );
+        assert!(
+            compacted
+                .iter()
+                .all(|e| e.quote.len() <= crate::limits::NAME_BYTES),
+            "compacted quotes must stay within NAME_BYTES"
+        );
+
+        let p_2893_p1_and_p6 = format!(
+            "{}\n{}",
+            page_text(
+                1,
+                "DECIMALS ANGLES\n\
+                 .XX: .01[0.3] 2\n\
+                 .XXX: .005[0.13]\n\
+                 LEAD STYLE\n\
+                 -1: -01 THRU -50 (-S, -D, -T)\n\
+                 -1=.100[2.54] FILL EVERY POSITION\n\
+                 TERMINAL SPACE SPEC.\n\
+                 ROW SPECIFICATION (SEE TABLE 2)\n\
+                 PLATING SPECIFICATION\n\
+                 TSW-XXX-XX-XXX-X-XX-XXX\n\
+                 SEE TABLE 1\n\
+                 -G: 10µ\" GOLD IN CONTACT AREA, 3µ\" GOLD ON TAIL\n\
+                 -T: MATTE TIN CONTACT AND TAIL\n\
+                 -S: 30µ\" SELECTIVE GOLD IN CONTACT AREA, MATTE TIN ON TAIL\n\
+                 -H: 30µ\" HEAVY GOLD IN CONTACT AREA, 3µ\" GOLD ON TAIL\n\
+                 -L: 10µ\" LIGHT SELECTIVE GOLD IN CONTACT AREA, MATTE TIN ON TAIL\n\
+                 -S: SINGLE\n\
+                 -D: DOUBLE\n\
+                 -T: TRIPLE\n\
+                 -BLANK= STRAIGHT\n\
+                 -RA= RIGHT ANGLE\n",
+            ),
+            page_text(
+                6,
+                "PROPRIETARY NOTE * *\n\
+                 .025 SQ 0.64 REF (TYP)\n\
+                 FIG 6 (-26 LEAD STYLE)\n\
+                 DWG. NO. TSW-XXX-XX-XXX-X-XX-XXX\n\
+                 PHONE: 812-944-6733 FAX: 812-948-5047\n",
+            ),
+        );
+        // 2893@r2 fake `-Z` on p. 1 with `from_image: true` MUST be strictly refused.
+        let (st_2893_fake_z, _) = run_scheme_with(
+            "Samtec TSW-102-07-Z-S",
+            1,
+            "",
+            2,
+            &p_2893_p1_and_p6,
+            r#"{"value":"TSW-102-07-Z-S","scheme":{"segments":[
+                {"text":"TSW","quote":"TSW-XXX-XX-XXX-X-XX-XXX","page":1},
+                {"text":"-1","quote":"-1: -01 THRU -50 (-S, -D, -T)","page":1},
+                {"text":"02","quote":"-1: -01 THRU -50 (-S, -D, -T)","page":1},
+                {"text":"-07","quote":"LEAD STYLE: SEE TABLE 1","page":6,"from_image":true},
+                {"text":"-Z","quote":"-Z: ZINC PLATING","page":1,"from_image":true},
+                {"text":"-S","quote":"-S: SINGLE","page":1}
+            ]}}"#,
+        )?;
+        assert!(
+            st_2893_fake_z.mpn.is_empty()
+                && st_2893_fake_z.note.contains("-Z")
+                && st_2893_fake_z.note.contains("without artwork/OCR evidence"),
+            "2893@r2 fake -Z on text-bearing p. 1 via from_image MUST be refused for lacking artwork/OCR evidence (got mpn={}, note={})",
+            st_2893_fake_z.mpn,
+            st_2893_fake_z.note
+        );
+        // 2893@r2 real `-07` on artwork Table 1 (p. 6) with real `-G` on p. 1 MUST PASS as Unverified!
+        let (st_2893_ok, reqs_2893_ok) = run_scheme_with(
+            "Samtec TSW-102-07-G-S",
+            1,
+            "",
+            2,
+            &p_2893_p1_and_p6,
+            r#"{"value":"TSW-102-07-G-S","scheme":{"segments":[
+                {"text":"TSW","quote":"TSW-XXX-XX-XXX-X-XX-XXX","page":1},
+                {"text":"-1","quote":"-1: -01 THRU -50 (-S, -D, -T)","page":1},
+                {"text":"02","quote":"-1: -01 THRU -50 (-S, -D, -T)","page":1},
+                {"text":"-07","quote":"LEAD STYLE: SEE TABLE 1","page":6,"from_image":true},
+                {"text":"-G","quote":"-G: 10µ\" GOLD IN CONTACT AREA, 3µ\" GOLD ON TAIL","page":1},
+                {"text":"-S","quote":"-S: SINGLE","page":1}
+            ]}}"#,
+        )?;
+        assert_eq!(
+            st_2893_ok.mpn, "TSW-102-07-G-S",
+            "2893@r2 real -07 on p. 6 artwork table must pass as Unverified (note: {})",
+            st_2893_ok.note
+        );
+        let rec_2893 = reqs_2893_ok
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded decision for 2893@r2")?;
+        assert_eq!(rec_2893.status, Status::Unverified);
+        assert!(rec_2893.check().is_ok());
+
+        // 1857@orig (GCT MEM2075): fake `999` via `from_image: true` on p. 1 MUST be strictly refused,
+        // while real `140` from Ordering Grid still PASSES as Settled / High!
+        let p_1857 = page_text(
+            1,
+            "Locating Post\n\
+             01 = With\n\
+             Packing Options\n\
+             A = Tape & Reel (1000 per Reel)\n\
+             Switch\n\
+             00 = Normally Open\n\
+             MEM2075\n\
+             Ordering Grid\n\
+             00 140 01 A\n\
+             Tolerances (Except as Noted)\n\
+             X.X ±0.25\n\
+             X.XX ±0.15\n\
+             X.XXX ±0.100\n\
+             ±1°\n\
+             MEM2075 Micro SD Memory Card Connector,1.40mm Profile\n\
+             SMT, Push-Push, with Normally open Switch\n",
+        );
+        let (st_1857_fake, _) = run_scheme_with(
+            "GCT (Global Connector Technology) MEM2075-00-999-01-A",
+            1,
+            "",
+            8,
+            &p_1857,
+            r#"{"value":"MEM2075-00-999-01-A","scheme":{"segments":[
+                {"text":"MEM2075","quote":"MEM2075 Micro SD Memory Card Connector,1.40mm Profile"},
+                {"text":"-"},
+                {"text":"00","quote":"00 = Normally Open"},
+                {"text":"-"},
+                {"text":"999","quote":"999 = Fake","from_image":true},
+                {"text":"-"},
+                {"text":"01","quote":"01 = With"},
+                {"text":"-"},
+                {"text":"A","quote":"A = Tape & Reel (1000 per Reel)"}
+            ]}}"#,
+        )?;
+        assert!(
+            st_1857_fake.mpn.is_empty()
+                && st_1857_fake.note.contains("999")
+                && st_1857_fake.note.contains("without artwork/OCR evidence"),
+            "1857@orig fake 999 via from_image on text-bearing Ordering Grid p. 1 MUST be refused for lacking artwork/OCR evidence (got mpn={}, note={})",
+            st_1857_fake.mpn,
+            st_1857_fake.note
+        );
+        let (st_1857_ok, reqs_1857_ok) = run_scheme_with(
+            "GCT (Global Connector Technology) MEM2075-00-140-01-A",
+            1,
+            "",
+            8,
+            &p_1857,
+            r#"{"value":"MEM2075-00-140-01-A","scheme":{"segments":[
+                {"text":"MEM2075","quote":"MEM2075 Micro SD Memory Card Connector,1.40mm Profile"},
+                {"text":"-"},
+                {"text":"00","quote":"00 = Normally Open"},
+                {"text":"-"},
+                {"text":"140","quote":"00 140 01 A"},
+                {"text":"-"},
+                {"text":"01","quote":"01 = With"},
+                {"text":"-"},
+                {"text":"A","quote":"A = Tape & Reel (1000 per Reel)"}
+            ]}}"#,
+        )?;
+        assert_eq!(
+            st_1857_ok.mpn, "MEM2075-00-140-01-A",
+            "1857@orig real 140 from Ordering Grid must settle cleanly (note: {})",
+            st_1857_ok.note
+        );
+        let rec_1857 = reqs_1857_ok
+            .iter()
+            .find_map(|r| match r {
+                Request::Record { decisions } => decisions.first(),
+                _ => None,
+            })
+            .ok_or("expected recorded decision for 1857@orig")?;
+        assert_eq!(rec_1857.status, Status::Settled);
+        assert!(rec_1857.check().is_ok());
 
         Ok(())
     }
