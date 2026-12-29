@@ -12,7 +12,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::unversioned::resolver::DefaultResolver;
@@ -100,8 +100,17 @@ pub enum WsRole {
 }
 
 /// Underlying stream: plain TCP (`ws://`) or `rustls` TLS via `ureq` (`wss://`).
+///
+/// Plain TCP streams stay in non-blocking mode with `SO_RCVTIMEO` / `SO_SNDTIMEO`
+/// cleared and implement deadlines in user space. On Windows Winsock, a timed-out
+/// `SO_RCVTIMEO` read leaves the TCP socket in an indeterminate state and causes
+/// subsequent I/O to fail with `WSAECONNABORTED (10053)`.
 enum WsStream {
-    Plain(TcpStream),
+    Plain {
+        stream: TcpStream,
+        read_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+    },
     Tls {
         adapter: TransportAdapter<Box<dyn Transport>>,
         read_timeout: Option<Duration>,
@@ -110,9 +119,24 @@ enum WsStream {
 }
 
 impl WsStream {
+    fn plain(stream: TcpStream) -> Self {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        let _ = stream.set_nonblocking(true);
+        Self::Plain {
+            stream,
+            read_timeout: None,
+            write_timeout: None,
+        }
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.set_read_timeout(timeout),
+            Self::Plain { read_timeout, .. } => {
+                *read_timeout = timeout;
+                Ok(())
+            }
             Self::Tls {
                 adapter,
                 read_timeout,
@@ -127,7 +151,10 @@ impl WsStream {
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.set_write_timeout(timeout),
+            Self::Plain { write_timeout, .. } => {
+                *write_timeout = timeout;
+                Ok(())
+            }
             Self::Tls {
                 adapter,
                 read_timeout,
@@ -141,8 +168,9 @@ impl WsStream {
     }
 
     fn shutdown(&mut self) {
-        if let Self::Plain(stream) = self {
-            let _ = stream.shutdown(Shutdown::Both);
+        if let Self::Plain { stream, .. } = self {
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
         }
     }
 }
@@ -163,7 +191,34 @@ fn apply_tls_timeouts(
 impl Read for WsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(stream) => stream.read(buf),
+            Self::Plain {
+                stream,
+                read_timeout,
+                ..
+            } => {
+                let deadline = read_timeout.map(|t| Instant::now() + t);
+                loop {
+                    match stream.read(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if let Some(dl) = deadline {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "WebSocket read timed out",
+                                    ));
+                                }
+                                std::thread::sleep((dl - now).min(Duration::from_millis(2)));
+                            } else {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Self::Tls { adapter, .. } => adapter.read(buf),
         }
     }
@@ -172,14 +227,68 @@ impl Read for WsStream {
 impl Write for WsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(stream) => stream.write(buf),
+            Self::Plain {
+                stream,
+                write_timeout,
+                ..
+            } => {
+                let deadline = write_timeout.map(|t| Instant::now() + t);
+                loop {
+                    match stream.write(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if let Some(dl) = deadline {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "WebSocket write timed out",
+                                    ));
+                                }
+                                std::thread::sleep((dl - now).min(Duration::from_millis(2)));
+                            } else {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Self::Tls { adapter, .. } => adapter.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.flush(),
+            Self::Plain {
+                stream,
+                write_timeout,
+                ..
+            } => {
+                let deadline = write_timeout.map(|t| Instant::now() + t);
+                loop {
+                    match stream.flush() {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if let Some(dl) = deadline {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "WebSocket flush timed out",
+                                    ));
+                                }
+                                std::thread::sleep((dl - now).min(Duration::from_millis(2)));
+                            } else {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Self::Tls { adapter, .. } => adapter.flush(),
         }
     }
@@ -324,7 +433,7 @@ impl WsConnection {
         let mut read_buf = VecDeque::with_capacity(leftover.len());
         read_buf.extend(leftover);
         Self {
-            stream: WsStream::Plain(stream),
+            stream: WsStream::plain(stream),
             role,
             read_buf,
             closed: false,
@@ -691,8 +800,7 @@ fn connect_plain(host: &str, port: u16, timeout: Duration) -> Result<WsStream, W
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(WsStream::Plain(stream));
+                return Ok(WsStream::plain(stream));
             }
             Err(err) => last_err = Some(err),
         }

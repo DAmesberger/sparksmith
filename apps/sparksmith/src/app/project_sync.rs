@@ -7471,6 +7471,9 @@ mod tests {
             "expected sign-in error naming room-42, got {:?}",
             ax.app.project_sync.coop.error
         );
+        // Wait for the background unauthenticated open to finish so step 2
+        // does not hit OpenPathRequest::Busy on slower CI runners.
+        ax.until("unauthenticated open finished", |ax| !ax.app.files.busy())?;
         ax.settle();
 
         // 2. Authenticated open binds awaiting_path, and once OpenPath loads the
