@@ -267,7 +267,7 @@
   },
   {
     "id": "entry/assist.file_read",
-    "title": "Read lines of a text file in a granted folder",
+    "title": "Read a text file in a granted folder",
     "summary": "Read a bounded slice of lines from a text file inside a granted folder.",
     "since": "0.3.8",
     "facts": {

@@ -186,7 +186,17 @@ impl HelpSheet {
         self.open = true;
     }
     pub(super) fn open_topic(&mut self, topic: &str) -> bool {
-        self.focus = true;
+        self.open_topic_with_focus(topic, true)
+    }
+
+    /// Open `topic` passively (e.g. automatic first-board guide on Start
+    /// offline) without stealing keyboard focus into the Help search box (`F21`).
+    pub(super) fn open_topic_passive(&mut self, topic: &str) -> bool {
+        self.open_topic_with_focus(topic, false)
+    }
+
+    fn open_topic_with_focus(&mut self, topic: &str, focus_search: bool) -> bool {
+        self.focus = focus_search;
         if let Ok(id) = topic.parse::<HelpId>() {
             self.visit(Page {
                 location: Location::Topic(id),
@@ -1193,5 +1203,71 @@ mod inline_code_tests {
         assert_eq!(joined, "Use GND and 3V3 nets.");
         assert!(!joined.contains('`'), "literal backticks must not render");
         assert!(has_mono, "inline code spans must render in monospace");
+    }
+
+    /// F21: Automatic first-board guide open from Home "Start offline" MUST NOT
+    /// capture Help search focus so pressing `P` immediately opens Place on the
+    /// Schematic canvas. Explicit Help search MUST capture focus and `P`.
+    #[test]
+    fn f21_automatic_guide_open_keeps_canvas_shortcuts_while_explicit_help_captures_search()
+    -> crate::app::ax_harness::Fallible {
+        use crate::app::ax_harness::Ax;
+        use crate::shell::Workspace;
+        use egui::accesskit::Role;
+
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(crate::file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.project_sync.set_test_signed_in_handle(None);
+        ax.app.enter_home();
+        ax.settle();
+
+        // 1. Click "Start offline" -> enters Schematic with first-board guide open passively.
+        ax.click(Role::Button, "Start offline")?;
+        ax.settle();
+        assert_eq!(ax.app.workspace, Workspace::Schematic);
+        assert!(ax.app.help.open, "first-board guide should be open");
+        assert!(
+            !ax.ctx.memory(|m| m.has_focus(Id::unique("help-search"))),
+            "automatic guide open must NOT focus Help search box"
+        );
+
+        // Press `P` with NO intervening click -> opens Schematic Place palette, does NOT type into Help.
+        ax.key(egui::Key::P);
+        ax.type_text("p");
+        ax.settle();
+        assert!(
+            ax.app.schematic.palette_ref().is_open(),
+            "pressing P after Start offline must open the Schematic Place palette"
+        );
+        assert!(
+            ax.app.help.page.query.is_empty(),
+            "Help search must not capture P on automatic guide open: {:?}",
+            ax.app.help.page.query
+        );
+
+        // Close Place palette (first Esc clears the typed "p" query, second Esc
+        // closes the palette), then open Help explicitly -> Help search DOES
+        // take focus and captures typing.
+        ax.key(egui::Key::Escape);
+        ax.settle();
+        ax.key(egui::Key::Escape);
+        ax.settle();
+        assert!(!ax.app.schematic.palette_ref().is_open());
+
+        ax.app.help.open_topic("guide/first-board");
+        ax.settle();
+        assert!(
+            ax.ctx.memory(|m| m.has_focus(Id::unique("help-search"))),
+            "explicit Help open must focus Help search box"
+        );
+        ax.key(egui::Key::P);
+        ax.type_text("p");
+        ax.settle();
+        assert!(
+            !ax.app.schematic.palette_ref().is_open(),
+            "explicit Help search focus must keep P out of the Schematic canvas"
+        );
+        assert_eq!(ax.app.help.page.query, "p");
+        Ok(())
     }
 }

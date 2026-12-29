@@ -466,7 +466,7 @@
                 "required": false
               }
             ],
-            "description": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
+            "description": "Design a complete PCB end to end: data collection, requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
             "name": "build_board",
             "title": "Build board"
           },

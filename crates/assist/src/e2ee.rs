@@ -2962,7 +2962,64 @@ mod tests {
     use sparksmith_hub_contract::ids::ContentHash;
     use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut chunk) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) | Err(_) => return String::from_utf8_lossy(&raw).into_owned(),
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+            if raw.len() > 256 * 1024 {
+                break raw.len();
+            }
+        };
+        if header_end + 4 <= raw.len() {
+            let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_len: usize = header_text
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let total_needed = header_end + 4 + content_len;
+            while raw.len() < total_needed {
+                match stream.read(&mut chunk) {
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn write_http_response(stream: &mut TcpStream, body: &str) {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut drain = [0u8; 256];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    }
 
     #[test]
     fn aes_gcm_encrypt_decrypt_round_trip_and_aad_binding() -> Result<(), Box<dyn std::error::Error>>
@@ -3168,18 +3225,12 @@ mod tests {
             ];
             for (expected_prefix, body) in responses {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream);
                     assert!(
                         req.starts_with(expected_prefix),
                         "expected {expected_prefix}, got {req}"
                     );
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes());
+                    write_http_response(&mut stream, &body);
                 }
             }
         });

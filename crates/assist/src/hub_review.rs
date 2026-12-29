@@ -30,13 +30,13 @@ pub use sparksmith_hub_contract::issues::{
 };
 pub use sparksmith_hub_contract::publish::{EntryId, EntryRef, Page};
 pub use sparksmith_hub_contract::review::{
-    CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DocAsset, DocAssetReply,
-    DocSlug, NoteReply, NoteReplyEnvelope, NoteSeverity, NoteStatus, NoteStatusFilter,
-    NoteStatusReply, NoteView, ProjectNote, ProjectNoteReply, ProjectNotesReply, ProjectReview,
-    ProjectReviewReply, ProjectReviewsQuery, ProjectReviewsReply, ResearchDoc, ResearchDocReply,
-    ResearchDocSummary, ResearchDocsReply, ReviewDecision, ReviewDiscipline,
-    UpdateNoteStatusRequest, UpsertDocRequest, WorkspaceReviewCounts, WorkspaceRole,
-    WorkspaceSummary,
+    CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DeleteDocQuery, DocAsset,
+    DocAssetReply, DocSlug, DocWriteCondition, NoteReply, NoteReplyEnvelope, NoteSeverity,
+    NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView, ProjectNote, ProjectNoteReply,
+    ProjectNotesReply, ProjectReview, ProjectReviewReply, ProjectReviewsQuery, ProjectReviewsReply,
+    ResearchDoc, ResearchDocReply, ResearchDocSummary, ResearchDocsReply, ReviewDecision,
+    ReviewDiscipline, UpdateNoteStatusRequest, UpsertDocRequest, WorkspaceReviewCounts,
+    WorkspaceRole, WorkspaceSummary,
 };
 
 /// Default silence timeout for Hub workspace/review/org HTTP requests.
@@ -90,6 +90,32 @@ impl HubError {
                 code: Some(c),
                 ..
             } if c == codes::ORG_FILES_CONFLICT
+        )
+    }
+
+    /// True when the server refused a research doc write or delete due to an
+    /// optimistic concurrency mismatch (`409 doc.conflict`).
+    pub fn is_doc_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 409,
+                code: Some(c),
+                ..
+            } if c == codes::DOC_CONFLICT
+        )
+    }
+
+    /// True when the server refused a `create_only` research doc write because
+    /// the slug already exists (`409 doc.slug_exists`).
+    pub fn is_doc_slug_exists(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 409,
+                code: Some(c),
+                ..
+            } if c == codes::DOC_SLUG_EXISTS
         )
     }
 }
@@ -590,19 +616,31 @@ impl HubReviewClient {
     }
 
     /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` (`Editor+`, max 512 KiB)
+    /// guarded by an explicit [`DocWriteCondition`] (`CreateOnly` or `ExpectedUpdatedAt`).
     pub fn upsert_doc(
         &self,
         project: &ProjectRef,
         slug: &DocSlug,
         title: &str,
         body_md: &str,
+        condition: DocWriteCondition,
     ) -> Result<ResearchDoc, HubError> {
+        let req = UpsertDocRequest::with_condition(title, body_md, condition);
+        self.upsert_doc_request(project, slug, &req)
+    }
+
+    /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` with a validated
+    /// [`UpsertDocRequest`]. Refuses unguarded writes locally before hitting the wire.
+    pub fn upsert_doc_request(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        req: &UpsertDocRequest,
+    ) -> Result<ResearchDoc, HubError> {
+        req.check().map_err(|e| HubError::Config(e.to_string()))?;
         let route = Route::UpsertProjectDoc(project.clone(), slug.clone());
-        let body = serde_json::to_vec(&UpsertDocRequest {
-            title: title.to_owned(),
-            body_md: body_md.to_owned(),
-        })
-        .map_err(|e| HubError::Config(format!("cannot encode research doc: {e}")))?;
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode research doc: {e}")))?;
         if (body.len() as u64) > MAX_RESEARCH_DOC_BYTES {
             return Err(HubError::Config(format!(
                 "research doc exceeds {} bytes",
@@ -613,10 +651,51 @@ impl HubReviewClient {
         Ok(reply.doc)
     }
 
-    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}` (`Editor+`)
-    pub fn delete_doc(&self, project: &ProjectRef, slug: &DocSlug) -> Result<(), HubError> {
+    /// Create a new research document (`create_only: true`, refusing slug collisions
+    /// with `409 doc.slug_exists`).
+    pub fn create_doc(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        title: &str,
+        body_md: &str,
+    ) -> Result<ResearchDoc, HubError> {
+        self.upsert_doc(project, slug, title, body_md, DocWriteCondition::CreateOnly)
+    }
+
+    /// Update an existing research document guarded by its last loaded
+    /// `updated_at` timestamp (refusing concurrent edits with `409 doc.conflict`).
+    pub fn update_doc(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        title: &str,
+        body_md: &str,
+        expected_updated_at: u64,
+    ) -> Result<ResearchDoc, HubError> {
+        self.upsert_doc(
+            project,
+            slug,
+            title,
+            body_md,
+            DocWriteCondition::ExpectedUpdatedAt(expected_updated_at),
+        )
+    }
+
+    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}?expected_updated_at={expected_updated_at}` (`Editor+`)
+    /// guarded by the document's last loaded `updated_at` timestamp.
+    pub fn delete_doc(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        expected_updated_at: u64,
+    ) -> Result<(), HubError> {
         let route = Route::DeleteProjectDoc(project.clone(), slug.clone());
-        let _ = self.transport.request(&route, None, &[])?;
+        let query = DeleteDocQuery::if_updated_at(expected_updated_at);
+        let target = query.append_to_path(&route.path());
+        let _ =
+            self.transport
+                .request_raw(route.method(), &target, None, &[], route.max_reply())?;
         Ok(())
     }
 
@@ -669,7 +748,12 @@ impl HubReviewClient {
 
     /// `GET /v1/account/ai/preferences`
     pub fn fetch_account_ai_preferences(&self) -> Result<AccountAiPreferences, HubError> {
-        self.transport.json(&Route::AccountAiPreferences, None)
+        let prefs: AccountAiPreferences =
+            self.transport.json(&Route::AccountAiPreferences, None)?;
+        prefs
+            .check()
+            .map_err(|e| HubError::Http(format!("invalid AI preferences from Hub: {e}")))?;
+        Ok(prefs)
     }
 
     /// Offline-safe wrapper returning `None` when offline or unsigned-in.
@@ -685,7 +769,11 @@ impl HubReviewClient {
         let route = Route::UpdateAccountAiPreferences;
         let body = serde_json::to_vec(&UpdateAccountAiPreferences { ai_mode })
             .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
-        self.transport.json(&route, Some(&body))
+        let prefs: AccountAiPreferences = self.transport.json(&route, Some(&body))?;
+        prefs
+            .check()
+            .map_err(|e| HubError::Http(format!("invalid AI preferences from Hub: {e}")))?;
+        Ok(prefs)
     }
 
     /// `GET /v1/projects/{publisher}/{project}/ai/preferences`
@@ -1180,7 +1268,13 @@ mod tests {
         let doc = client.get_doc(&pref, &slug)?;
         assert_eq!(doc.assets.len(), 1);
 
-        let err = match client.upsert_doc(&pref, &slug, "Power Tree", "# Updated") {
+        let err = match client.upsert_doc(
+            &pref,
+            &slug,
+            "Power Tree",
+            "# Updated",
+            DocWriteCondition::ExpectedUpdatedAt(doc.updated_at),
+        ) {
             Err(e) => e,
             Ok(_) => return Err("expected 403 collab.read_only".into()),
         };
@@ -1191,7 +1285,7 @@ mod tests {
         assert_eq!(asset.id, 9);
         let bytes = client.download_doc_asset(&pref, &slug, 9)?;
         assert_eq!(bytes, b"%PDF");
-        client.delete_doc(&pref, &slug)?;
+        client.delete_doc(&pref, &slug, doc.updated_at)?;
 
         let recorded = handle.join().map_err(|_| "server thread panicked")?;
         assert_eq!(recorded.len(), 14);
@@ -1206,6 +1300,21 @@ mod tests {
         assert_eq!(
             (recorded[5].method.as_str(), recorded[5].target.as_str()),
             ("DELETE", "/v1/projects/acme/flight-ctrl/notes/1")
+        );
+        assert_eq!(
+            (recorded[10].method.as_str(), recorded[10].target.as_str()),
+            ("PUT", "/v1/projects/acme/flight-ctrl/docs/power-tree")
+        );
+        assert_eq!(
+            recorded[10].body,
+            br##"{"title":"Power Tree","body_md":"# Updated","expected_updated_at":1765200200}"##
+        );
+        assert_eq!(
+            (recorded[13].method.as_str(), recorded[13].target.as_str()),
+            (
+                "DELETE",
+                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200200"
+            )
         );
         assert!(
             recorded[11]
@@ -1388,6 +1497,82 @@ mod tests {
                 .headers
                 .iter()
                 .any(|(k, v)| k == "x-sparksmith-client" && v == "desktop/0.1.0-beta.2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_doc_create_update_conflict_and_delete_wire_exact() -> TestResult {
+        let doc_v1 = r##"{ "doc": { "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "v1", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200100, "assets": [] } }"##;
+        let slug_exists =
+            r#"{ "error": { "code": "doc.slug_exists", "message": "Slug exists." } }"#;
+        let doc_conflict =
+            r#"{ "error": { "code": "doc.conflict", "message": "Stale version." } }"#;
+
+        let (base, handle) = run_mock_server(vec![
+            (200, "application/json", doc_v1.as_bytes().to_vec()),
+            (409, "application/json", slug_exists.as_bytes().to_vec()),
+            (409, "application/json", doc_conflict.as_bytes().to_vec()),
+            (409, "application/json", doc_conflict.as_bytes().to_vec()),
+        ])?;
+
+        let client = HubReviewClient::new(&base, Secret::new("ssp_doc_tok").ok_or("tok")?)?;
+        let pref = sample_project()?;
+        let slug = DocSlug::parse("power-tree").ok_or("slug")?;
+
+        // 1. Create sends create_only: true.
+        let created = client.create_doc(&pref, &slug, "Power Tree", "v1")?;
+        assert_eq!(created.updated_at, 1_765_200_100);
+
+        // 2. Duplicate create surfaces 409 doc.slug_exists.
+        let dup_err = client
+            .create_doc(&pref, &slug, "Power Tree", "dup")
+            .err()
+            .ok_or("expected 409 doc.slug_exists")?;
+        assert!(dup_err.is_doc_slug_exists());
+
+        // 3. Stale update sends expected_updated_at and surfaces 409 doc.conflict.
+        let stale_err = client
+            .update_doc(&pref, &slug, "Power Tree", "stale", 1_765_200_099)
+            .err()
+            .ok_or("expected 409 doc.conflict")?;
+        assert!(stale_err.is_doc_conflict());
+
+        // 4. Stale delete sends ?expected_updated_at=... and surfaces 409 doc.conflict.
+        let del_err = client
+            .delete_doc(&pref, &slug, 1_765_200_099)
+            .err()
+            .ok_or("expected 409 doc.conflict on delete")?;
+        assert!(del_err.is_doc_conflict());
+
+        // 5. Unguarded UpsertDocRequest is refused client-side before any HTTP call.
+        let unguarded = UpsertDocRequest {
+            title: "Power Tree".into(),
+            body_md: "unguarded".into(),
+            create_only: false,
+            expected_updated_at: None,
+        };
+        assert!(matches!(
+            client.upsert_doc_request(&pref, &slug, &unguarded),
+            Err(HubError::Config(_))
+        ));
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[0].body,
+            br#"{"title":"Power Tree","body_md":"v1","create_only":true}"#
+        );
+        assert_eq!(
+            recorded[2].body,
+            br#"{"title":"Power Tree","body_md":"stale","expected_updated_at":1765200099}"#
+        );
+        assert_eq!(
+            (recorded[3].method.as_str(), recorded[3].target.as_str()),
+            (
+                "DELETE",
+                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200099"
+            )
         );
         Ok(())
     }

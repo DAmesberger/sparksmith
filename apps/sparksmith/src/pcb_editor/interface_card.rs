@@ -169,15 +169,197 @@ pub(super) enum ReviewKind {
     },
 }
 
+type ReroutePlanResult = Result<
+    (
+        Vec<Operation>,
+        Option<sparksmith_core::layout::autoroute::AutorouteReport>,
+    ),
+    String,
+>;
+
+/// Lifecycle of a deferred linked-design reroute queued by "Update & Reroute".
+enum PendingReroutePhase {
+    /// Waiting for the emitted `assembly.record_update` operation to land at
+    /// `expected_revision` with the confirmed linked-design hash.
+    WaitingForUpdate { wait_frames: u8 },
+    /// Planning the reroute operations off the UI thread against
+    /// `expected_revision`.
+    Planning(std::sync::mpsc::Receiver<ReroutePlanResult>),
+}
+
 /// Deferred reroute / refill queued by "Update & Reroute" until the preceding
-/// `assembly.record_update` operation has been applied to `Engine`.
+/// `assembly.record_update` operation has landed at its exact revision and
+/// planning finishes off the UI thread.
 struct PendingReroute {
-    after_revision: u64,
+    link_id: AssemblyLinkId,
+    expected_link_hash: Option<sparksmith_core::ContentHash>,
+    base_revision: u64,
+    expected_revision: u64,
     affected_nets: Vec<Id>,
     refill_stale: bool,
-    queued: VecDeque<Operation>,
-    planned: bool,
-    net_count: usize,
+    phase: PendingReroutePhase,
+}
+
+/// One atomic reroute batch ready to commit in a single hosted undo step at
+/// `expected_revision`, together with the engine report for accurate feedback.
+pub(crate) struct PendingRerouteBatch {
+    pub(crate) expected_revision: u64,
+    pub(crate) ops: Vec<Operation>,
+    pub(crate) report: Option<sparksmith_core::layout::autoroute::AutorouteReport>,
+    pub(crate) refill_only: bool,
+}
+
+/// Plan the operations needed to unroute/re-route `affected_nets` and refill
+/// any stale copper fills on `project`. Shared by both the resize banner and
+/// the linked-design "Update & Reroute" action (`F5`).
+pub(crate) fn plan_reroute_operations(
+    project: &Project,
+    affected_nets: &[Id],
+    refill_stale_fills: bool,
+) -> Result<
+    (
+        Vec<Operation>,
+        Option<sparksmith_core::layout::autoroute::AutorouteReport>,
+    ),
+    String,
+> {
+    use sparksmith_core::layout;
+    use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
+
+    let nets: Vec<Id> = affected_nets
+        .iter()
+        .copied()
+        .filter(|id| project.net(*id).is_some())
+        .collect();
+    let has_fills = !project.fills.is_empty();
+    let mut ops: Vec<Operation> = Vec::new();
+    let mut report = None;
+    if !nets.is_empty() {
+        project.rules.require().map_err(|e| e.to_string())?;
+        let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
+        let brief = layout::autoroute::AutorouteBrief {
+            nets,
+            rip_up_existing: true,
+            ..Default::default()
+        };
+        let strategy = sparksmith_io::shipped::load_routing_strategy();
+        let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
+            project,
+            &brief,
+            &profile,
+            strategy.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let need_refill = (plan.refill_pours || refill_stale_fills) && has_fills;
+        let (plan_ops, plan_report) = plan.into_operations_with_report(need_refill);
+        ops = plan_ops;
+        report = Some(plan_report);
+    } else if refill_stale_fills && has_fills {
+        ops.push(Operation::Fill(FillCommand::Refill {
+            target: RefillTarget::Stale,
+        }));
+    }
+    Ok((ops, report))
+}
+
+/// Apply a pre-planned reroute operation batch to `engine` atomically as a
+/// single hosted undo step, strictly bound to `expected_revision` (`F5`).
+///
+/// If an intervening edit changed `engine.revision()`, returns an error
+/// without mutating the document. If any operation in `ops` fails,
+/// `Engine::apply_all_hosted` rolls back the entire batch leaving zero
+/// partial reroute edits.
+pub(crate) fn apply_reroute_batch(
+    engine: &mut Engine,
+    expected_revision: u64,
+    ops: Vec<Operation>,
+) -> Result<bool, String> {
+    if engine.revision() != expected_revision {
+        return Err(format!(
+            "board changed before re-route could apply (expected revision {expected_revision}, now {})",
+            engine.revision()
+        ));
+    }
+    if ops.is_empty() {
+        return Ok(false);
+    }
+    let evaluators = sparksmith_core::Evaluators {
+        footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+        board: crate::pcb_editor::board_shape::host_evaluator(),
+    };
+    engine
+        .apply_all_hosted(expected_revision, ops, evaluators)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Format an accurate user-facing toast `(level, message)` from an
+/// [`sparksmith_core::layout::autoroute::AutorouteReport`] without ever
+/// claiming full success when nets or connections remain open (`F5`).
+pub(crate) fn reroute_outcome_toast(
+    action_prefix: &str,
+    refill_only_msg: &str,
+    report: Option<&sparksmith_core::layout::autoroute::AutorouteReport>,
+    refill_only: bool,
+) -> (Level, String) {
+    match report {
+        Some(r) if r.nets_open > 0 || r.open_connections > 0 => {
+            let routed = r.nets_routed;
+            let total = r.nets_total.max(routed + r.nets_open);
+            let open_nets = r.nets_open;
+            let open_conns = r.open_connections;
+            let net_noun = if open_nets == 1 { "net" } else { "nets" };
+            let conn_noun = if open_conns == 1 {
+                "connection"
+            } else {
+                "connections"
+            };
+            let detail = if open_nets > 0 && open_conns > 0 {
+                format!("{open_nets} {net_noun} ({open_conns} {conn_noun}) still open")
+            } else if open_nets > 0 {
+                format!("{open_nets} {net_noun} still open")
+            } else {
+                format!("{open_conns} {conn_noun} still open")
+            };
+            let msg = if action_prefix.is_empty() {
+                format!("Routed {routed} of {total} affected nets; {detail}")
+            } else {
+                format!("{action_prefix}: routed {routed} of {total} affected nets; {detail}")
+            };
+            (Level::Warning, msg)
+        }
+        Some(r) if r.nets_routed > 0 => {
+            let n = r.nets_routed;
+            let noun = if n == 1 { "net" } else { "nets" };
+            let msg = if action_prefix.is_empty() {
+                format!("Re-routed {n} affected {noun}")
+            } else {
+                format!("{action_prefix} and re-routed {n} affected {noun}")
+            };
+            (Level::Ok, msg)
+        }
+        Some(_) => {
+            if refill_only {
+                (Level::Ok, refill_only_msg.to_owned())
+            } else if action_prefix.is_empty() {
+                (Level::Info, "No affected nets needed re-routing".into())
+            } else {
+                (
+                    Level::Info,
+                    format!("{action_prefix}; no affected nets needed re-routing"),
+                )
+            }
+        }
+        None => {
+            if refill_only {
+                (Level::Ok, refill_only_msg.to_owned())
+            } else if action_prefix.is_empty() {
+                (Level::Info, "No affected nets needed re-routing".into())
+            } else {
+                (Level::Ok, action_prefix.to_owned())
+            }
+        }
+    }
 }
 
 /// The interface's desktop state (`PcbEditor::interface`).
@@ -205,8 +387,10 @@ pub(super) struct InterfaceUi {
     /// so editing multiple linked designs inside the same debounce window queues
     /// every link without dropping any.
     pending_reloads: VecDeque<(AssemblyLinkId, sparksmith_io::assembly_link::FileStamp)>,
-    /// Deferred reroute operations queued by "Update & Reroute".
+    /// Deferred reroute planning queued by "Update & Reroute".
     pending_reroute: Option<PendingReroute>,
+    /// Completed atomic reroute batch waiting for the host to commit in one undo step.
+    ready_reroute_batch: Option<PendingRerouteBatch>,
     /// Debounced multi-link file-mtime watcher for live change detection.
     watch: sparksmith_io::assembly_link::LinkedDesignWatch,
     /// A design file was just chosen: preview against it next frame.
@@ -832,62 +1016,160 @@ impl PcbEditor {
         datum_paint::paint(painter, surface, &rows);
     }
 
+    /// Claim an atomic linked-design reroute batch ready to commit in one undo
+    /// step (`F5`).
+    pub fn take_reroute_batch(&mut self) -> Option<PendingRerouteBatch> {
+        self.interface.ready_reroute_batch.take()
+    }
+
     /// Take what the interface's requests gave back: an operation to apply
-    /// now (a publish's record, a linked design's read, or a queued reroute
-    /// step), once per result. Watched linked-design changes always open the
-    /// reviewed impact preview and are never applied silently.
+    /// now (a publish's record or a linked design's read), once per result.
+    /// Deferred linked-design reroutes are planned off the UI thread against
+    /// the confirmed update revision and exposed as one atomic batch via
+    /// [`Self::take_reroute_batch`]. Watched linked-design changes always open
+    /// the reviewed impact preview and are never applied silently.
     pub(super) fn interface_poll(
         &mut self,
         ctx: &egui::Context,
         engine: &Engine,
     ) -> Option<Operation> {
         self.poll_picker();
-        // Drain any deferred reroute/refill queued by "Update & Reroute" once
-        // the preceding `assembly.record_update` has advanced the engine revision.
-        if let Some(mut pending) = self.interface.pending_reroute.take() {
-            if engine.revision() > pending.after_revision {
-                if !pending.planned {
-                    pending.planned = true;
-                    match plan_update_reroute_ops(
-                        engine.project(),
-                        &pending.affected_nets,
-                        pending.refill_stale,
-                    ) {
-                        Ok(ops) => {
-                            pending.queued.extend(ops);
-                        }
-                        Err(err) => {
+        // Advance any deferred reroute/refill queued by "Update & Reroute" once
+        // the preceding `assembly.record_update` has landed at its exact
+        // expected revision.
+        if let Some(pending) = self.interface.pending_reroute.take() {
+            let rev = engine.revision();
+            match pending.phase {
+                PendingReroutePhase::WaitingForUpdate { wait_frames } => {
+                    if rev == pending.expected_revision {
+                        let confirmed = pending.expected_link_hash.as_ref().is_none_or(|hash| {
+                            engine
+                                .project()
+                                .assembly_links
+                                .iter()
+                                .any(|l| l.id == pending.link_id && l.file_sha256 == *hash)
+                        });
+                        if !confirmed {
                             toast::post(
                                 ctx,
                                 Level::Warning,
-                                format!("Updated, but could not re-route affected nets: {err}"),
+                                "Skipped automatic re-route because the board changed before the linked update landed",
                                 Vec::new(),
                             );
+                        } else {
+                            let project = engine.project().clone();
+                            let affected_nets = pending.affected_nets.clone();
+                            let refill_stale = pending.refill_stale;
+                            let wake = ctx.clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let spawned = std::thread::Builder::new()
+                                .name("linked-update-reroute".into())
+                                .spawn(sparksmith_core::library::standards::carried(move || {
+                                    let res = plan_reroute_operations(
+                                        &project,
+                                        &affected_nets,
+                                        refill_stale,
+                                    );
+                                    let _ = tx.send(res);
+                                    wake.request_repaint();
+                                }));
+                            match spawned {
+                                Ok(_) => {
+                                    self.interface.pending_reroute = Some(PendingReroute {
+                                        phase: PendingReroutePhase::Planning(rx),
+                                        ..pending
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Err(err) => {
+                                    toast::post(
+                                        ctx,
+                                        Level::Warning,
+                                        format!(
+                                            "Updated from linked design, but could not start re-route planner: {err}"
+                                        ),
+                                        Vec::new(),
+                                    );
+                                }
+                            }
+                        }
+                    } else if rev > pending.expected_revision {
+                        toast::post(
+                            ctx,
+                            Level::Warning,
+                            "Updated from linked design, but skipped automatic re-route because the board changed before re-routing could run",
+                            Vec::new(),
+                        );
+                    } else if rev == pending.base_revision && wait_frames < 2 {
+                        self.interface.pending_reroute = Some(PendingReroute {
+                            phase: PendingReroutePhase::WaitingForUpdate {
+                                wait_frames: wait_frames + 1,
+                            },
+                            ..pending
+                        });
+                        ctx.request_repaint();
+                    }
+                    // Otherwise the update did not land (e.g. refused); drop silently.
+                }
+                PendingReroutePhase::Planning(rx) => {
+                    if rev != pending.expected_revision {
+                        toast::post(
+                            ctx,
+                            Level::Warning,
+                            "Updated from linked design, but skipped automatic re-route because the board changed while planning",
+                            Vec::new(),
+                        );
+                    } else {
+                        match rx.try_recv() {
+                            Ok(Ok((ops, report))) => {
+                                let refill_only = report.is_none() && pending.refill_stale;
+                                if ops.is_empty() {
+                                    let (level, msg) = reroute_outcome_toast(
+                                        "Updated from linked design",
+                                        "Updated from linked design and refilled stale copper",
+                                        report.as_ref(),
+                                        false,
+                                    );
+                                    toast::post(ctx, level, msg, Vec::new());
+                                } else {
+                                    self.interface.ready_reroute_batch =
+                                        Some(PendingRerouteBatch {
+                                            expected_revision: pending.expected_revision,
+                                            ops,
+                                            report,
+                                            refill_only,
+                                        });
+                                    ctx.request_repaint();
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                toast::post(
+                                    ctx,
+                                    Level::Warning,
+                                    format!(
+                                        "Updated from linked design, but could not re-route affected nets: {err}"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                self.interface.pending_reroute = Some(PendingReroute {
+                                    phase: PendingReroutePhase::Planning(rx),
+                                    ..pending
+                                });
+                                ctx.request_repaint();
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                toast::post(
+                                    ctx,
+                                    Level::Warning,
+                                    "Updated from linked design, but re-route planning stopped unexpectedly",
+                                    Vec::new(),
+                                );
+                            }
                         }
                     }
                 }
-                if let Some(op) = pending.queued.pop_front() {
-                    let more = !pending.queued.is_empty();
-                    if more {
-                        self.interface.pending_reroute = Some(pending);
-                        ctx.request_repaint();
-                    } else {
-                        let msg = if pending.net_count > 0 {
-                            let n = pending.net_count;
-                            format!(
-                                "Updated from linked design and re-routed {n} affected net{}",
-                                if n == 1 { "" } else { "s" }
-                            )
-                        } else {
-                            "Updated from linked design and refilled stale copper".into()
-                        };
-                        toast::post(ctx, Level::Ok, msg, Vec::new());
-                    }
-                    return Some(op);
-                }
-            } else {
-                self.interface.pending_reroute = Some(pending);
-                ctx.request_repaint();
             }
         }
         if let Some((reloading_link, stamp, running)) = &mut self.interface.reloading
@@ -1072,14 +1354,25 @@ impl PcbEditor {
                             && let Some(impact) = impact
                             && (!impact.affected_nets.is_empty() || impact.stale_fills > 0)
                         {
-                            let net_count = impact.affected_nets.len();
+                            let expected_link_hash = match &operation {
+                                Operation::Assembly(
+                                    sparksmith_core::interface::assembly_link::AssemblyCommand::RecordUpdate {
+                                        link,
+                                        read,
+                                        ..
+                                    },
+                                ) if *link == link_id => Some(read.file_sha256),
+                                _ => None,
+                            };
+                            let base_revision = engine.revision();
                             self.interface.pending_reroute = Some(PendingReroute {
-                                after_revision: engine.revision(),
+                                link_id,
+                                expected_link_hash,
+                                base_revision,
+                                expected_revision: base_revision + 1,
                                 affected_nets: impact.affected_nets,
                                 refill_stale: impact.stale_fills > 0,
-                                queued: VecDeque::new(),
-                                planned: false,
-                                net_count,
+                                phase: PendingReroutePhase::WaitingForUpdate { wait_frames: 0 },
                             });
                             ctx.request_repaint();
                         } else {
@@ -2319,50 +2612,6 @@ impl PcbEditor {
     }
 }
 
-/// Plan the operations needed to re-route `affected_nets` and refill stale
-/// copper fills after an assembly link update ("Update & Reroute").
-fn plan_update_reroute_ops(
-    project: &Project,
-    affected_nets: &[Id],
-    refill_stale: bool,
-) -> Result<Vec<Operation>, String> {
-    use sparksmith_core::layout;
-    use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
-
-    let nets: Vec<Id> = affected_nets
-        .iter()
-        .copied()
-        .filter(|id| project.net(*id).is_some())
-        .collect();
-    let has_fills = !project.fills.is_empty();
-    if !nets.is_empty() {
-        project.rules.require().map_err(|e| e.to_string())?;
-        let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
-        let brief = layout::autoroute::AutorouteBrief {
-            nets,
-            rip_up_existing: true,
-            ..Default::default()
-        };
-        let strategy = sparksmith_io::shipped::load_routing_strategy();
-        let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
-            project,
-            &brief,
-            &profile,
-            strategy.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
-        let need_refill = (plan.refill_pours || refill_stale) && has_fills;
-        return Ok(plan.into_operations(need_refill));
-    }
-    let mut ops = Vec::new();
-    if refill_stale && has_fills {
-        ops.push(Operation::Fill(FillCommand::Refill {
-            target: RefillTarget::Stale,
-        }));
-    }
-    Ok(ops)
-}
-
 /// The preview's text for Copy report.
 /// Each item both the board and the linked design changed: what each side
 /// did, and which side wins (`choices`, one per conflict).
@@ -2506,6 +2755,143 @@ mod empty_board_interface_tests {
             "Redundant single nested BOARD group must be dropped on empty board: {texts:?}"
         );
         assert!(texts.iter().any(|t| t == "AUTOMATIC"), "{texts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn f5_linked_reroute_plans_atomic_batch_and_undoes_in_single_step()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = Engine::demo()?;
+        // Pick a real two-pad net on the demo board so autoroute planning produces
+        // non-empty copper edits to commit atomically.
+        let pads = sparksmith_core::layout::pads(engine.project());
+        let mut counts = std::collections::BTreeMap::<Id, usize>::new();
+        for pad in &pads {
+            *counts.entry(pad.net).or_default() += 1;
+        }
+        let net = counts
+            .into_iter()
+            .find_map(|(id, n)| (n >= 2).then_some(id))
+            .ok_or("demo board net with at least 2 pads")?;
+        let base_rev = engine.revision();
+        let expected_rev = base_rev + 1;
+
+        let ctx = egui::Context::default();
+        let mut editor = PcbEditor::default();
+        editor.interface.pending_reroute = Some(PendingReroute {
+            link_id: AssemblyLinkId(1),
+            expected_link_hash: None,
+            base_revision: base_rev,
+            expected_revision: expected_rev,
+            affected_nets: vec![net],
+            refill_stale: false,
+            phase: PendingReroutePhase::WaitingForUpdate { wait_frames: 0 },
+        });
+
+        // Simulate the linked update landing and advancing revision by exactly 1.
+        engine.apply(
+            base_rev,
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "After linked update".into(),
+                },
+            ),
+        )?;
+        assert_eq!(engine.revision(), expected_rev);
+
+        // interface_poll must NOT emit individual routing ops; it plans off-thread
+        // and delivers one atomic PendingRerouteBatch.
+        let mut batch = None;
+        for _ in 0..200 {
+            let single = editor.interface_poll(&ctx, &engine);
+            assert!(
+                single.is_none(),
+                "linked reroute must not emit individual per-frame operations"
+            );
+            if let Some(ready) = editor.take_reroute_batch() {
+                batch = Some(ready);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let batch = batch.ok_or("expected atomic reroute batch")?;
+        assert_eq!(batch.expected_revision, expected_rev);
+        assert!(!batch.ops.is_empty());
+        assert!(batch.report.is_some());
+
+        // Applying the batch commits in ONE single revision / undo step.
+        let tracks_before = engine.project().tracks.clone();
+        let applied = apply_reroute_batch(&mut engine, batch.expected_revision, batch.ops)?;
+        assert!(applied);
+        assert_eq!(engine.revision(), expected_rev + 1);
+
+        // Single undo reverts the entire routing batch cleanly.
+        engine.undo()?;
+        assert_eq!(engine.project().tracks, tracks_before);
+        Ok(())
+    }
+
+    #[test]
+    fn f5_linked_reroute_discards_stale_or_unconfirmed_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = Engine::demo()?;
+        let net = engine
+            .project()
+            .nets
+            .first()
+            .map(|n| n.id)
+            .ok_or("demo board net")?;
+        let base_rev = engine.revision();
+        let ctx = egui::Context::default();
+
+        // 1. Intervening edit pushes revision past expected_revision: must discard without batch.
+        let mut editor = PcbEditor::default();
+        editor.interface.pending_reroute = Some(PendingReroute {
+            link_id: AssemblyLinkId(1),
+            expected_link_hash: None,
+            base_revision: base_rev,
+            expected_revision: base_rev + 1,
+            affected_nets: vec![net],
+            refill_stale: false,
+            phase: PendingReroutePhase::WaitingForUpdate { wait_frames: 0 },
+        });
+        for name in ["Edit 1", "Edit 2"] {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                Operation::Schematic(
+                    sparksmith_core::schematic::SchematicCommand::RenameProject {
+                        name: name.into(),
+                    },
+                ),
+            )?;
+        }
+        assert!(editor.interface_poll(&ctx, &engine).is_none());
+        assert!(editor.interface.pending_reroute.is_none());
+        assert!(editor.take_reroute_batch().is_none());
+
+        // 2. Unconfirmed linked update (expected link hash absent): must discard without batch.
+        let rev2 = engine.revision();
+        editor.interface.pending_reroute = Some(PendingReroute {
+            link_id: AssemblyLinkId(42),
+            expected_link_hash: Some(sparksmith_core::ContentHash([0xAB; 32])),
+            base_revision: rev2,
+            expected_revision: rev2 + 1,
+            affected_nets: vec![net],
+            refill_stale: false,
+            phase: PendingReroutePhase::WaitingForUpdate { wait_frames: 0 },
+        });
+        engine.apply(
+            rev2,
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Unrelated edit".into(),
+                },
+            ),
+        )?;
+        assert!(editor.interface_poll(&ctx, &engine).is_none());
+        assert!(editor.interface.pending_reroute.is_none());
+        assert!(editor.take_reroute_batch().is_none());
         Ok(())
     }
 }

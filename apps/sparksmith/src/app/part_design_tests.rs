@@ -566,68 +566,61 @@ const M2_PAGES: [&str; 4] = [
      THE MARKING IS LASER ETCHED ON THE TOP OF THE PACKAGE PIN 1 IS MARKED BY A DOT",
 ];
 
-/// M2's run started on the EXS-6, the model answering each stage right:
-/// the pages, the package, its values, the pin table with SPI0's roles,
-/// the defaults the table prints, the restriction its notes state plus one
-/// no page states (for the person), and the marking.
-fn m2_started() -> Fallible<Ax> {
-    let mut ax = app(
-        LARGE,
-        vec![
-            answer(
-                "find-pages",
-                json!({"document": "exs6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
-            ),
-            answer(
-                "package",
-                json!({"code": "SOT-23-6", "terminals": 6, "pitch": "0.95mm"}),
-            ),
-            values(0.95),
-            answer(
-                "pin-table",
-                json!({"pins": [
-                    {"number": "1", "name": "VDD", "type": "P", "functions": [{"label": "VDD", "direction": "power_input"}]},
-                    {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
-                    {"number": "3", "name": "SCK", "type": "I", "functions": [
-                        {"label": "SCK", "direction": "input", "peripheral": "SPI0", "role": "SCK"}]},
-                    {"number": "4", "name": "SDI", "type": "I", "functions": [
-                        {"label": "SDI", "direction": "input", "peripheral": "SPI0", "role": "SDI"}]},
-                    {"number": "5", "name": "SDO", "type": "O", "functions": [
-                        {"label": "SDO", "direction": "output", "peripheral": "SPI0", "role": "SDO"},
-                        {"label": "INT", "direction": "output"}]},
-                    {"number": "6", "name": "CS", "type": "I/O", "functions": [
-                        {"label": "CS", "direction": "input"},
-                        {"label": "ALERT", "direction": "output"}]}],
-                    "peripherals": [{"label": "SPI0", "kind": "spi", "roles": [
-                        {"label": "SCK", "capacity": 1}, {"label": "SDI", "capacity": 1},
-                        {"label": "SDO", "capacity": 1}]}]}),
-            ),
-            answer(
-                "pin-defaults",
-                json!({"defaults": [
-                    {"number": "5", "printed": "SDO", "default": "SDO"},
-                    {"number": "6", "printed": "CS", "default": "CS"}]}),
-            ),
-            // The datasheet describes no device mode.
-            answer("device-modes", json!({"modes": []})),
-            answer(
-                "pin-rules",
-                json!({"rules": [
-                    {"template": "exclusion", "pins": ["SDO", "CS"], "functions": ["INT", "ALERT"],
-                     "message": "INT and ALERT cannot be used together.",
-                     "quote": "INT ON SDO AND ALERT ON CS CANNOT BE USED TOGETHER", "page": 1},
-                    {"template": "reserved", "pins": ["CS"], "functions": ["CS"], "trigger": "ALERT",
-                     "message": "Keep CS as CS while the part starts.", "quote": "", "page": 0}]}),
-            ),
-            answer(
-                "marking",
-                json!({"lines": [
-                    {"parts": [{"text": "EX6", "kind": "text"}]},
-                    {"parts": [{"text": "YYWW", "kind": "placeholder", "name": "date"}]}]}),
-            ),
-            text("The part is made and published."),
-        ],
-    )?;
+/// M2's run started on the EXS-6 with custom marking-stage replies so tests can
+/// exercise both the full happy path and an unresolved optional marking stage (`F22`).
+fn m2_started_with_marking(
+    marking_replies: Vec<sparksmith_assist::model::ModelReply>,
+) -> Fallible<Ax> {
+    let mut replies = vec![
+        answer(
+            "find-pages",
+            json!({"document": "exs6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+        ),
+        answer(
+            "package",
+            json!({"code": "SOT-23-6", "terminals": 6, "pitch": "0.95mm"}),
+        ),
+        values(0.95),
+        answer(
+            "pin-table",
+            json!({"pins": [
+                {"number": "1", "name": "VDD", "type": "P", "functions": [{"label": "VDD", "direction": "power_input"}]},
+                {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                {"number": "3", "name": "SCK", "type": "I", "functions": [
+                    {"label": "SCK", "direction": "input", "peripheral": "SPI0", "role": "SCK"}]},
+                {"number": "4", "name": "SDI", "type": "I", "functions": [
+                    {"label": "SDI", "direction": "input", "peripheral": "SPI0", "role": "SDI"}]},
+                {"number": "5", "name": "SDO", "type": "O", "functions": [
+                    {"label": "SDO", "direction": "output", "peripheral": "SPI0", "role": "SDO"},
+                    {"label": "INT", "direction": "output"}]},
+                {"number": "6", "name": "CS", "type": "I/O", "functions": [
+                    {"label": "CS", "direction": "input"},
+                    {"label": "ALERT", "direction": "output"}]}],
+                "peripherals": [{"label": "SPI0", "kind": "spi", "roles": [
+                    {"label": "SCK", "capacity": 1}, {"label": "SDI", "capacity": 1},
+                    {"label": "SDO", "capacity": 1}]}]}),
+        ),
+        answer(
+            "pin-defaults",
+            json!({"defaults": [
+                {"number": "5", "printed": "SDO", "default": "SDO"},
+                {"number": "6", "printed": "CS", "default": "CS"}]}),
+        ),
+        // The datasheet describes no device mode.
+        answer("device-modes", json!({"modes": []})),
+        answer(
+            "pin-rules",
+            json!({"rules": [
+                {"template": "exclusion", "pins": ["SDO", "CS"], "functions": ["INT", "ALERT"],
+                 "message": "INT and ALERT cannot be used together.",
+                 "quote": "INT ON SDO AND ALERT ON CS CANNOT BE USED TOGETHER", "page": 1},
+                {"template": "reserved", "pins": ["CS"], "functions": ["CS"], "trigger": "ALERT",
+                 "message": "Keep CS as CS while the part starts.", "quote": "", "page": 0}]}),
+        ),
+    ];
+    replies.extend(marking_replies);
+    replies.push(text("The part is made and published."));
+    let mut ax = app(LARGE, replies)?;
     let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     // The app's listing (load::host) without the person's folder: its config
     // folder is set only by SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
@@ -658,6 +651,26 @@ fn m2_started() -> Fallible<Ax> {
     let ctx = ax.ctx.clone();
     ax.app.start_run(&ctx, "part-design", inputs);
     Ok(ax)
+}
+
+/// M2's run started on the EXS-6, the model answering each stage right:
+/// the pages, the package, its values, the pin table with SPI0's roles,
+/// the defaults the table prints, the restriction its notes state plus one
+/// no page states (for the person), the marking page lookup (since page 4
+/// does not repeat the full orderable MPN `EXS-6DBVR`), and the marking lines.
+fn m2_started() -> Fallible<Ax> {
+    m2_started_with_marking(vec![
+        answer(
+            "marking-page",
+            json!({"document": "exs6.pdf", "page": 4, "quote": "DEVICE MARKING"}),
+        ),
+        answer(
+            "marking",
+            json!({"lines": [
+                {"parts": [{"text": "EX6", "kind": "text"}]},
+                {"parts": [{"text": "YYWW", "kind": "placeholder", "name": "date"}]}]}),
+        ),
+    ])
 }
 
 /// M2's demonstration in the whole app: the part plugin through every
@@ -846,6 +859,121 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
     );
     assert!(ax.has(Role::Button, "Undo run"), "{}", ax.dump());
     pictures(&mut ax, "m2-done")?;
+    Ok(())
+}
+
+/// F22: When the optional marking stage remains unresolved (no marking table
+/// found on `marking-page`), publication still succeeds with `marking: open`
+/// and the completion summary explicitly reports the open question.
+#[test]
+fn unresolved_optional_marking_stage_reports_open_question_in_summary() -> Fallible {
+    let mut ax = m2_started_with_marking(vec![answer(
+        "marking-page",
+        json!({"document": "exs6.pdf", "page": 0, "quote": ""}),
+    )])?;
+    for _ in 0..16 {
+        wait(&mut ax, "the run's end or a card", |ax| {
+            (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
+                || ax.has(Role::Button, "Choose")
+                || ax.has(Role::Button, "Write the accepted rules")
+                || ax.has(Role::Button, "Allow once")
+        })?;
+        if ax.app.assistant.run.is_none() && block(&ax).is_some_and(|b| !b.live) {
+            break;
+        }
+        if ax.has(Role::Button, "Allow once") {
+            ax.chat_button("Allow once")?;
+        } else if ax.has(Role::Button, "Write the accepted rules") {
+            ax.settle();
+            let row = ax.find_prefix(Role::Row, "Rule: reserved_CS")?.rect;
+            ax.click_at(row.center());
+            wait(&mut ax, "the message field", |ax| {
+                ax.has(Role::TextInput, "Message of reserved_CS")
+            })?;
+            ax.key(egui::Key::Tab);
+            wait(&mut ax, "the keep field", |ax| {
+                ax.has(Role::TextInput, "Keep of reserved_CS")
+            })?;
+            ax.type_text("accept");
+            ax.key(egui::Key::Enter);
+            ax.settle();
+            ax.chat_button("Write the accepted rules")?;
+        } else {
+            if ax.has(Role::Button, "Review & Publish…")
+                && let Some(opt_name) = ax
+                    .all_prefix(Role::RadioButton, "Publish ")
+                    .into_iter()
+                    .next()
+                    .map(|opt| opt.name.clone())
+            {
+                ax.chat_click(Role::RadioButton, &opt_name)?;
+                ax.settle();
+            }
+            ax.chat_button("Choose")?;
+        }
+        ax.settle();
+    }
+
+    let summary = block(&ax)
+        .and_then(|b| b.summary())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        summary.starts_with("Made and published Exemplar EXS-6DBVR"),
+        "expected published summary: {summary:?}"
+    );
+
+    let folder = block(&ax)
+        .and_then(|b| b.folder.clone())
+        .ok_or("the run is not kept")?;
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        folder.join(sparksmith_assist::engine::RUN_FILE),
+    )?)?;
+    let ended = &kept["run"]["ended"];
+    assert_eq!(ended["outcome"], "made", "{ended}");
+    let result: serde_json::Value =
+        serde_json::from_str(ended["result"].as_str().unwrap_or_default())?;
+    assert_eq!(result["marking"], json!("unmarked"), "{result}");
+    let stages: Vec<(String, String, String)> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["stage"].as_str().unwrap_or_default().to_owned(),
+                s["status"].as_str().unwrap_or_default().to_owned(),
+                s["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let marking_stage = stages
+        .iter()
+        .find(|(stage, _, _)| stage == "marking")
+        .ok_or("missing marking stage")?;
+    assert_eq!(
+        marking_stage.1, "open",
+        "expected marking stage open: {stages:?}"
+    );
+    assert!(
+        marking_stage.2.contains("not marked"),
+        "marking stage summary must clearly state what remains open: {:?}",
+        marking_stage.2
+    );
+    assert!(
+        stages
+            .iter()
+            .any(|(stage, status, _)| stage == "publish" && status == "done"),
+        "expected publish stage done: {stages:?}"
+    );
+    let marking_decision = kept["run"]["ledger"]["decisions"]
+        .as_array()
+        .and_then(|all| all.iter().find(|d| d["id"] == "marking/text"))
+        .ok_or("expected marking/text decision in ledger")?;
+    assert_eq!(
+        marking_decision["status"],
+        json!("unverified"),
+        "unresolved marking must be recorded as unverified in ledger: {marking_decision}"
+    );
     Ok(())
 }
 

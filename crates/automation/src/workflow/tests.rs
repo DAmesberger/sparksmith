@@ -1066,10 +1066,11 @@ fn a_persons_copy_of_a_retired_workflow_does_not_run_and_says_why() -> Fallible 
 #[test]
 fn enum_from_query_parses_validates_needs_reach_and_extracts_fab_profiles() -> Fallible {
     let mut value: Value = serde_json::from_str(&shipped_text()?)?;
+    let (rules_major, rules_minor) = HostCatalog.module_version("rules").ok_or("no rules")?;
     value["needs"]
         .as_array_mut()
         .ok_or("needs array")?
-        .push(json!({"module": "rules", "major": 4, "minor": 0}));
+        .push(json!({"module": "rules", "major": rules_major, "minor": rules_minor}));
     value["reach"]["rules"] = json!("read");
     value["inputs"]["fab_profile"] = json!({
         "type": "enum_from",

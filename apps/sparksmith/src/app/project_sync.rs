@@ -9,11 +9,12 @@
 //! - The top-bar account/sync chip stays silent when offline or signed out.
 use super::App;
 use crate::collab_ui::{self, LiveSessionStatus, TopBarCollabAction};
+use crate::file_ui::{OpenPathOutcome, OpenPathRequest};
 use crate::kit;
 use crate::kit::severity::Level;
 use crate::online_library::{AccountAction, AccountView, open_in_browser};
 use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
-use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
+use crate::review_pins_ui::{self, DocConflictKind, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
 use sparksmith_assist::collab_client::{
     COLLAB_RESYNC_REQUIRED_MESSAGE, CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest,
@@ -34,13 +35,14 @@ use sparksmith_assist::hub_review::{
     WorkspaceRole, WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
-    DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig, ProjectSyncClient,
-    ProjectSyncStore, PublicFabContext, PushRevisionRequest, SyncBoardSlug, SyncEntryName,
-    SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
-    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncPublisherSlug, SyncRemixOf,
-    SyncSpdx, SyncUpdateProjectRequest, SyncVisibility, build_contract_bom,
-    default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
-    fetch_share_top_preview, format_bytes, suggest_project_slug,
+    BoardSyncStatus, DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig,
+    ProjectSyncClient, ProjectSyncStore, PublicFabContext, PushRevisionRequest, SyncBoardSlug,
+    SyncEntryName, SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef,
+    SyncProjectRow, SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery,
+    SyncPublisherSlug, SyncRemixOf, SyncSpdx, SyncUpdateProjectRequest, SyncVisibility,
+    build_contract_bom, default_hub_downloads_dir, default_remix_dir, download_public_project,
+    fetch_public_projects, fetch_share_top_preview, format_bytes, hash_local_file,
+    suggest_project_slug,
 };
 use sparksmith_core::collab::CollabPresence;
 use sparksmith_core::format::EditorFile;
@@ -51,482 +53,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 /// Standardized `sparksmith://` deep-link parser and arrival queue.
-pub(crate) mod deep_link {
-    use sparksmith_assist::project_sync::{
-        SyncBoardSlug, SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug,
-    };
-    use sparksmith_core::library::generated::GeneratorParams;
-    use std::sync::{Mutex, OnceLock, PoisonError};
-
-    /// Maximum accepted URI length (bytes) to keep parsing bounded (large enough
-    /// for Hub generator deep links carrying JSON-encoded `params`).
-    pub const MAX_DEEP_LINK_LEN: usize = 8192;
-    const MAX_SEGMENT_LEN: usize = 128;
-    const MAX_VERSION_LEN: usize = 64;
-    const MAX_AUTH_PARAM_LEN: usize = 512;
-    const MAX_REFDES_LEN: usize = 32;
-    const MAX_ROOM_ID_LEN: usize = 128;
-    const MAX_GENERATOR_PARAMS_LEN: usize = 4096;
-    const MAX_GENERATOR_PARAMS_KEYS: usize = 64;
-
-    static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    static UI: OnceLock<egui::Context> = OnceLock::new();
-
-    /// Standardized `sparksmith://` deep-link actions agreed with `sparksmith-hub`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum DeepLink {
-        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&room={room_id}&board={slug}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
-        OpenProject {
-            project: SyncProjectRef,
-            revision: Option<SyncHash>,
-            room: Option<String>,
-            board: Option<SyncBoardSlug>,
-            note: Option<u64>,
-            view: Option<String>,
-            x_nm: Option<i64>,
-            y_nm: Option<i64>,
-            refdes: Option<String>,
-        },
-        /// `sparksmith://remix/project/{publisher}/{project}?rev={sha256}`
-        RemixProject {
-            project: SyncProjectRef,
-            revision: SyncHash,
-        },
-        /// `sparksmith://open/part/{folder}/{name}[?version={ver}|rev={rev}]`
-        OpenPart {
-            folder: String,
-            name: String,
-            version: Option<String>,
-        },
-        /// `sparksmith://library[?q={query}]`
-        OpenLibrary { query: Option<String> },
-        /// `sparksmith://library/generate[/{generator}][?generator={g}&preset={p}&params={json}]`
-        OpenGenerator {
-            generator: Option<String>,
-            preset: Option<String>,
-            params: GeneratorParams,
-        },
-        /// `sparksmith://assist/datasheet-to-component[?q={query}]`
-        OpenDatasheetWorkflow { query: Option<String> },
-        /// `sparksmith://auth/callback?code=...&state=...`
-        AuthCallback { code: String, state: String },
-    }
-
-    /// Wake `ctx` whenever a deep link arrives while the app is running.
-    pub fn set_ui(ctx: &egui::Context) {
-        let _ = UI.set(ctx.clone());
-    }
-
-    /// Whether `arg` uses the `sparksmith://` URI scheme.
-    pub fn is_deep_link(arg: &str) -> bool {
-        arg.len() >= "sparksmith://".len()
-            && arg
-                .get(..13)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sparksmith://"))
-    }
-
-    /// Queue a raw `sparksmith://` URI for dispatch on the UI loop.
-    pub fn enqueue(raw: String) {
-        PENDING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(raw);
-        if let Some(ctx) = UI.get() {
-            ctx.request_repaint();
-        }
-    }
-
-    /// Queue any `sparksmith://` URI arguments passed on the command line.
-    pub fn enqueue_args(args: impl IntoIterator<Item = String>) {
-        for arg in args {
-            if is_deep_link(&arg) {
-                enqueue(arg);
-            }
-        }
-    }
-
-    /// Whether any deep links are waiting to be dispatched.
-    pub fn has_pending() -> bool {
-        !PENDING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    }
-
-    /// Drain all queued raw deep-link URIs in arrival order.
-    pub fn take() -> Vec<String> {
-        std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Parse and validate a `sparksmith://` URI into a typed [`DeepLink`].
-    pub fn parse(raw: &str) -> Result<DeepLink, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("empty link".into());
-        }
-        if trimmed.len() > MAX_DEEP_LINK_LEN {
-            return Err("link exceeds maximum length".into());
-        }
-        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err("link contains control characters".into());
-        }
-        if !is_deep_link(trimmed) {
-            return Err("link must start with sparksmith://".into());
-        }
-        let after_scheme = trimmed
-            .get(13..)
-            .ok_or_else(|| "link must start with sparksmith://".to_owned())?;
-        let without_fragment = after_scheme.split('#').next().unwrap_or(after_scheme);
-        let (path_part, query_part) = match without_fragment.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (without_fragment, None),
-        };
-        let path_part = path_part.trim_end_matches('/');
-        if path_part.is_empty() {
-            return Err("link has no action".into());
-        }
-        let segments: Vec<&str> = path_part.split('/').collect();
-        if segments.iter().any(|s| {
-            s.is_empty()
-                || *s == "."
-                || *s == ".."
-                || s.contains('\\')
-                || s.contains('@')
-                || s.contains(':')
-        }) {
-            return Err("link path contains invalid segments".into());
-        }
-
-        let query = match query_part {
-            Some(q) => parse_query(q)?,
-            None => Vec::new(),
-        };
-
-        match segments.as_slice() {
-            ["open", "project", publisher, project] => {
-                let project = parse_project_ref(publisher, project)?;
-                let revision = match query_value(&query, "rev") {
-                    Some(rev_raw) => Some(parse_hash(rev_raw)?),
-                    None => None,
-                };
-                let room = match query_value(&query, "room") {
-                    Some(raw) => Some(validate_room_id(raw)?),
-                    None => None,
-                };
-                let board = match query_value(&query, "board") {
-                    Some(raw) => Some(
-                        SyncBoardSlug::parse(raw)
-                            .ok_or_else(|| format!("invalid board parameter '{raw}'"))?,
-                    ),
-                    None => None,
-                };
-                let note = match query_value(&query, "note") {
-                    Some(raw) => Some(parse_note_id(raw)?),
-                    None => None,
-                };
-                let view = match query_value(&query, "view") {
-                    Some(raw) => Some(parse_spatial_view(raw)?),
-                    None => None,
-                };
-                let x_nm = match query_value(&query, "x_nm") {
-                    Some(raw) => Some(parse_coord_nm(raw, "x_nm")?),
-                    None => None,
-                };
-                let y_nm = match query_value(&query, "y_nm") {
-                    Some(raw) => Some(parse_coord_nm(raw, "y_nm")?),
-                    None => None,
-                };
-                let refdes = match query_value(&query, "refdes") {
-                    Some(raw) => Some(validate_refdes(raw)?),
-                    None => None,
-                };
-                Ok(DeepLink::OpenProject {
-                    project,
-                    revision,
-                    room,
-                    board,
-                    note,
-                    view,
-                    x_nm,
-                    y_nm,
-                    refdes,
-                })
-            }
-            ["remix", "project", publisher, project] => {
-                let project = parse_project_ref(publisher, project)?;
-                let rev_raw = query_value(&query, "rev")
-                    .ok_or_else(|| "remix link requires a rev=<sha256> parameter".to_owned())?;
-                let revision = parse_hash(rev_raw)?;
-                Ok(DeepLink::RemixProject { project, revision })
-            }
-            ["open", "part", folder, name] => {
-                let folder = decode_safe_segment(folder, "folder")?;
-                let name = decode_safe_segment(name, "part name")?;
-                let version =
-                    match query_value(&query, "version").or_else(|| query_value(&query, "rev")) {
-                        Some(v) => Some(validate_version(v)?),
-                        None => None,
-                    };
-                Ok(DeepLink::OpenPart {
-                    folder,
-                    name,
-                    version,
-                })
-            }
-            ["library"] => {
-                let q = match query_value(&query, "q").or_else(|| query_value(&query, "query")) {
-                    Some(raw) => validate_optional_query(raw, "query")?,
-                    None => None,
-                };
-                Ok(DeepLink::OpenLibrary { query: q })
-            }
-            ["library", "generate"] => {
-                let generator = match query_value(&query, "generator")
-                    .or_else(|| query_value(&query, "name"))
-                {
-                    Some(raw) => Some(decode_safe_segment(raw, "generator")?),
-                    None => None,
-                };
-                let preset = match query_value(&query, "preset") {
-                    Some(raw) => Some(decode_safe_segment(raw, "preset")?),
-                    None => None,
-                };
-                let params = match query_value(&query, "params") {
-                    Some(raw) => parse_generator_params(raw)?,
-                    None => GeneratorParams::new(),
-                };
-                Ok(DeepLink::OpenGenerator {
-                    generator,
-                    preset,
-                    params,
-                })
-            }
-            ["library", "generate", name] => {
-                let generator = Some(decode_safe_segment(name, "generator")?);
-                let preset = match query_value(&query, "preset") {
-                    Some(raw) => Some(decode_safe_segment(raw, "preset")?),
-                    None => None,
-                };
-                let params = match query_value(&query, "params") {
-                    Some(raw) => parse_generator_params(raw)?,
-                    None => GeneratorParams::new(),
-                };
-                Ok(DeepLink::OpenGenerator {
-                    generator,
-                    preset,
-                    params,
-                })
-            }
-            ["assist", "datasheet-to-component"] => {
-                let q = match query_value(&query, "q")
-                    .or_else(|| query_value(&query, "query"))
-                    .or_else(|| query_value(&query, "part"))
-                {
-                    Some(raw) => validate_optional_query(raw, "query")?,
-                    None => None,
-                };
-                Ok(DeepLink::OpenDatasheetWorkflow { query: q })
-            }
-            ["auth", "callback"] => {
-                let code = query_value(&query, "code")
-                    .ok_or_else(|| "auth callback link requires a code parameter".to_owned())?;
-                let state = query_value(&query, "state")
-                    .ok_or_else(|| "auth callback link requires a state parameter".to_owned())?;
-                let code = validate_auth_param(code, "code")?;
-                let state = validate_auth_param(state, "state")?;
-                Ok(DeepLink::AuthCallback { code, state })
-            }
-            _ => Err("unsupported sparksmith:// link".into()),
-        }
-    }
-
-    fn parse_project_ref(publisher: &str, project: &str) -> Result<SyncProjectRef, String> {
-        let publisher = SyncPublisherSlug::parse(publisher)
-            .ok_or_else(|| format!("invalid publisher '{publisher}'"))?;
-        let project = SyncEntryName::parse(project)
-            .ok_or_else(|| format!("invalid project name '{project}'"))?;
-        Ok(SyncProjectRef { publisher, project })
-    }
-
-    fn parse_hash(raw: &str) -> Result<SyncHash, String> {
-        SyncHash::parse(raw)
-            .ok_or_else(|| "revision parameter must be a 64-character SHA-256 hex digest".into())
-    }
-
-    fn decode_safe_segment(raw: &str, label: &str) -> Result<String, String> {
-        let decoded =
-            percent_decode(raw).ok_or_else(|| format!("invalid percent-encoding in {label}"))?;
-        let trimmed = decoded.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_SEGMENT_LEN
-            || trimmed == "."
-            || trimmed == ".."
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains("..")
-            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return Err(format!("invalid {label} in link"));
-        }
-        Ok(trimmed.to_owned())
-    }
-
-    fn validate_version(raw: &str) -> Result<String, String> {
-        if raw.is_empty()
-            || raw.len() > MAX_VERSION_LEN
-            || !raw.chars().all(|c| c.is_ascii_graphic())
-        {
-            return Err("invalid version parameter in part link".into());
-        }
-        Ok(raw.to_owned())
-    }
-
-    fn validate_optional_query(raw: &str, label: &str) -> Result<Option<String>, String> {
-        if raw.len() > 256 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(format!("invalid {label} parameter in link"));
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed.to_owned()))
-        }
-    }
-
-    fn parse_generator_params(raw: &str) -> Result<GeneratorParams, String> {
-        if raw.len() > MAX_GENERATOR_PARAMS_LEN || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err("invalid params parameter in generator link".into());
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(GeneratorParams::new());
-        }
-        let parsed: GeneratorParams = serde_json::from_str(trimmed).map_err(|_| {
-            "params parameter in generator link must be a valid JSON object".to_owned()
-        })?;
-        if parsed.len() > MAX_GENERATOR_PARAMS_KEYS {
-            return Err("generator link has too many parameters".into());
-        }
-        Ok(parsed)
-    }
-
-    fn validate_auth_param(raw: &str, label: &str) -> Result<String, String> {
-        if raw.is_empty()
-            || raw.len() > MAX_AUTH_PARAM_LEN
-            || !raw.chars().all(|c| c.is_ascii_graphic())
-        {
-            return Err(format!("invalid {label} parameter in auth callback link"));
-        }
-        Ok(raw.to_owned())
-    }
-
-    fn parse_note_id(raw: &str) -> Result<u64, String> {
-        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("note parameter must be a positive integer".into());
-        }
-        raw.parse::<u64>()
-            .map_err(|_| "note parameter is out of range".to_owned())
-    }
-
-    fn parse_spatial_view(raw: &str) -> Result<String, String> {
-        let lower = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "general" | "schematic" | "layout" | "3d" | "bom" => Ok(lower),
-            _ => Err("view parameter must be layout, schematic, 3d, bom, or general".into()),
-        }
-    }
-
-    fn parse_coord_nm(raw: &str, label: &str) -> Result<i64, String> {
-        if raw.is_empty() {
-            return Err(format!(
-                "{label} parameter must be an integer in nanometres"
-            ));
-        }
-        raw.parse::<i64>()
-            .map_err(|_| format!("{label} parameter must be an integer in nanometres"))
-    }
-
-    fn validate_refdes(raw: &str) -> Result<String, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_REFDES_LEN
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || !trimmed.chars().all(|c| c.is_ascii_graphic())
-        {
-            return Err("invalid refdes parameter in project link".into());
-        }
-        Ok(trimmed.to_owned())
-    }
-
-    fn validate_room_id(raw: &str) -> Result<String, String> {
-        if raw.is_empty()
-            || raw.len() > MAX_ROOM_ID_LEN
-            || raw == "."
-            || raw == ".."
-            || raw.starts_with('.')
-            || raw.contains("..")
-            || !raw
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            return Err("invalid room parameter in project link".into());
-        }
-        Ok(raw.to_owned())
-    }
-
-    fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
-        let mut pairs = Vec::new();
-        if query.is_empty() {
-            return Ok(pairs);
-        }
-        for pair in query.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let (k, v) = pair
-                .split_once('=')
-                .ok_or_else(|| "malformed query parameter in link".to_owned())?;
-            let key = percent_decode(k)
-                .ok_or_else(|| "invalid percent-encoding in query key".to_owned())?;
-            let val = percent_decode(v)
-                .ok_or_else(|| "invalid percent-encoding in query value".to_owned())?;
-            if key.bytes().any(|b| b < 0x20 || b == 0x7f)
-                || val.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
-                return Err("query parameter contains control characters".into());
-            }
-            pairs.push((key, val));
-        }
-        Ok(pairs)
-    }
-
-    fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-        pairs
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn percent_decode(input: &str) -> Option<String> {
-        let mut out = Vec::with_capacity(input.len());
-        let mut bytes = input.bytes();
-        while let Some(b) = bytes.next() {
-            match b {
-                b'%' => {
-                    let hi = char::from(bytes.next()?).to_digit(16)?;
-                    let lo = char::from(bytes.next()?).to_digit(16)?;
-                    let byte = u8::try_from(hi * 16 + lo).ok()?;
-                    out.push(byte);
-                }
-                b'+' => out.push(b' '),
-                other => out.push(other),
-            }
-        }
-        String::from_utf8(out).ok()
-    }
-}
+#[path = "deep_link.rs"]
+pub(crate) mod deep_link;
 
 /// Active tab of the Project Sync / Sparksmith Hub window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -538,15 +66,9 @@ pub(super) enum SyncTab {
     Programs,
 }
 
-/// Spatial review jump target carried by a `sparksmith://open/project/...` link.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SpatialJumpTarget {
-    note: Option<u64>,
-    view: Option<String>,
-    x_nm: Option<i64>,
-    y_nm: Option<i64>,
-    refdes: Option<String>,
-}
+/// Spatial review jump target carried by a `sparksmith://open/project/...` link
+/// (extracted to [`deep_link::PendingProjectJump`] for F3 deferred post-load consumption).
+type SpatialJumpTarget = deep_link::PendingProjectJump;
 
 /// Pending Co-op Room join requested by a `sparksmith://open/project/...?room=...&board=...`
 /// deep link, held until the opened project finishes loading into the window.
@@ -589,6 +111,14 @@ enum ReviewJobDone {
         target_board: SyncBoardSlug,
         opening_epoch: u64,
         slug: String,
+    },
+    DocConflict {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        kind: DocConflictKind,
+        slug: String,
+        message: String,
     },
     UploadedAsset {
         target_project: SyncProjectRef,
@@ -745,6 +275,8 @@ enum HubJobDone {
         label: String,
         path: PathBuf,
         record: Option<LocalSyncRecord>,
+        board: Option<SyncBoardSlug>,
+        revision: Option<SyncHash>,
     },
     Remixed(DownloadedRemix),
     Failed(String),
@@ -1199,6 +731,20 @@ pub(super) struct ProjectSyncWindow {
     example_download_job: Option<ExampleDownloadJob>,
     /// Pending spatial review jump target from a `sparksmith://open/project` link.
     pending_spatial_jump: Option<SpatialJumpTarget>,
+    /// Review note ID awaiting confirmation once the workspace notes finish loading (F3).
+    pending_note_focus: Option<u64>,
+    /// Session-observed remote head revision SHA-256 per board slug, used by F8
+    /// honest sync status (`Uploaded` vs `RemoteChanged` vs `StatusUnknown`).
+    observed_remote_heads: BTreeMap<SyncBoardSlug, SyncHash>,
+    /// Cached SHA-256 of the open local file on disk, keyed by
+    /// `(path, save_generation, disk_identity)` so local saves refresh the hash
+    /// once without hashing on every UI frame (F8).
+    local_disk_hash_cache: Option<(
+        PathBuf,
+        u64,
+        Option<sparksmith_io::DiskIdentity>,
+        Option<SyncHash>,
+    )>,
     /// Pending Co-op Room join from a `sparksmith://open/project/...?room=...` link.
     pending_coop_room: Option<PendingCoopRoomJoin>,
     /// Phase B board review workspace state (notes, discipline sign-offs, docs).
@@ -1370,6 +916,9 @@ impl ProjectSyncWindow {
         self.record = None;
         self.pending_remix = None;
         self.revisions.clear();
+        self.observed_remote_heads.clear();
+        self.local_disk_hash_cache = None;
+        self.pending_note_focus = None;
         self.share_url = None;
         self.separate_copy = None;
         self.error = None;
@@ -1450,31 +999,89 @@ impl App {
         None
     }
 
-    /// Subtle application-bar account/sync chip: shows `@handle` and sync
-    /// state only when connected and signed in; completely silent when offline
-    /// or signed out.
+    /// Recompute the cached local disk file SHA-256 when the active file path,
+    /// save generation, or disk identity changes (F8).
+    fn refresh_local_disk_hash(&mut self) {
+        let Some(path) = self.files.path().map(PathBuf::from) else {
+            self.project_sync.local_disk_hash_cache = None;
+            return;
+        };
+        let save_gen = self.files.save_generation();
+        let disk_id = self.files.disk_identity();
+        let cache_hit = self
+            .project_sync
+            .local_disk_hash_cache
+            .as_ref()
+            .is_some_and(|(p, g, d, _)| p == &path && *g == save_gen && *d == disk_id);
+        if cache_hit {
+            return;
+        }
+        let hash = hash_local_file(&path).ok();
+        self.project_sync.local_disk_hash_cache = Some((path, save_gen, disk_id, hash));
+    }
+
+    /// Cached local disk SHA-256 for `path` (if matching the current open file).
+    fn current_local_disk_sha256(&self, path: &Path) -> Option<SyncHash> {
+        self.project_sync
+            .local_disk_hash_cache
+            .as_ref()
+            .filter(|(p, _, _, _)| p.as_path() == path)
+            .and_then(|(_, _, _, hash)| *hash)
+    }
+
+    /// Honest cloud-sync status for the active Hub-linked board (F8).
+    ///
+    /// Returns `None` when the current file has no Hub sync record.
+    pub(super) fn active_board_sync_status(&self) -> Option<BoardSyncStatus> {
+        let current_path = self.files.path()?;
+        if self.project_sync.for_path.as_deref() != Some(current_path) {
+            return None;
+        }
+        let rec = self.project_sync.record.as_ref()?;
+        let Ok(board) = self.active_sync_board_slug() else {
+            return Some(BoardSyncStatus::StatusUnknown);
+        };
+        let local_disk_sha256 = self.current_local_disk_sha256(current_path);
+        let observed_remote = self.project_sync.observed_remote_heads.get(&board).copied();
+        Some(rec.board_sync_status(
+            &board,
+            local_disk_sha256,
+            self.files.dirty(),
+            observed_remote,
+        ))
+    }
+
+    /// Format the top-bar account / AI balance / honest board-sync chip label (F8).
+    ///
+    /// Never claims `"Synced"` from a clean local save alone; distinguishes
+    /// `"Saved locally"`, `"Uploaded"`, `"Remote changed"`, and `"Status unknown"`
+    /// both with and without a cached AI credit balance.
+    pub(super) fn hub_status_chip_label(&self, handle: &str, balance: Option<&str>) -> String {
+        let sync_suffix: Option<&'static str> =
+            if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some() {
+                Some("Syncing…")
+            } else {
+                self.active_board_sync_status().map(BoardSyncStatus::label)
+            };
+        match (balance, sync_suffix) {
+            (Some(bal), Some(badge)) => format!("{handle} · {bal} · {badge}"),
+            (Some(bal), None) => format!("{handle} · {bal}"),
+            (None, Some(badge)) => format!("{handle} · {badge}"),
+            (None, None) => handle.to_owned(),
+        }
+    }
+
+    /// Subtle application-bar account/sync chip: shows `@handle` and honest
+    /// sync state only when connected and signed in; completely silent when
+    /// offline or signed out.
     pub(super) fn hub_status_chip(&mut self, ui: &mut egui::Ui) {
         let signed_in = self.signed_in_handle();
         let is_signed_in = signed_in.is_some();
-        let current_path = self.files.path().map(PathBuf::from);
         let (label, hover_text) = match signed_in {
-            Some(handle) => {
-                let text = if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some()
-                {
-                    format!("{handle} · Syncing…")
-                } else if self.project_sync.record.is_some()
-                    && self.project_sync.for_path == current_path
-                {
-                    if self.files.dirty() {
-                        format!("{handle} · Unsynced")
-                    } else {
-                        format!("{handle} · Synced")
-                    }
-                } else {
-                    handle
-                };
-                (text, "Sparksmith Hub & Account")
-            }
+            Some(handle) => (
+                self.hub_status_chip_label(&handle, None),
+                "Sparksmith Hub & Account",
+            ),
             None => (
                 "Sign in".to_owned(),
                 "Sign in to Sparksmith Hub (optional — full offline CAD needs no account)",
@@ -1645,28 +1252,26 @@ impl App {
                 view,
                 x_nm,
                 y_nm,
+                z_nm,
+                node,
                 refdes,
             } => {
-                if note.is_some()
-                    || view.is_some()
-                    || x_nm.is_some()
-                    || y_nm.is_some()
-                    || refdes.is_some()
-                {
-                    if let Some(note_id) = note {
-                        self.project_sync.review_state.selected_note_id = Some(note_id);
-                        review_pins_ui::focus_canvas_note(note_id);
-                    }
-                    self.project_sync.pending_spatial_jump = Some(SpatialJumpTarget {
+                // Defer workspace switching, coordinate focus, note selection, and
+                // the "Opened ..." announcement until FileUi confirms the requested
+                // board and revision have actually loaded (F3).
+                self.project_sync.pending_spatial_jump =
+                    Some(deep_link::PendingProjectJump::for_project(
+                        project.clone(),
+                        board.clone(),
+                        revision,
                         note,
                         view,
                         x_nm,
                         y_nm,
+                        z_nm,
+                        node,
                         refdes,
-                    });
-                } else {
-                    self.project_sync.pending_spatial_jump = None;
-                }
+                    ));
                 self.project_sync.pending_coop_room = room.map(|room_id| PendingCoopRoomJoin {
                     project: project.clone(),
                     room_id,
@@ -2490,9 +2095,13 @@ impl App {
                     let short_sha = board_head
                         .map(|h| h.to_string()[..12].to_owned())
                         .unwrap_or_else(|| "Not synced yet".to_owned());
+                    let honest_sync_status = self
+                        .active_board_sync_status()
+                        .unwrap_or(BoardSyncStatus::StatusUnknown);
                     kit::section(ui, "sync-status", "Synced project", true, None, |ui| {
                         kit::value_row(ui, "Project", &slug);
                         kit::value_row(ui, "Board", &board_label);
+                        kit::value_row(ui, "Sync status", honest_sync_status.label());
                         if let Err(err) = &active_board_res {
                             kit::refusal(ui, err);
                         }
@@ -2992,11 +2601,33 @@ impl App {
             return;
         }
         if let ProgramHubAction::OpenProjectBoard {
-            project, revision, ..
+            project,
+            board,
+            revision,
         } = action
         {
-            self.start_deep_link_open_project(ctx, project, revision, None);
+            self.project_sync.pending_spatial_jump = Some(deep_link::PendingProjectJump::plain(
+                format!(
+                    "{}/{}",
+                    project.publisher.as_str(),
+                    project.project.as_str()
+                ),
+                Some(project.clone()),
+                Some(board.clone()),
+                revision,
+            ));
+            self.start_deep_link_open_project(ctx, project, revision, Some(board));
             return;
+        }
+        if matches!(action, ProgramHubAction::RefreshOrgs)
+            && self
+                .project_sync
+                .program_state
+                .ai_policy
+                .as_loaded()
+                .is_none()
+        {
+            self.project_sync.program_state.set_ai_policy_loading();
         }
         let mut saving_ai_mode = None;
         if let ProgramHubAction::SetAccountAiMode(target_mode) = action {
@@ -3330,7 +2961,7 @@ impl App {
                     // fallback, and fall back to public share download for signed-out / non-member
                     // visitors.
                     match ProjectSyncClient::from_keychain(&registry_url) {
-                        Ok(client) => match run_deep_link_open_authenticated_with_client(
+                        Ok(client) => match run_deep_link_open_authenticated_with_board(
                             &client,
                             &project,
                             revision,
@@ -3338,11 +2969,15 @@ impl App {
                             &dir,
                             store_path.as_deref(),
                         ) {
-                            Ok((path, record)) => HubJobDone::OpenedProject {
-                                label,
-                                path,
-                                record,
-                            },
+                            Ok((path, record, resolved_board, resolved_sha)) => {
+                                HubJobDone::OpenedProject {
+                                    label,
+                                    path,
+                                    record,
+                                    board: Some(resolved_board),
+                                    revision: Some(resolved_sha),
+                                }
+                            }
                             Err(SyncError::Config(msg))
                                 if board.is_some() || msg.contains("Multi-board") =>
                             {
@@ -3359,6 +2994,8 @@ impl App {
                                         label,
                                         path: dl.path,
                                         record: None,
+                                        board: board.clone(),
+                                        revision: revision.or(Some(dl.remix_of.revision)),
                                     },
                                     Err(e) => HubJobDone::Failed(e.to_string()),
                                 }
@@ -3370,6 +3007,8 @@ impl App {
                                     label,
                                     path: dl.path,
                                     record: None,
+                                    board: board.clone(),
+                                    revision: revision.or(Some(dl.remix_of.revision)),
                                 },
                                 Err(e) => HubJobDone::Failed(e.to_string()),
                             }
@@ -3896,6 +3535,8 @@ impl App {
         {
             self.project_sync.reset_for(current_path);
         }
+        self.refresh_local_disk_hash();
+        self.consume_pending_project_jump();
 
         let active_board_raw = self.project_workspace.active_board_id().to_owned();
         let current_opening = self.engine.opening();
@@ -4039,6 +3680,329 @@ impl App {
         }
     }
 
+    /// Process canceled/failed/completed `FileUi` open transitions for any
+    /// pending deep-link or Hub project open jump, consuming the jump at most
+    /// once after the requested board and revision are confirmed loaded (F3).
+    fn consume_pending_project_jump(&mut self) {
+        if let Some(outcome) = self.files.take_open_outcome() {
+            match outcome {
+                OpenPathOutcome::Canceled { path } => {
+                    if self
+                        .project_sync
+                        .pending_coop_room
+                        .as_ref()
+                        .and_then(|p| p.awaiting_path.as_deref())
+                        .is_some_and(|p| deep_link::paths_match(p, &path))
+                    {
+                        self.project_sync.pending_coop_room = None;
+                    }
+                    if self
+                        .project_sync
+                        .pending_spatial_jump
+                        .as_ref()
+                        .is_some_and(|j| j.matches_path(&path))
+                        && let Some(jump) = self.project_sync.pending_spatial_jump.take()
+                    {
+                        self.say(Level::Info, format!("Cancelled opening {}.", jump.label));
+                    }
+                }
+                OpenPathOutcome::Failed { path, error } => {
+                    if self
+                        .project_sync
+                        .pending_coop_room
+                        .as_ref()
+                        .and_then(|p| p.awaiting_path.as_deref())
+                        .is_some_and(|p| deep_link::paths_match(p, &path))
+                    {
+                        self.project_sync.pending_coop_room = None;
+                    }
+                    if self
+                        .project_sync
+                        .pending_spatial_jump
+                        .as_ref()
+                        .is_some_and(|j| j.matches_path(&path))
+                        && let Some(jump) = self.project_sync.pending_spatial_jump.take()
+                    {
+                        self.say(
+                            Level::Warning,
+                            format!("Could not open {}: {error}", jump.label),
+                        );
+                    }
+                }
+            }
+        }
+
+        let poll_state = self.project_sync.pending_spatial_jump.as_ref().map(|jump| {
+            jump.poll_load_state(
+                self.files.document_epoch(),
+                self.files.path(),
+                self.files.busy(),
+                self.files.prompting(),
+            )
+        });
+        match poll_state {
+            Some(deep_link::PendingJumpPoll::Ready) => {
+                if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
+                    self.apply_confirmed_project_jump(jump);
+                }
+            }
+            Some(deep_link::PendingJumpPoll::Invalidated) => {
+                self.project_sync.pending_spatial_jump = None;
+            }
+            Some(deep_link::PendingJumpPoll::Waiting) | None => {}
+        }
+    }
+
+    /// Apply a deep-link / Hub jump target strictly AFTER confirming the
+    /// requested board and revision are loaded in the window (F3).
+    fn apply_confirmed_project_jump(&mut self, jump: deep_link::PendingProjectJump) {
+        if let Some(target_board) = jump.board.as_ref()
+            && self.project_workspace.active_board_id() != target_board.as_str()
+        {
+            if self
+                .project_workspace
+                .boards
+                .contains_key(target_board.as_str())
+            {
+                self.switch_board(target_board.as_str());
+                self.project_sync.last_observed_board_id =
+                    self.project_workspace.active_board_id().to_owned();
+                self.project_sync.last_observed_opening = self.engine.opening();
+            } else {
+                self.say(
+                    Level::Warning,
+                    format!(
+                        "Opened {} from Sparksmith Hub, but board '{}' was not found in this project.",
+                        jump.label,
+                        target_board.as_str()
+                    ),
+                );
+                return;
+            }
+        }
+
+        let mut missing: Vec<String> = Vec::new();
+        if let (Some(expected_rev), Some(rec)) = (jump.revision, self.project_sync.record.as_ref())
+            && let Ok(active_board) = self.active_sync_board_slug()
+            && let Some(loaded_rev) = rec.parent_for_board(&active_board)
+            && loaded_rev != expected_rev
+        {
+            let want = &expected_rev.to_string()[..8];
+            let got = &loaded_rev.to_string()[..8];
+            missing.push(format!("requested revision {want} (loaded {got})"));
+        }
+
+        match jump.view {
+            Some(deep_link::DeepLinkView::Schematic) => {
+                self.window()
+                    .show_workspace(crate::shell::Workspace::Schematic);
+            }
+            Some(deep_link::DeepLinkView::Layout) => {
+                self.window().show_workspace(crate::shell::Workspace::Pcb);
+                self.pcb.set_mode(crate::pcb_editor::PcbMode::Layout);
+            }
+            Some(deep_link::DeepLinkView::ThreeD | deep_link::DeepLinkView::Assembly) => {
+                self.window().show_workspace(crate::shell::Workspace::Pcb);
+                self.pcb.set_mode(crate::pcb_editor::PcbMode::ThreeD);
+            }
+            Some(deep_link::DeepLinkView::Bom) => {
+                self.assembly.open = true;
+                self.assembly.tab = crate::assembly_ui::AssemblyTab::BomPanel;
+            }
+            Some(deep_link::DeepLinkView::General) | None => {}
+        }
+
+        let mut focused_instance: Option<sparksmith_core::Id> = None;
+        if let Some(refdes) = jump.refdes.as_deref() {
+            let found = self
+                .engine
+                .project()
+                .instances
+                .iter()
+                .find(|inst| inst.designator.eq_ignore_ascii_case(refdes))
+                .map(|inst| inst.id);
+            if let Some(inst_id) = found {
+                focused_instance = Some(inst_id);
+                if jump.view == Some(deep_link::DeepLinkView::Schematic) {
+                    self.schematic
+                        .select_instance(Some(inst_id), self.engine.project());
+                } else {
+                    self.pcb.set_selection(Some(inst_id), None, None);
+                }
+            } else {
+                missing.push(format!("component '{refdes}'"));
+            }
+        }
+
+        if let Some(node) = jump.node.as_deref() {
+            let node_matched = self.locate_3d_deep_link_node(node, &mut focused_instance);
+            if !node_matched {
+                missing.push(format!("3D node '{node}'"));
+            }
+        }
+
+        let placement_mm = focused_instance.and_then(|id| {
+            self.engine
+                .project()
+                .placements
+                .iter()
+                .find(|p| p.instance == id)
+                .map(sparksmith_core::Placement::position_mm)
+        });
+        let half_mm = 5.0_f64;
+        match jump.view {
+            Some(deep_link::DeepLinkView::Schematic) => {
+                if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
+                    self.schematic
+                        .focus_spot_mm([x as f64 / 1_000_000.0, y as f64 / 1_000_000.0]);
+                }
+            }
+            Some(deep_link::DeepLinkView::ThreeD | deep_link::DeepLinkView::Assembly) => {
+                if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
+                    let x_mm = x as f64 / 1_000_000.0;
+                    let y_mm = y as f64 / 1_000_000.0;
+                    let z_mm = jump.z_nm.unwrap_or(0) as f64 / 1_000_000.0;
+                    self.scene.focus_assembly_point([x_mm, y_mm, z_mm]);
+                    self.pcb.focus_spot_mm(
+                        [
+                            [x_mm - half_mm, y_mm - half_mm],
+                            [x_mm + half_mm, y_mm + half_mm],
+                        ],
+                        None,
+                    );
+                } else if let Some([px, py]) = placement_mm {
+                    let z_mm = jump.z_nm.unwrap_or(0) as f64 / 1_000_000.0;
+                    self.scene.focus_assembly_point([px, py, z_mm]);
+                }
+            }
+            _ => {
+                if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
+                    let x_mm = x as f64 / 1_000_000.0;
+                    let y_mm = y as f64 / 1_000_000.0;
+                    self.pcb.focus_spot_mm(
+                        [
+                            [x_mm - half_mm, y_mm - half_mm],
+                            [x_mm + half_mm, y_mm + half_mm],
+                        ],
+                        None,
+                    );
+                } else if let Some([px, py]) = placement_mm {
+                    self.pcb.focus_spot_mm(
+                        [[px - half_mm, py - half_mm], [px + half_mm, py + half_mm]],
+                        None,
+                    );
+                }
+            }
+        }
+
+        if let Some(note_id) = jump.note {
+            self.project_sync.review_state.selected_note_id = Some(note_id);
+            review_pins_ui::focus_canvas_note(note_id);
+            if self.project_sync.review_state.summary.is_some() {
+                if !self
+                    .project_sync
+                    .review_state
+                    .notes
+                    .iter()
+                    .any(|n| n.id == note_id)
+                {
+                    missing.push(format!("review note #{note_id}"));
+                }
+            } else {
+                self.project_sync.pending_note_focus = Some(note_id);
+            }
+        }
+
+        if missing.is_empty() {
+            let suffix = jump.format_detail_suffix();
+            self.say(
+                Level::Ok,
+                format!("Opened {} from Sparksmith Hub{suffix}", jump.label),
+            );
+        } else {
+            self.say(
+                Level::Warning,
+                format!(
+                    "Opened {} from Sparksmith Hub, but could not locate {}.",
+                    jump.label,
+                    missing.join(", ")
+                ),
+            );
+        }
+    }
+
+    fn locate_3d_deep_link_node(
+        &mut self,
+        node: &str,
+        focused_instance: &mut Option<sparksmith_core::Id>,
+    ) -> bool {
+        if let Some(board_key) = node.strip_prefix("pcb__") {
+            return self
+                .project_workspace
+                .active_board_id()
+                .eq_ignore_ascii_case(board_key)
+                || self
+                    .project_workspace
+                    .boards
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(board_key));
+        }
+        if let Some(ic_key) = node.strip_prefix("ic__") {
+            if let Some(inst) = self
+                .engine
+                .project()
+                .instances
+                .iter()
+                .find(|i| i.designator.eq_ignore_ascii_case(ic_key))
+            {
+                let id = inst.id;
+                if focused_instance.is_none() {
+                    *focused_instance = Some(id);
+                    self.pcb.set_selection(Some(id), None, None);
+                }
+                return true;
+            }
+            return false;
+        }
+        if let Some(mech_key) = node.strip_prefix("mech__") {
+            return self.engine.project().assembly_links.iter().any(|link| {
+                link.label.eq_ignore_ascii_case(mech_key)
+                    || link.component.eq_ignore_ascii_case(mech_key)
+                    || suggest_project_slug(&link.label).eq_ignore_ascii_case(mech_key)
+                    || suggest_project_slug(&link.component).eq_ignore_ascii_case(mech_key)
+            });
+        }
+        if self
+            .project_workspace
+            .active_board_id()
+            .eq_ignore_ascii_case(node)
+            || self
+                .project_workspace
+                .boards
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(node))
+        {
+            return true;
+        }
+        if let Some(inst) = self
+            .engine
+            .project()
+            .instances
+            .iter()
+            .find(|i| i.designator.eq_ignore_ascii_case(node))
+        {
+            let id = inst.id;
+            if focused_instance.is_none() {
+                *focused_instance = Some(id);
+                self.pcb.set_selection(Some(id), None, None);
+            }
+            return true;
+        }
+        self.engine.project().assembly_links.iter().any(|link| {
+            link.label.eq_ignore_ascii_case(node) || link.component.eq_ignore_ascii_case(node)
+        })
+    }
+
     fn matches_active_sync_target(
         &self,
         target_project: &SyncProjectRef,
@@ -4110,6 +4074,13 @@ impl App {
                     {
                         self.project_sync.e2ee_enabled = true;
                     }
+                    if error.is_none()
+                        && let Some(latest) = revisions.first()
+                    {
+                        self.project_sync
+                            .observed_remote_heads
+                            .insert(target_board.clone(), latest.revision.sha256);
+                    }
                     self.project_sync.milestones = milestones;
                     self.project_sync.revisions = revisions;
                     self.project_sync.share_url = share_url;
@@ -4180,6 +4151,17 @@ impl App {
                             ),
                         );
                     }
+                    let remote_head = revisions
+                        .first()
+                        .map(|r| r.revision.sha256)
+                        .or_else(|| record.parent_for_board(&board));
+                    if let Some(head) = remote_head {
+                        self.project_sync
+                            .observed_remote_heads
+                            .insert(board.clone(), head);
+                    }
+                    self.project_sync.local_disk_hash_cache = None;
+                    self.refresh_local_disk_hash();
                     self.project_sync.visibility =
                         Some(VisibilityChoice::from_sync(record.visibility));
                     self.project_sync.e2ee_enabled =
@@ -4240,6 +4222,11 @@ impl App {
                         &target_board,
                         opening_epoch,
                     ) {
+                        if let Some(latest) = revisions.first() {
+                            self.project_sync
+                                .observed_remote_heads
+                                .insert(target_board, latest.revision.sha256);
+                        }
                         self.project_sync.error = Some(message);
                         self.project_sync.revisions = revisions;
                         if let Some(copy_path) = account_copy {
@@ -4355,6 +4342,8 @@ impl App {
                             label,
                             path,
                             record,
+                            board,
+                            revision,
                         } => {
                             let mut coop_room_note: Option<String> = None;
                             if let Some(rec) = &record {
@@ -4390,54 +4379,52 @@ impl App {
                             } else {
                                 self.project_sync.close();
                             }
-                            self.files.request(crate::file_ui::Action::OpenPath(path));
-                            if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
-                                match jump.view.as_deref() {
-                                    Some("schematic") => self
-                                        .window()
-                                        .show_workspace(crate::shell::Workspace::Schematic),
-                                    Some("layout") | Some("3d") => {
-                                        self.window().show_workspace(crate::shell::Workspace::Pcb);
-                                    }
-                                    _ => {}
+                            let resolved_board = board.or_else(|| {
+                                record
+                                    .as_ref()
+                                    .and_then(|r| r.boards.keys().next().cloned())
+                            });
+                            let resolved_revision = revision.or_else(|| {
+                                record
+                                    .as_ref()
+                                    .zip(resolved_board.as_ref())
+                                    .and_then(|(rec, b)| rec.parent_for_board(b))
+                            });
+                            match self.files.request_open_path(path.clone()) {
+                                OpenPathRequest::Started { epoch }
+                                | OpenPathRequest::Prompting { epoch } => {
+                                    let mut jump = self
+                                        .project_sync
+                                        .pending_spatial_jump
+                                        .take()
+                                        .unwrap_or_else(|| {
+                                            deep_link::PendingProjectJump::plain(
+                                                label.clone(),
+                                                record.as_ref().map(|r| r.project.clone()),
+                                                resolved_board.clone(),
+                                                resolved_revision,
+                                            )
+                                        });
+                                    jump.bind_open_request(
+                                        label,
+                                        path,
+                                        epoch,
+                                        resolved_board,
+                                        resolved_revision,
+                                        coop_room_note,
+                                    );
+                                    self.project_sync.pending_spatial_jump = Some(jump);
                                 }
-                                if let Some(note_id) = jump.note {
-                                    self.project_sync.review_state.selected_note_id = Some(note_id);
-                                    review_pins_ui::focus_canvas_note(note_id);
+                                OpenPathRequest::Busy => {
+                                    self.project_sync.pending_spatial_jump = None;
+                                    self.project_sync.pending_coop_room = None;
+                                    self.say(
+                                        Level::Warning,
+                                        format!(
+                                            "Could not open {label} from Sparksmith Hub: another file operation or prompt is active."
+                                        ),
+                                    );
                                 }
-                                let mut detail = Vec::new();
-                                if let Some(note_text) = coop_room_note {
-                                    detail.push(note_text);
-                                }
-                                if let Some(id) = jump.note {
-                                    detail.push(format!("note #{id}"));
-                                }
-                                if let Some(refdes) = jump.refdes {
-                                    detail.push(refdes);
-                                }
-                                if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
-                                    detail.push(format!(
-                                        "({:.2}, {:.2}) mm",
-                                        x as f64 / 1_000_000.0,
-                                        y as f64 / 1_000_000.0
-                                    ));
-                                }
-                                let suffix = if detail.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" ({})", detail.join(" · "))
-                                };
-                                self.say(
-                                    Level::Ok,
-                                    format!("Opened {label} from Sparksmith Hub{suffix}"),
-                                );
-                            } else if let Some(note_text) = coop_room_note {
-                                self.say(
-                                    Level::Ok,
-                                    format!("Opened {label} from Sparksmith Hub ({note_text})"),
-                                );
-                            } else {
-                                self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
                             }
                         }
                         HubJobDone::Remixed(downloaded) => {
@@ -4457,6 +4444,7 @@ impl App {
                             );
                         }
                         HubJobDone::Failed(why) => {
+                            self.project_sync.pending_spatial_jump = None;
                             self.project_sync.pending_coop_room = None;
                             self.project_sync.hub_checked = true;
                             self.project_sync.hub_status = None;
@@ -4594,6 +4582,26 @@ impl App {
                         }
                         self.project_sync.review_state.docs = docs;
                         self.project_sync.review_state.publish_to_canvas();
+                        if let Some(note_id) = self.project_sync.pending_note_focus.take() {
+                            if !self
+                                .project_sync
+                                .review_state
+                                .notes
+                                .iter()
+                                .any(|n| n.id == note_id)
+                            {
+                                self.say(
+                                    Level::Warning,
+                                    format!(
+                                        "Review note #{note_id} could not be located on board '{}'.",
+                                        self.project_workspace.active_board_id()
+                                    ),
+                                );
+                            } else {
+                                self.project_sync.review_state.selected_note_id = Some(note_id);
+                                review_pins_ui::focus_canvas_note(note_id);
+                            }
+                        }
                     }
                 }
                 ReviewJobDone::LoadedDoc {
@@ -4646,10 +4654,31 @@ impl App {
                             .is_some_and(|d| d.slug == slug)
                         {
                             self.project_sync.review_state.active_doc = None;
+                            self.project_sync.review_state.editing_doc = false;
                         }
+                        self.project_sync.review_state.doc_conflict = None;
                         self.project_sync.review_state.status_message =
                             Some(format!("Deleted research document /{slug}."));
                         self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                    }
+                }
+                ReviewJobDone::DocConflict {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    kind,
+                    slug,
+                    message,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        // Keep the user's open draft and edit form completely intact (F1).
+                        self.project_sync
+                            .review_state
+                            .set_doc_conflict(kind, slug, message);
                     }
                 }
                 ReviewJobDone::UploadedAsset {
@@ -4752,35 +4781,45 @@ impl App {
                 } => {
                     self.project_sync.program_state.orgs = orgs;
                     if let Some(prefs) = account_ai_prefs {
-                        self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
-                        let effective_mode = match self.project_sync.queued_account_ai_mode {
-                            Some(queued) if is_stricter_ai_mode(queued, prefs.ai_mode) => queued,
-                            _ => prefs.ai_mode,
-                        };
-                        self.project_sync.program_state.account_ai_mode = effective_mode;
-                        self.project_sync.program_state.plan_locked_sovereign =
-                            prefs.plan_locked_sovereign;
-                        self.project_sync.program_state.allowed_ai_modes =
-                            prefs.allowed_modes.clone();
-                        self.assistant.conversation.plan_locked_sovereign =
-                            prefs.plan_locked_sovereign;
-                        self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
-                        // The account's mode is the one the assistant's
-                        // runs ask for (a plan lock makes it EU Sovereign).
-                        self.assistant.conversation.ai_privacy_mode = if prefs.plan_locked_sovereign
+                        if self
+                            .project_sync
+                            .program_state
+                            .set_account_ai_policy(prefs.clone())
                         {
-                            sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                            self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
+                            let effective_mode = match self.project_sync.queued_account_ai_mode {
+                                Some(queued) if is_stricter_ai_mode(queued, prefs.ai_mode) => {
+                                    queued
+                                }
+                                _ => prefs.ai_mode,
+                            };
+                            self.project_sync.program_state.account_ai_mode = effective_mode;
+                            self.assistant.conversation.plan_locked_sovereign =
+                                prefs.plan_locked_sovereign;
+                            self.assistant.conversation.allowed_ai_modes =
+                                prefs.allowed_modes.clone();
+                            // The account's mode is the one the assistant's
+                            // runs ask for (a plan lock makes it EU Sovereign).
+                            self.assistant.conversation.ai_privacy_mode =
+                                if prefs.plan_locked_sovereign {
+                                    sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                                } else {
+                                    model_ai_mode(effective_mode)
+                                };
+                            self.settings_window.ai.set_ai_preferences(Some(
+                                sparksmith_assist::model::account::AccountAiPreferences {
+                                    ai_mode: model_ai_mode(effective_mode),
+                                    plan_locked_sovereign: prefs.plan_locked_sovereign,
+                                    allowed_modes: prefs.allowed_modes,
+                                },
+                            ));
                         } else {
-                            model_ai_mode(effective_mode)
-                        };
-                        self.settings_window.ai.set_ai_preferences(Some(
-                            sparksmith_assist::model::account::AccountAiPreferences {
-                                ai_mode: model_ai_mode(effective_mode),
-                                plan_locked_sovereign: prefs.plan_locked_sovereign,
-                                allowed_modes: prefs.allowed_modes,
-                            },
-                        ));
+                            self.settings_window.ai.ai_preferences_unavailable();
+                        }
                     } else {
+                        self.project_sync.program_state.set_ai_policy_unavailable(
+                            "Could not load AI routing policy from Sparksmith Hub.",
+                        );
                         self.settings_window.ai.ai_preferences_unavailable();
                     }
                     self.project_sync.program_state.project_ai_prefs = project_ai_prefs;
@@ -4801,31 +4840,37 @@ impl App {
                         Some(format!("Exported rolled-up BOM CSV to {}.", path.display()));
                 }
                 ProgramJobDone::UpdatedAccountAiPrefs(prefs) => {
-                    self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
-                    self.project_sync.program_state.account_ai_mode = prefs.ai_mode;
-                    self.project_sync.program_state.plan_locked_sovereign =
-                        prefs.plan_locked_sovereign;
-                    self.project_sync.program_state.allowed_ai_modes = prefs.allowed_modes.clone();
-                    self.assistant.conversation.plan_locked_sovereign = prefs.plan_locked_sovereign;
-                    self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
-                    self.assistant.conversation.ai_privacy_mode = if prefs.plan_locked_sovereign {
-                        sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                    if self
+                        .project_sync
+                        .program_state
+                        .set_account_ai_policy(prefs.clone())
+                    {
+                        self.project_sync.committed_account_ai_mode = Some(prefs.ai_mode);
+                        self.assistant.conversation.plan_locked_sovereign =
+                            prefs.plan_locked_sovereign;
+                        self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
+                        self.assistant.conversation.ai_privacy_mode = if prefs.plan_locked_sovereign
+                        {
+                            sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                        } else {
+                            model_ai_mode(prefs.ai_mode)
+                        };
+                        self.assistant.conversation.served_ai_mode = None;
+                        self.settings_window.ai.set_ai_preferences(Some(
+                            sparksmith_assist::model::account::AccountAiPreferences {
+                                ai_mode: model_ai_mode(prefs.ai_mode),
+                                plan_locked_sovereign: prefs.plan_locked_sovereign,
+                                allowed_modes: prefs.allowed_modes,
+                            },
+                        ));
+                        self.sync_assistant_hub_policy();
+                        self.project_sync.program_state.status_message = Some(format!(
+                            "AI privacy mode set to {}.",
+                            prefs.ai_mode.display_label()
+                        ));
                     } else {
-                        model_ai_mode(prefs.ai_mode)
-                    };
-                    self.assistant.conversation.served_ai_mode = None;
-                    self.settings_window.ai.set_ai_preferences(Some(
-                        sparksmith_assist::model::account::AccountAiPreferences {
-                            ai_mode: model_ai_mode(prefs.ai_mode),
-                            plan_locked_sovereign: prefs.plan_locked_sovereign,
-                            allowed_modes: prefs.allowed_modes,
-                        },
-                    ));
-                    self.sync_assistant_hub_policy();
-                    self.project_sync.program_state.status_message = Some(format!(
-                        "AI privacy mode set to {}.",
-                        prefs.ai_mode.display_label()
-                    ));
+                        self.settings_window.ai.ai_preferences_unavailable();
+                    }
                 }
                 ProgramJobDone::UpdatedProjectAiPrefs(prefs) => {
                     self.project_sync.program_state.project_ai_prefs = Some(prefs);
@@ -4853,6 +4898,9 @@ impl App {
                         );
                         self.sync_assistant_hub_policy();
                     } else {
+                        self.project_sync
+                            .program_state
+                            .set_ai_policy_unavailable(why.clone());
                         self.settings_window.ai.ai_preferences_unavailable();
                     }
                     self.project_sync.program_state.error_message = Some(why);
@@ -5866,10 +5914,12 @@ impl App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_downloaded_sync_record(
     project: SyncProjectRef,
     board: SyncBoardSlug,
     sha256: SyncHash,
+    local_sha256: Option<SyncHash>,
     uploaded_at: u64,
     revision_is_e2ee: bool,
     detail: Option<&ProjectDetail>,
@@ -5891,16 +5941,29 @@ fn build_downloaded_sync_record(
     } else {
         detail.map_or(0, |d| d.updated_at)
     };
-    LocalSyncRecord::new_for_board(
-        project,
-        board,
-        sha256,
-        visibility,
-        licence,
-        download,
-        synced_at,
-        e2ee_enabled,
-    )
+    match local_sha256 {
+        Some(local_hash) => LocalSyncRecord::new_for_board_with_local_hash(
+            project,
+            board,
+            sha256,
+            local_hash,
+            visibility,
+            licence,
+            download,
+            synced_at,
+            e2ee_enabled,
+        ),
+        None => LocalSyncRecord::new_for_board(
+            project,
+            board,
+            sha256,
+            visibility,
+            licence,
+            download,
+            synced_at,
+            e2ee_enabled,
+        ),
+    }
 }
 
 fn persist_local_sync_record(
@@ -6020,6 +6083,21 @@ fn resolve_remote_board_for_project(
                 .unwrap_or(detail.updated_at);
             return Ok((detail, board, sha, uploaded_at));
         }
+        // Multi-board historic revision fallback when a legacy link omits `board`:
+        // probe each board's revision history and resolve iff exactly one board owns `sha`.
+        let mut historic_matches: Vec<(SyncBoardSlug, u64)> = Vec::new();
+        for entry in &detail.boards {
+            if let Ok(list) =
+                client.list_board_revisions(project, &entry.board, SyncPage::default())
+                && let Some(found) = list.revisions.iter().find(|r| r.revision.sha256 == sha)
+            {
+                historic_matches.push((entry.board.clone(), found.revision.uploaded_at));
+            }
+        }
+        if historic_matches.len() == 1 {
+            let (board, uploaded_at) = historic_matches.remove(0);
+            return Ok((detail, board, sha, uploaded_at));
+        }
         return Err(SyncError::Config(
             "Cannot determine which board owns the requested revision; select a board explicitly."
                 .into(),
@@ -6074,10 +6152,12 @@ fn run_open_account_project_with_client(
             .download_board_to_dir_decrypted(project, &board, resolved_sha, None, dir, "hub")
         {
             Ok(path) => {
+                let local_hash = hash_local_file(&path).ok();
                 let record = build_downloaded_sync_record(
                     project.clone(),
-                    board,
+                    board.clone(),
                     resolved_sha,
+                    local_hash,
                     uploaded_at,
                     detail.e2ee_enabled,
                     Some(&detail),
@@ -6088,6 +6168,8 @@ fn run_open_account_project_with_client(
                     label,
                     path,
                     record: Some(record),
+                    board: Some(board),
+                    revision: Some(resolved_sha),
                 }
             }
             Err(e) => HubJobDone::Failed(e.to_string()),
@@ -6096,22 +6178,24 @@ fn run_open_account_project_with_client(
     }
 }
 
-fn run_deep_link_open_authenticated_with_client(
+fn run_deep_link_open_authenticated_with_board(
     client: &ProjectSyncClient,
     project: &SyncProjectRef,
     revision: Option<SyncHash>,
     board: Option<&SyncBoardSlug>,
     dir: &Path,
     store_path: Option<&Path>,
-) -> Result<(PathBuf, Option<LocalSyncRecord>), SyncError> {
+) -> Result<(PathBuf, Option<LocalSyncRecord>, SyncBoardSlug, SyncHash), SyncError> {
     let (detail, board, sha, uploaded_at) =
         resolve_remote_board_for_project(client, project, revision, board)?;
     let path = client.download_board_to_dir_decrypted(project, &board, sha, None, dir, "hub")?;
+    let local_hash = hash_local_file(&path).ok();
     let record = if should_bind_opened_hub_project(&detail) {
         let rec = build_downloaded_sync_record(
             project.clone(),
-            board,
+            board.clone(),
             sha,
+            local_hash,
             uploaded_at,
             detail.e2ee_enabled,
             Some(&detail),
@@ -6122,6 +6206,21 @@ fn run_deep_link_open_authenticated_with_client(
     } else {
         None
     };
+    Ok((path, record, board, sha))
+}
+
+#[cfg(test)]
+fn run_deep_link_open_authenticated_with_client(
+    client: &ProjectSyncClient,
+    project: &SyncProjectRef,
+    revision: Option<SyncHash>,
+    board: Option<&SyncBoardSlug>,
+    dir: &Path,
+    store_path: Option<&Path>,
+) -> Result<(PathBuf, Option<LocalSyncRecord>), SyncError> {
+    let (path, record, _, _) = run_deep_link_open_authenticated_with_board(
+        client, project, revision, board, dir, store_path,
+    )?;
     Ok((path, record))
 }
 
@@ -6142,10 +6241,12 @@ fn run_restore_job_with_client(
     ) {
         Ok(path) => {
             let detail = client.get_project_detail(project).ok().flatten();
+            let local_hash = hash_local_file(&path).ok();
             let record = build_downloaded_sync_record(
                 project.clone(),
                 board_slug.clone(),
                 sha256,
+                local_hash,
                 uploaded_at,
                 envelope.is_some(),
                 detail.as_ref(),
@@ -6193,10 +6294,12 @@ fn download_diverged_copy_with_client(
         return (revisions, None, None);
     };
     let detail = client.get_project_detail(pref).ok().flatten();
+    let local_hash = hash_local_file(&copy_path).ok();
     let copy_record = build_downloaded_sync_record(
         pref.clone(),
         board_slug.clone(),
         latest.revision.sha256,
+        local_hash,
         latest.revision.uploaded_at,
         latest.revision.project_e2ee().is_some() || e2ee_requested,
         detail.as_ref(),
@@ -6422,25 +6525,61 @@ fn run_review_action_with_client(
             slug,
             title,
             body_md,
+            condition,
         } => match DocSlug::parse(&slug) {
-            Some(parsed) => match client.upsert_doc(project, &parsed, &title, &body_md) {
-                Ok(doc) => ReviewJobDone::SavedDoc {
-                    target_project: project.clone(),
-                    target_board: board.clone(),
-                    opening_epoch,
-                    doc,
-                },
-                Err(e) => fail(e.to_string()),
-            },
+            Some(parsed) => {
+                match client.upsert_doc(project, &parsed, &title, &body_md, condition) {
+                    Ok(doc) => ReviewJobDone::SavedDoc {
+                        target_project: project.clone(),
+                        target_board: board.clone(),
+                        opening_epoch,
+                        doc,
+                    },
+                    Err(e) if e.is_doc_slug_exists() => ReviewJobDone::DocConflict {
+                        target_project: project.clone(),
+                        target_board: board.clone(),
+                        opening_epoch,
+                        kind: DocConflictKind::SlugExists,
+                        slug: slug.clone(),
+                        message: format!(
+                            "A research document named '/{slug}' already exists. Open it to compare or save your draft under a new slug."
+                        ),
+                    },
+                    Err(e) if e.is_doc_conflict() => ReviewJobDone::DocConflict {
+                        target_project: project.clone(),
+                        target_board: board.clone(),
+                        opening_epoch,
+                        kind: DocConflictKind::StaleVersion,
+                        slug: slug.clone(),
+                        message: format!(
+                            "Research document '/{slug}' was updated by another collaborator. Your draft was kept open — reload the latest version or save as a copy."
+                        ),
+                    },
+                    Err(e) => fail(e.to_string()),
+                }
+            }
             None => fail(format!("Invalid research document slug '{slug}'.")),
         },
-        ReviewAction::DeleteDoc { slug } => match DocSlug::parse(&slug) {
-            Some(parsed) => match client.delete_doc(project, &parsed) {
+        ReviewAction::DeleteDoc {
+            slug,
+            expected_updated_at,
+        } => match DocSlug::parse(&slug) {
+            Some(parsed) => match client.delete_doc(project, &parsed, expected_updated_at) {
                 Ok(()) => ReviewJobDone::DeletedDoc {
                     target_project: project.clone(),
                     target_board: board.clone(),
                     opening_epoch,
                     slug,
+                },
+                Err(e) if e.is_doc_conflict() => ReviewJobDone::DocConflict {
+                    target_project: project.clone(),
+                    target_board: board.clone(),
+                    opening_epoch,
+                    kind: DocConflictKind::StaleVersion,
+                    slug: slug.clone(),
+                    message: format!(
+                        "Research document '/{slug}' changed on Hub since you opened it. Reload the latest version before deleting."
+                    ),
                 },
                 Err(e) => fail(e.to_string()),
             },
@@ -6808,11 +6947,14 @@ fn run_upload_job(
 
     match client.push_revision(push_req) {
         Ok(pushed) => {
+            let local_file_sha256 = hash_local_file(path)
+                .unwrap_or_else(|_| sparksmith_hub_contract::hash::bytes_hash(&file_bytes));
             let mut record = existing.unwrap_or_else(|| {
-                LocalSyncRecord::new_for_board(
+                LocalSyncRecord::new_for_board_with_local_hash(
                     pref.clone(),
                     board_slug.clone(),
                     pushed.revision.revision.sha256,
+                    local_file_sha256,
                     pushed.visibility,
                     pushed.licence.clone(),
                     pushed.download,
@@ -6825,9 +6967,10 @@ fn run_upload_job(
             record.licence = pushed.licence.clone();
             record.download = pushed.download;
             record.e2ee_enabled = pushed.e2ee_enabled;
-            record.record_board_push(
+            record.record_board_push_with_local_hash(
                 board_slug.clone(),
                 pushed.revision.revision.sha256,
+                local_file_sha256,
                 pushed.revision.revision.uploaded_at,
             );
             if let Ok(sp) = ProjectSyncStore::default_path()
@@ -7060,6 +7203,8 @@ mod tests {
                 view: None,
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -7081,6 +7226,8 @@ mod tests {
                 view: None,
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -7199,9 +7346,11 @@ mod tests {
                 room: None,
                 board: None,
                 note: Some(42),
-                view: Some("layout".into()),
+                view: Some(deep_link::DeepLinkView::Layout),
                 x_nm: Some(12_500_000),
                 y_nm: Some(-4_200_000),
+                z_nm: None,
+                node: None,
                 refdes: Some("U1".into()),
             }
         );
@@ -7219,9 +7368,11 @@ mod tests {
                 room: None,
                 board: None,
                 note: Some(7),
-                view: Some("3d".into()),
+                view: Some(deep_link::DeepLinkView::ThreeD),
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -7248,6 +7399,8 @@ mod tests {
                 view: None,
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -7263,9 +7416,11 @@ mod tests {
                 room: Some("room_abc.1".into()),
                 board: None,
                 note: Some(7),
-                view: Some("layout".into()),
+                view: Some(deep_link::DeepLinkView::Layout),
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -7300,6 +7455,8 @@ mod tests {
             label: "alice/esp32-node".into(),
             path: unauth_path,
             record: None,
+            board: None,
+            revision: None,
         })?;
         ax.app.project_sync.hub_job = Some(("Opening…".into(), rx));
         ax.app.poll_project_sync(&ax.ctx);
@@ -7344,6 +7501,8 @@ mod tests {
             label: "alice/esp32-node".into(),
             path: auth_path.clone(),
             record: Some(rec),
+            board: Some(SyncBoardSlug::main()),
+            revision: Some(canonical_main_sha),
         })?;
         ax.app.project_sync.hub_job = Some(("Opening…".into(), rx2));
         ax.app.poll_project_sync(&ax.ctx);
@@ -7451,6 +7610,87 @@ mod tests {
                 folder: "sparksmith-generated-parts".into(),
                 name: "chip-resistor-0603-091828".into(),
                 version: Some("1".into()),
+            }
+        );
+
+        // F3: Parse actual Hub-emitted review-pin URIs (both legacy `view=pcb`
+        // and canonical `view=layout`, multi-board historic `board`+`rev`+`note`,
+        // and 3D assembly pins with `z_nm`+`node`), plus all shared contract vectors.
+        for &(input, canonical) in sparksmith_hub_contract::links::GOLDEN_PROJECT_DEEP_LINK_VECTORS
+        {
+            let parsed_in = deep_link::parse(input)?;
+            let parsed_canon = deep_link::parse(canonical)?;
+            assert_eq!(parsed_in, parsed_canon, "input={input}");
+        }
+
+        let legacy_hub_pin = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/blinky?rev={SAMPLE_SHA}&view=pcb&x_nm=34500000&y_nm=19250000&refdes=R1"
+        ))?;
+        assert_eq!(
+            legacy_hub_pin,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                    project: SyncEntryName::parse("blinky").ok_or("proj")?,
+                },
+                revision: SyncHash::parse(SAMPLE_SHA),
+                room: None,
+                board: None,
+                note: None,
+                view: Some(deep_link::DeepLinkView::Layout),
+                x_nm: Some(34_500_000),
+                y_nm: Some(19_250_000),
+                z_nm: None,
+                node: None,
+                refdes: Some("R1".into()),
+            }
+        );
+
+        let multi_board_historic = deep_link::parse(
+            "sparksmith://open/project/acme/multi-board?board=sensor-pod&rev=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210&note=18&view=layout&x_nm=5000000&y_nm=8000000&refdes=C12",
+        )?;
+        assert_eq!(
+            multi_board_historic,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                    project: SyncEntryName::parse("multi-board").ok_or("proj")?,
+                },
+                revision: SyncHash::parse(
+                    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                ),
+                room: None,
+                board: SyncBoardSlug::parse("sensor-pod"),
+                note: Some(18),
+                view: Some(deep_link::DeepLinkView::Layout),
+                x_nm: Some(5_000_000),
+                y_nm: Some(8_000_000),
+                z_nm: None,
+                node: None,
+                refdes: Some("C12".into()),
+            }
+        );
+
+        let pin_3d = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/drone?board=carrier&rev={SAMPLE_SHA}&note=99&view=3d&x_nm=10500000&y_nm=-2250000&z_nm=4800000&node=pcb__carrier"
+        ))?;
+        assert_eq!(
+            pin_3d,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                    project: SyncEntryName::parse("drone").ok_or("proj")?,
+                },
+                revision: SyncHash::parse(SAMPLE_SHA),
+                room: None,
+                board: SyncBoardSlug::parse("carrier"),
+                note: Some(99),
+                view: Some(deep_link::DeepLinkView::ThreeD),
+                x_nm: Some(10_500_000),
+                y_nm: Some(-2_250_000),
+                z_nm: Some(4_800_000),
+                node: Some("pcb__carrier".into()),
+                refdes: None,
             }
         );
         Ok(())
@@ -10406,6 +10646,8 @@ mod tests {
                 view: None,
                 x_nm: None,
                 y_nm: None,
+                z_nm: None,
+                node: None,
                 refdes: None,
             }
         );
@@ -10431,6 +10673,8 @@ mod tests {
             label: "alice/multi-node".into(),
             path: pub_path,
             record: None,
+            board: Some(sensor_slug.clone()),
+            revision: None,
         })?;
         ax.app.project_sync.hub_job = Some(("Opening…".into(), rx_g));
         ax.app.poll_project_sync(&ax.ctx);
@@ -10586,6 +10830,706 @@ mod tests {
             ax.app.project_sync.coop.resync_banner.is_some(),
             "mismatched base_sha must surface the Resync from Hub banner"
         );
+        Ok(())
+    }
+
+    /// F1: Verify Desktop's review doc worker sends `create_only: true` on
+    /// Create, `expected_updated_at` on Edit and Delete, and that `409`
+    /// conflicts keep the user's open edit draft intact with conflict recovery.
+    #[test]
+    fn f1_doc_wire_preconditions_and_conflict_preserves_open_draft() -> Fallible {
+        use sparksmith_assist::hub_review::DocWriteCondition;
+        use sparksmith_assist::model::keys::Secret;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn http_reply(status: &str, body: &str) -> String {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+
+        let created_doc_json = serde_json::json!({
+            "doc": {
+                "id": 1,
+                "slug": "power-tree",
+                "title": "Power Tree",
+                "body_md": "# Rails",
+                "author_email": "ada@acme.example",
+                "created_at": 1000,
+                "updated_at": 2000,
+                "assets": []
+            }
+        })
+        .to_string();
+        let updated_doc_json = serde_json::json!({
+            "doc": {
+                "id": 1,
+                "slug": "power-tree",
+                "title": "Power Tree v2",
+                "body_md": "# Updated",
+                "author_email": "ada@acme.example",
+                "created_at": 1000,
+                "updated_at": 3000,
+                "assets": []
+            }
+        })
+        .to_string();
+        let conflict_body = serde_json::json!({
+            "error": {
+                "code": "doc.conflict",
+                "message": "Document was updated concurrently."
+            }
+        })
+        .to_string();
+        let slug_exists_body = serde_json::json!({
+            "error": {
+                "code": "doc.slug_exists",
+                "message": "Slug already exists."
+            }
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let replies = vec![
+            http_reply("200 OK", &created_doc_json),
+            http_reply("200 OK", &updated_doc_json),
+            http_reply("204 No Content", ""),
+            http_reply("409 Conflict", &conflict_body),
+            http_reply("409 Conflict", &slug_exists_body),
+            http_reply("409 Conflict", &conflict_body),
+        ];
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&raw[..end]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                                && let Ok(len) = v.trim().parse::<usize>()
+                            {
+                                content_len = len;
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+            seen
+        });
+
+        let tok = Secret::new("ssp_f1_test").ok_or("secret")?;
+        let client = HubReviewClient::new(&base, tok)?;
+        let project = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
+        };
+        let board = SyncBoardSlug::main();
+        let rev = SyncHash::parse(SAMPLE_SHA).ok_or("sha")?;
+
+        // 1. Create doc -> sends create_only: true.
+        let r1 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::SaveDoc {
+                slug: "power-tree".into(),
+                title: "Power Tree".into(),
+                body_md: "# Rails".into(),
+                condition: DocWriteCondition::CreateOnly,
+            },
+        );
+        assert!(matches!(r1, ReviewJobDone::SavedDoc { .. }));
+
+        // 2. Edit doc -> sends expected_updated_at: 2000.
+        let r2 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::SaveDoc {
+                slug: "power-tree".into(),
+                title: "Power Tree v2".into(),
+                body_md: "# Updated".into(),
+                condition: DocWriteCondition::ExpectedUpdatedAt(2000),
+            },
+        );
+        assert!(matches!(r2, ReviewJobDone::SavedDoc { .. }));
+
+        // 3. Delete doc -> sends ?expected_updated_at=3000.
+        let r3 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::DeleteDoc {
+                slug: "power-tree".into(),
+                expected_updated_at: 3000,
+            },
+        );
+        assert!(matches!(r3, ReviewJobDone::DeletedDoc { .. }));
+
+        // 4. Stale save returns 409 doc.conflict -> ReviewJobDone::DocConflict(StaleVersion).
+        let r4 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::SaveDoc {
+                slug: "power-tree".into(),
+                title: "My Unsaved Draft".into(),
+                body_md: "Keep this body open!".into(),
+                condition: DocWriteCondition::ExpectedUpdatedAt(2000),
+            },
+        );
+        assert!(matches!(
+            r4,
+            ReviewJobDone::DocConflict {
+                kind: DocConflictKind::StaleVersion,
+                ..
+            }
+        ));
+
+        // 5. Duplicate create returns 409 doc.slug_exists -> ReviewJobDone::DocConflict(SlugExists).
+        let r5 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::SaveDoc {
+                slug: "power-tree".into(),
+                title: "Dup".into(),
+                body_md: "Dup body".into(),
+                condition: DocWriteCondition::CreateOnly,
+            },
+        );
+        assert!(matches!(
+            r5,
+            ReviewJobDone::DocConflict {
+                kind: DocConflictKind::SlugExists,
+                ..
+            }
+        ));
+
+        // 6. Stale delete returns 409 doc.conflict -> ReviewJobDone::DocConflict(StaleVersion).
+        let r6 = run_review_action_with_client(
+            &client,
+            &project,
+            &board,
+            rev,
+            1,
+            ReviewAction::DeleteDoc {
+                slug: "power-tree".into(),
+                expected_updated_at: 2000,
+            },
+        );
+        assert!(matches!(
+            r6,
+            ReviewJobDone::DocConflict {
+                kind: DocConflictKind::StaleVersion,
+                ..
+            }
+        ));
+
+        let seen = server.join().unwrap_or_default();
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen[0].starts_with("PUT /v1/projects/acme/flight-ctrl/docs/power-tree ")
+                && seen[0].contains("\"create_only\":true")
+                && !seen[0].contains("expected_updated_at"),
+            "create request must send create_only: true without expected_updated_at: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("PUT /v1/projects/acme/flight-ctrl/docs/power-tree ")
+                && seen[1].contains("\"expected_updated_at\":2000")
+                && !seen[1].contains("create_only"),
+            "edit request must send expected_updated_at without create_only: {}",
+            seen[1]
+        );
+        assert!(
+            seen[2].starts_with(
+                "DELETE /v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=3000 "
+            ),
+            "delete request must send expected_updated_at query param: {}",
+            seen[2]
+        );
+
+        // 7. Polling a DocConflict result into App preserves the user's open draft & editing_doc = true!
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            project.clone(),
+            board.clone(),
+            rev,
+            SyncVisibility::Private,
+            None,
+            false,
+            2000,
+            false,
+        ));
+        let epoch = ax.app.project_sync.project_epoch;
+        ax.app.project_sync.review_state.active_doc = Some(ResearchDoc {
+            id: 1,
+            slug: "power-tree".into(),
+            title: "Power Tree".into(),
+            body_md: "# Rails".into(),
+            author_email: "ada@acme.example".into(),
+            created_at: 1000,
+            updated_at: 2000,
+            assets: Vec::new(),
+        });
+        ax.app.project_sync.review_state.editing_doc = true;
+        ax.app.project_sync.review_state.doc_title_draft = "My Unsaved Draft".into();
+        ax.app.project_sync.review_state.doc_body_draft = "Keep this body open!".into();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(ReviewJobDone::DocConflict {
+            target_project: project,
+            target_board: board,
+            opening_epoch: epoch,
+            kind: DocConflictKind::StaleVersion,
+            slug: "power-tree".into(),
+            message: "Document changed concurrently.".into(),
+        })?;
+        ax.app.project_sync.review_job = Some(rx);
+        ax.app.poll_project_sync(&ax.ctx);
+
+        assert!(
+            ax.app.project_sync.review_state.editing_doc,
+            "conflict must keep edit form open"
+        );
+        assert_eq!(
+            ax.app.project_sync.review_state.doc_title_draft,
+            "My Unsaved Draft"
+        );
+        assert_eq!(
+            ax.app.project_sync.review_state.doc_body_draft,
+            "Keep this body open!"
+        );
+        assert_eq!(
+            ax.app
+                .project_sync
+                .review_state
+                .doc_conflict
+                .as_ref()
+                .map(|c| c.copy_slug.as_str()),
+            Some("power-tree-copy")
+        );
+        Ok(())
+    }
+
+    /// F3: Verify deferred post-load spatial jump waits for `FileUi` open
+    /// confirmation, handles cancel and busy without misleading "Opened"
+    /// announcements, switches multi-board + 3D + camera + note on load, and
+    /// reports missing refdes/node honestly while keeping the board open.
+    #[test]
+    fn f3_deferred_spatial_jump_handles_cancel_busy_3d_multiboard_and_missing_target() -> Fallible {
+        use sparksmith_core::Operation;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        let tmp = tempfile::tempdir()?;
+        let store_path = tmp.path().join("project-sync.json");
+        ax.app.project_sync.store_path_override = Some(store_path);
+
+        // Build a multi-board `.sparksmith` file containing `main` + `carrier`.
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Carrier",
+            Some("carrier"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        let multi = ax.app.project_workspace.to_multi_board_file(&ax.app.engine);
+        let multi_path = tmp.path().join("drone.sparksmith");
+        sparksmith_io::write_multi_board_project(&multi_path, &multi)?;
+
+        // Reset to a dirty single-board document so OpenPath triggers the unsaved prompt.
+        let mut ax = Ax::new(Workspace::Schematic)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.store_path_override = Some(tmp.path().join("project-sync-2.json"));
+        ax.app.engine.apply(
+            ax.app.engine.revision(),
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Dirty Unsaved Board".into(),
+            }),
+        )?;
+        ax.settle();
+        assert!(ax.app.files.dirty());
+
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("drone").ok_or("proj")?,
+        };
+        let carrier_slug = SyncBoardSlug::parse("carrier").ok_or("carrier slug")?;
+        let rev = SyncHash::parse(SAMPLE_SHA).ok_or("sha")?;
+
+        // 1. Dispatch 3D assembly pin link on dirty doc -> pauses for prompt, does NOT switch or say "Opened".
+        let pin_link = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/drone?board=carrier&rev={SAMPLE_SHA}&note=99&view=3d&x_nm=10500000&y_nm=-2250000&z_nm=4800000&node=pcb__carrier"
+        ))?;
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), pin_link);
+        let (tx, rx) = mpsc::channel();
+        tx.send(HubJobDone::OpenedProject {
+            label: "acme/drone".into(),
+            path: multi_path.clone(),
+            record: None,
+            board: Some(carrier_slug.clone()),
+            revision: Some(rev),
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+        assert!(
+            ax.app.files.prompting(),
+            "dirty document must pause behind unsaved-changes prompt"
+        );
+        assert_eq!(
+            ax.app.workspace,
+            Workspace::Schematic,
+            "workspace must NOT switch before file open is confirmed"
+        );
+        assert!(
+            !ax.texts.iter().any(|t| t.contains("Opened acme/drone")),
+            "must NOT announce Opened before file actually loads: {:?}",
+            ax.texts
+        );
+
+        // 2. While prompting (busy), another OpenedProject must be rejected without announcing Opened.
+        let (tx_busy, rx_busy) = mpsc::channel();
+        tx_busy.send(HubJobDone::OpenedProject {
+            label: "acme/other".into(),
+            path: multi_path.clone(),
+            record: None,
+            board: None,
+            revision: None,
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx_busy));
+        ax.app.poll_project_sync(&ax.ctx);
+        assert!(
+            ax.app.project_sync.pending_spatial_jump.is_none(),
+            "busy refusal must clear pending jump"
+        );
+
+        // 3. Re-arm pending jump on the prompting open, then click Cancel on the unsaved prompt.
+        ax.click(Role::Button, "Cancel")?;
+        ax.settle();
+        assert!(!ax.app.files.prompting());
+        assert_eq!(ax.app.workspace, Workspace::Schematic);
+        assert!(
+            !ax.texts.iter().any(|t| t.contains("Opened acme/drone")),
+            "cancelling prompt must never show Opened: {:?}",
+            ax.texts
+        );
+
+        // 4. Clean document: dispatch the 3D multi-board link and let OpenPath load to completion.
+        let mut ax = Ax::new(Workspace::Schematic)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.store_path_override = Some(tmp.path().join("project-sync-3.json"));
+        let pin_link = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/drone?board=carrier&rev={SAMPLE_SHA}&note=99&view=3d&x_nm=10500000&y_nm=-2250000&z_nm=4800000&node=pcb__carrier"
+        ))?;
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), pin_link);
+        let rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            carrier_slug.clone(),
+            rev,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        let (tx_ok, rx_ok) = mpsc::channel();
+        tx_ok.send(HubJobDone::OpenedProject {
+            label: "acme/drone".into(),
+            path: multi_path.clone(),
+            record: Some(rec),
+            board: Some(carrier_slug),
+            revision: Some(rev),
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx_ok));
+        ax.app.poll_project_sync(&ax.ctx);
+
+        ax.until("multi-board 3D pin opened and jump consumed", |ax| {
+            ax.app.files.path() == Some(multi_path.as_path())
+                && ax.app.project_sync.pending_spatial_jump.is_none()
+        })?;
+        assert_eq!(
+            ax.app.project_workspace.active_board_id(),
+            "carrier",
+            "deep link must select the requested board"
+        );
+        assert_eq!(ax.app.workspace, Workspace::Pcb);
+        assert!(
+            ax.app.pcb.is_3d(),
+            "view=3d deep link must switch PCB editor to 3D mode"
+        );
+        assert_eq!(ax.app.project_sync.review_state.selected_note_id, Some(99));
+
+        // 5. Missing refdes / 3D node keeps the board open and reports clearly what could not be located.
+        let missing_link = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/drone?board=carrier&rev={SAMPLE_SHA}&view=pcb&x_nm=1000000&y_nm=2000000&refdes=U999"
+        ))?;
+        let mut ax = Ax::new(Workspace::Schematic)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.store_path_override = Some(tmp.path().join("project-sync-4.json"));
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), missing_link);
+        let (tx_m, rx_m) = mpsc::channel();
+        tx_m.send(HubJobDone::OpenedProject {
+            label: "acme/drone".into(),
+            path: multi_path.clone(),
+            record: None,
+            board: SyncBoardSlug::parse("carrier"),
+            revision: Some(rev),
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx_m));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.until("missing-refdes board opened", |ax| {
+            ax.app.files.path() == Some(multi_path.as_path())
+                && ax.app.project_sync.pending_spatial_jump.is_none()
+        })?;
+        ax.frame(vec![]);
+        assert_eq!(ax.app.project_workspace.active_board_id(), "carrier");
+        assert_eq!(ax.app.workspace, Workspace::Pcb);
+        assert!(
+            !ax.app.pcb.is_3d(),
+            "legacy view=pcb must open 2D PCB Layout mode"
+        );
+        assert!(
+            ax.texts.iter().any(|t| t.contains("U999")),
+            "missing refdes must be reported clearly: {:?}",
+            ax.texts
+        );
+        Ok(())
+    }
+
+    /// F8: Verify honest per-board sync status and top-bar chip labels across:
+    /// uploaded, local save without upload, failed upload, offline reopen,
+    /// remote newer revision, and AI balance refresh.
+    #[test]
+    fn f8_honest_sync_status_and_header_chip_across_save_upload_fail_offline_and_remote() -> Fallible
+    {
+        use sparksmith_assist::model::account::AccountAi;
+        use sparksmith_core::Operation;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let tmp = tempfile::tempdir()?;
+        let store_path = tmp.path().join("project-sync.json");
+        let file_path = tmp.path().join("board.sparksmith");
+        ax.app.project_sync.store_path_override = Some(store_path.clone());
+
+        // Save initial project to disk.
+        ax.app.files.save_as_to(file_path.clone());
+        ax.until("initial save finished", |ax| {
+            ax.app.files.path() == Some(file_path.as_path()) && !ax.app.files.dirty()
+        })?;
+        let hash_v1 = hash_local_file(&file_path)?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("honest-board").ok_or("proj")?,
+        };
+        let main_slug = SyncBoardSlug::main();
+        let rev_v1 = SyncHash::parse(SAMPLE_SHA).ok_or("sha v1")?;
+        let rev_v2 =
+            SyncHash::parse("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+                .ok_or("sha v2")?;
+
+        // 1. Successful upload -> Uploaded (both without and with AI balance).
+        let rec_v1 = LocalSyncRecord::new_for_board_with_local_hash(
+            pref.clone(),
+            main_slug.clone(),
+            rev_v1,
+            hash_v1,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        ax.app.project_sync.persist_sync_record(&file_path, &rec_v1);
+        let epoch = ax.app.project_sync.project_epoch;
+        let (tx_up, rx_up) = mpsc::channel();
+        tx_up.send(JobDone::Uploaded {
+            target_project: pref.clone(),
+            board: main_slug.clone(),
+            opening_epoch: epoch,
+            record: rec_v1.clone(),
+            revisions: Vec::new(),
+            share_url: None,
+            generated_recovery: None,
+            public_fab_zip_error: None,
+            claimed_publisher: None,
+        })?;
+        ax.app.project_sync.job = Some(("Uploading…".into(), rx_up));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::Uploaded)
+        );
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", None),
+            "@alice · Uploaded"
+        );
+        ax.find(Role::Button, "@alice · Uploaded")?;
+
+        // With cached AI balance, header chip STILL shows honest sync status!
+        ax.app.assistant.account_ai = Some(AccountAi {
+            balance_neur: 17_000_000_000,
+            available_neur: 17_000_000_000,
+            allowed: true,
+            ..AccountAi::default()
+        });
+        ax.settle();
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", Some("€17.00")),
+            "@alice · €17.00 · Uploaded"
+        );
+        ax.find(Role::Button, "@alice · €17.00 · Uploaded")?;
+
+        // 2. Local edit + local save WITHOUT upload -> clean file MUST show "Saved locally" (never "Synced" or "Uploaded"!).
+        ax.app.engine.apply(
+            ax.app.engine.revision(),
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Saved Locally Only".into(),
+            }),
+        )?;
+        ax.settle();
+        ax.app.files.request(crate::file_ui::Action::Save);
+        ax.until("local save finished", |ax| !ax.app.files.dirty())?;
+        ax.settle();
+
+        assert!(!ax.app.files.dirty(), "file is clean on disk");
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::SavedLocally),
+            "clean local save without upload must report SavedLocally"
+        );
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", Some("€17.00")),
+            "@alice · €17.00 · Saved locally"
+        );
+        ax.find(Role::Button, "@alice · €17.00 · Saved locally")?;
+
+        // 3. Failed upload -> remains SavedLocally.
+        let (tx_fail, rx_fail) = mpsc::channel();
+        tx_fail.send(JobDone::failed("network down"))?;
+        ax.app.project_sync.job = Some(("Uploading…".into(), rx_fail));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::SavedLocally),
+            "failed upload must stay SavedLocally"
+        );
+
+        // 4. Reopen offline (record hash matches disk, no remote head observed in session) -> StatusUnknown!
+        let hash_v2 = hash_local_file(&file_path)?;
+        let rec_v2 = LocalSyncRecord::new_for_board_with_local_hash(
+            pref.clone(),
+            main_slug.clone(),
+            rev_v1,
+            hash_v2,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_100,
+            false,
+        );
+        ax.app.project_sync.persist_sync_record(&file_path, &rec_v2);
+        ax.app.project_sync.reset_for(Some(file_path.clone()));
+        ax.app.assistant.account_ai = None;
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::StatusUnknown),
+            "reopening offline without observing remote head must report StatusUnknown"
+        );
+        ax.find(Role::Button, "@alice · Status unknown")?;
+
+        // 5. Remote newer revision observed on refresh -> RemoteChanged!
+        let epoch = ax.app.project_sync.project_epoch;
+        let (tx_ref, rx_ref) = mpsc::channel();
+        tx_ref.send(JobDone::Refreshed {
+            target_project: pref,
+            target_board: main_slug,
+            opening_epoch: epoch,
+            record: Some(rec_v2),
+            revisions: vec![SyncOwnerRevision {
+                revision: sparksmith_hub_contract::project::RevisionInfo {
+                    sha256: rev_v2,
+                    parent: Some(rev_v1),
+                    bytes: 1024,
+                    uploaded_at: 1_765_000_200,
+                    eco: None,
+                    e2ee_assets: None,
+                    public_fab_zip_sha256: None,
+                    fab_compatibility: Vec::new(),
+                },
+                machine: sparksmith_hub_contract::publish::Text::new("remote-host")
+                    .ok_or("machine text")?,
+            }],
+            share_url: None,
+            e2ee_policy: None,
+            milestones: Vec::new(),
+            org_policy: None,
+            error: None,
+        })?;
+        ax.app.project_sync.job = Some(("Refreshing…".into(), rx_ref));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::RemoteChanged),
+            "newer remote head must report RemoteChanged"
+        );
+        ax.find(Role::Button, "@alice · Remote changed")?;
         Ok(())
     }
 }

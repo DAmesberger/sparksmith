@@ -38,7 +38,82 @@ use sparksmith_assist::workflow::{self, HostCatalog, Listed, load};
 use sparksmith_automation::cancel::Cancel;
 use sparksmith_ui::{ui_kit, ui_kit::Button};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Separate desktop opt-in flags for AI numeric diagnostics (`metrics_only`)
+/// versus conversation traces (`full_trace`) (`F4`).
+///
+/// Both default to `false` (off) and are suppressed whenever an NDA / EU
+/// Sovereign project lock is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TelemetryConsent {
+    /// Post-turn numeric diagnostics (`POST /v1/telemetry/turn-metrics`:
+    /// timings, tool counts, board DRC/ERC scorecards — never prompts or tool payloads).
+    pub metrics_only: bool,
+    /// Conversation trace sharing (`X-Sparksmith-Extended-Telemetry`: eligible
+    /// hosted turns may store request messages, assistant text, and tool
+    /// call/result payloads including project details for up to 30 days).
+    pub full_trace: bool,
+}
+
+const TELEMETRY_CONSENT_FILE: &str = "ai-telemetry-consent.json";
+
+/// Read the desktop telemetry consent flags from `config_dir`, falling back to
+/// `legacy_extended` (which defaults to `false`) if no split consent file
+/// exists yet.
+pub(crate) fn read_telemetry_consent(
+    config_dir: Option<&Path>,
+    legacy_extended: bool,
+) -> TelemetryConsent {
+    if let Some(dir) = config_dir
+        && let Ok(bytes) = std::fs::read(dir.join(TELEMETRY_CONSENT_FILE))
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        return TelemetryConsent {
+            metrics_only: val
+                .get("metrics_only")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            full_trace: val
+                .get("full_trace")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        };
+    }
+    TelemetryConsent {
+        metrics_only: legacy_extended,
+        full_trace: legacy_extended,
+    }
+}
+
+/// Persist the desktop telemetry consent flags beside `assist/settings.json`.
+pub(crate) fn write_telemetry_consent(
+    config_dir: &Path,
+    consent: TelemetryConsent,
+) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let val = serde_json::json!({
+        "metrics_only": consent.metrics_only,
+        "full_trace": consent.full_trace,
+    });
+    let bytes = serde_json::to_vec_pretty(&val).map_err(|e| e.to_string())?;
+    std::fs::write(config_dir.join(TELEMETRY_CONSENT_FILE), bytes).map_err(|e| e.to_string())
+}
+
+/// Effective telemetry consent after enforcing NDA / EU Sovereign project locks.
+pub(crate) const fn effective_telemetry_consent(
+    consent: TelemetryConsent,
+    locked_sovereign: bool,
+) -> TelemetryConsent {
+    if locked_sovereign {
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    } else {
+        consent
+    }
+}
 
 /// The system keychain, or a stand-in that never reaches it (tests).
 #[derive(Clone, Copy)]
@@ -454,15 +529,17 @@ fn same_server(preset: &EndpointSetting, e: &EndpointSetting) -> bool {
 }
 
 impl Quick {
-    /// The form for what the chat uses now; the first choice when nothing
-    /// is set up (or Sparksmith account when signed in with no explicit
-    /// connection, avoiding unnecessary BYOK keychain probes).
+    /// The form for what the chat uses now; remembers the user's last explicit
+    /// provider choice when no active connection is saved yet (or Sparksmith
+    /// account when signed in with no explicit connection, avoiding unnecessary
+    /// BYOK keychain probes).
     fn read(
         state: &State,
         settings: &AssistSettings,
         shipped: &Shipped,
         keyring: Keyring,
         account_signed_in: bool,
+        preferred_choice: Option<Choice>,
     ) -> Self {
         let agent = settings
             .connection
@@ -495,7 +572,13 @@ impl Quick {
             .as_deref()
             .and_then(|name| settings.endpoints.iter().find(|e| e.name == name))
             .and_then(endpoint_choice);
+        let remembered = preferred_choice.filter(|c| match *c {
+            Choice::Model(i) => i < shipped.endpoint_presets.len(),
+            Choice::Saved(i) => i < settings.endpoints.len(),
+            Choice::Agent(i) => i < shipped.agent_presets.len(),
+        });
         let choice = explicit
+            .or(remembered)
             .or_else(|| {
                 account_signed_in.then(|| {
                     shipped
@@ -640,6 +723,8 @@ struct State {
     refusal: Option<String>,
     /// Lists showing every row.
     show_all: BTreeSet<&'static str>,
+    /// Separate opt-in flags for numeric diagnostics vs. conversation traces (`F4`).
+    telemetry_consent: TelemetryConsent,
 }
 
 impl State {
@@ -648,6 +733,8 @@ impl State {
             Some(c) => stored::read(&stored::user_file(c)).map_err(|e| e.to_string()),
             None => Err("No config folder: set SPARKSMITH_CONFIG_DIR or a home folder".into()),
         };
+        let legacy_extended = settings.as_ref().is_ok_and(|s| s.extended_telemetry);
+        let telemetry_consent = read_telemetry_consent(config.as_deref(), legacy_extended);
         let shipped_library = sparksmith_io::shipped::ShippedLibrary::locate().ok();
         let library = AssistLibrary::locate().map_err(|e| e.to_string());
         let shipped_workflows = shipped_library.as_ref().map(load::shipped_folder);
@@ -669,6 +756,7 @@ impl State {
             profile: None,
             refusal: None,
             show_all: BTreeSet::new(),
+            telemetry_consent,
         };
         state.reload_profiles();
         state
@@ -778,6 +866,13 @@ pub(crate) struct AiPage {
     /// Connection is to show, opened and in view, with the key field
     /// focused (the chat's Connect a model…).
     focus: u8,
+    /// Opened from Home "Set up AI…": bring Settings › AI into view showing
+    /// Sparksmith account sign-in and BYOK side-by-side without stealing focus
+    /// into a single provider's API key field (`F20`).
+    setup_focus: u8,
+    /// Last explicit provider choice made by the user in Settings › AI,
+    /// remembered across Settings close/reopen (`F20`).
+    preferred_choice: Option<Choice>,
     /// Connection saved what the chat uses since the app last asked.
     connected: bool,
 }
@@ -814,6 +909,8 @@ impl Default for AiPage {
             account_action: None,
             state: None,
             focus: 0,
+            setup_focus: 0,
+            preferred_choice: None,
             connected: false,
         }
     }
@@ -1022,10 +1119,17 @@ impl AiPage {
         self.focus = FOCUS_FRAMES;
     }
 
+    /// Show Settings › AI from Home "Set up AI…": present Sparksmith account
+    /// sign-in and own-API-key setup side by side without auto-focusing a
+    /// single provider's API key field (`F20`).
+    pub fn focus_setup_choice(&mut self) {
+        self.setup_focus = FOCUS_FRAMES;
+    }
+
     /// Whether the AI section is to be brought into view this frame
-    /// (Connection, or AI mode).
+    /// (Connection, Home AI setup, or AI mode).
     pub fn wants_focus(&self) -> bool {
-        self.focus > 0 || self.ai_mode_focus > 0
+        self.focus > 0 || self.setup_focus > 0 || self.ai_mode_focus > 0
     }
 
     /// Whether Connection saved what the chat uses since the last ask.
@@ -1160,6 +1264,8 @@ impl AiPage {
         let account_fetcher = self.account_fetcher;
         let focus = self.focus > 0;
         self.focus = self.focus.saturating_sub(1);
+        let setup_focus = self.setup_focus > 0;
+        self.setup_focus = self.setup_focus.saturating_sub(1);
         let ai_mode_focus = self.ai_mode_focus > 0;
         self.ai_mode_focus = self.ai_mode_focus.saturating_sub(1);
         let mut connected = false;
@@ -1192,9 +1298,17 @@ impl AiPage {
         };
 
         let account_signed_in = matches!(account.view, Some(AccountView::SignedIn(_)));
+        let preferred_choice = self.preferred_choice;
         let mut quick = match state.quick.take() {
             Some(quick) => quick,
-            None => Quick::read(state, &settings, &shipped, keyring, account_signed_in),
+            None => Quick::read(
+                state,
+                &settings,
+                &shipped,
+                keyring,
+                account_signed_in,
+                preferred_choice,
+            ),
         };
         // Provider choices on the primary AI page exclude non-runnable external
         // agents (those live under Network & advanced).
@@ -1224,7 +1338,78 @@ impl AiPage {
         );
         let mut ai_mode_drawn = false;
         let mut chosen_mode = None;
+        let mut focus_byok_key = focus;
         sc::card(ui, CONNECTION, |ui| {
+            // Side-by-side connection path chooser matching the editor Assistant
+            // whenever no provider is active yet (or when opened via Home "Set up AI…").
+            let show_setup_paths =
+                setup_focus || (!account_signed_in && settings.connection.is_none());
+            if show_setup_paths {
+                let sparksmith_preset = shipped
+                    .endpoint_presets
+                    .iter()
+                    .position(|p| p.endpoint.provider == Wire::SparksmithAccount)
+                    .map(Choice::Model);
+                let byok_preset = shipped
+                    .endpoint_presets
+                    .iter()
+                    .position(|p| p.endpoint.provider != Wire::SparksmithAccount)
+                    .map(Choice::Model);
+                let mut picked_sparksmith = false;
+                let mut picked_byok = false;
+                sc::setting_row(
+                    ui,
+                    "Connect via",
+                    "Sparksmith account uses your credit (requests go to Sparksmith AI); own API key sends requests directly to your provider",
+                    None,
+                    290.0,
+                    |ui| {
+                        let byok_style = if !is_sparksmith_account && !setup_focus {
+                            Button::Primary
+                        } else {
+                            Button::Normal
+                        };
+                        if ui_kit::button(ui, "Own API key", byok_style)
+                            .on_hover_text(
+                                "Connect Anthropic, OpenAI, or a local server using your own key",
+                            )
+                            .clicked()
+                        {
+                            picked_byok = true;
+                        }
+                        let acct_style = if is_sparksmith_account || setup_focus {
+                            Button::Primary
+                        } else {
+                            Button::Normal
+                        };
+                        if ui_kit::button(ui, "Sign in with Sparksmith", acct_style)
+                            .on_hover_text(
+                                "Sign in to your Sparksmith account for AI credit and managed routing",
+                            )
+                            .clicked()
+                        {
+                            picked_sparksmith = true;
+                        }
+                    },
+                );
+                if picked_sparksmith {
+                    if let Some(choice) = sparksmith_preset {
+                        self.preferred_choice = Some(choice);
+                        quick = Quick::open(choice, state, &settings, &shipped, keyring);
+                    }
+                    *account_action = Some(AccountAction::SignIn);
+                } else if picked_byok {
+                    let target = if is_sparksmith_account {
+                        byok_preset.unwrap_or(Choice::Model(0))
+                    } else {
+                        quick.choice
+                    };
+                    self.preferred_choice = Some(target);
+                    quick = Quick::open(target, state, &settings, &shipped, keyring);
+                    focus_byok_key = true;
+                }
+                sc::divider(ui);
+            }
             let mut choice = quick.choice;
             if sc::choice_row(
                 ui,
@@ -1234,6 +1419,7 @@ impl AiPage {
                 &mut choice,
                 &options,
             ) {
+                self.preferred_choice = Some(choice);
                 quick = Quick::open(choice, state, &settings, &shipped, keyring);
             }
             let now_sparksmith = matches!(quick.choice, Choice::Model(_) | Choice::Saved(_))
@@ -1274,14 +1460,28 @@ impl AiPage {
                     )
                 }
                 Choice::Model(_) | Choice::Saved(_) => model_choice_card(
-                    ui, state, &settings, &shipped, keyring, checker, &mut quick, focus,
+                    ui,
+                    state,
+                    &settings,
+                    &shipped,
+                    keyring,
+                    checker,
+                    &mut quick,
+                    focus_byok_key,
                 ),
             };
         });
         if connected {
             let check = std::mem::replace(&mut quick.check, Check::Idle);
             if let Ok(now) = state.settings.clone() {
-                quick = Quick::read(state, &now, &shipped, keyring, account_signed_in);
+                quick = Quick::read(
+                    state,
+                    &now,
+                    &shipped,
+                    keyring,
+                    account_signed_in,
+                    self.preferred_choice,
+                );
             }
             quick.check = check;
         }
@@ -1329,7 +1529,7 @@ impl AiPage {
             sc::setting_row(
                 ui,
                 "Default mode",
-                "Guided stops for review after each stage",
+                "Guided pauses between stages (e.g. schematic → layout); Full auto runs straight through",
                 None,
                 190.0,
                 |ui| {
@@ -1371,7 +1571,7 @@ impl AiPage {
             if sc::toggle_row(
                 ui,
                 "Ask before changing the document",
-                "Each edit the assistant proposes waits for Allow",
+                "Each individual board edit (e.g. placing a part or routing a track) waits for Allow",
                 None,
                 &mut ask_before_edits,
             ) {
@@ -1458,18 +1658,43 @@ impl AiPage {
             false,
             None,
             |ui| {
-                let mut enabled = settings.extended_telemetry;
-                if sc::toggle_row(
+                let before = state.telemetry_consent;
+                let mut metrics_only = before.metrics_only;
+                let mut full_trace = before.full_trace;
+                let metrics_toggled = sc::toggle_row(
                     ui,
-                    "Help improve Sparksmith AI (opt-in, 30-day max retention)",
-                    "Off by default. Automatically disabled on NDA-locked projects.",
+                    "Share numeric diagnostics (metrics only)",
+                    "Off by default. Sends turn timings, tool counts, and board DRC/ERC scorecards only — never request messages, assistant text, or tool payloads. Automatically disabled on NDA / EU Sovereign-locked projects.",
                     None,
-                    &mut enabled,
-                ) && enabled != settings.extended_telemetry
-                {
-                    let mut next = settings.clone();
-                    next.extended_telemetry = enabled;
-                    let _ = state.commit(next);
+                    &mut metrics_only,
+                );
+                sc::divider(ui);
+                let trace_toggled = sc::toggle_row(
+                    ui,
+                    "Share conversation traces to improve Sparksmith AI (30-day max retention)",
+                    "Off by default. Eligible hosted turns may store request messages, assistant text, and tool call/result payloads (including project details). Automatically disabled on NDA / EU Sovereign-locked projects.",
+                    None,
+                    &mut full_trace,
+                );
+                if metrics_toggled || trace_toggled {
+                    let next_consent = TelemetryConsent {
+                        metrics_only,
+                        full_trace,
+                    };
+                    if let Some(dir) = state.config.as_deref() {
+                        if let Err(err) = write_telemetry_consent(dir, next_consent) {
+                            state.refusal = Some(err);
+                        } else {
+                            state.telemetry_consent = next_consent;
+                            if full_trace != settings.extended_telemetry {
+                                let mut next = settings.clone();
+                                next.extended_telemetry = full_trace;
+                                let _ = state.commit(next);
+                            }
+                        }
+                    } else {
+                        state.refusal = Some("No config folder to save to".into());
+                    }
                 }
             },
         );
@@ -3604,7 +3829,7 @@ mod track_d_keychain_tests {
             return;
         };
         let state = State::read(None);
-        let quick = Quick::read(&state, &stale_byok, &shipped, COUNTING_KEYRING, true);
+        let quick = Quick::read(&state, &stale_byok, &shipped, COUNTING_KEYRING, true, None);
         assert_eq!(quick.draft.provider, Wire::SparksmithAccount);
         assert_eq!(
             byok_probes(),

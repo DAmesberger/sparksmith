@@ -172,44 +172,65 @@ fn has_schematic_symbol(project: &sparksmith_core::Project, component: Component
     })
 }
 
-fn score_name_match(candidate: &str, wanted: &str) -> u32 {
-    if candidate.eq_ignore_ascii_case(wanted) {
-        50
-    } else if candidate
-        .to_ascii_lowercase()
-        .contains(&wanted.to_ascii_lowercase())
+/// Strict classification of a catalog row against a deep-link
+/// [`DeepLinkPartTarget`] (`F7`).
+///
+/// Only [`Self::Exact`] may be confirmed as `"Selected <identity>@<version>"`.
+/// Missing versions and similarly named rows are classified separately as
+/// alternatives and never advertised as the requested selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogTargetMatch {
+    /// Exact part identity (`folder/name`) AND exact requested version (when
+    /// a version was requested).
+    Exact,
+    /// Exact part identity (`folder/name`), but a different revision/version
+    /// than requested.
+    OtherVersion,
+    /// Related candidate (same publisher or matching/similar name), not the
+    /// exact requested part.
+    Alternative,
+    /// Unrelated row.
+    None,
+}
+
+fn format_target_label(target: &DeepLinkPartTarget) -> String {
+    match target
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
     {
-        20
-    } else {
-        0
+        Some(ver) => format!("{}/{}@{ver}", target.folder, target.name),
+        None => format!("{}/{}", target.folder, target.name),
     }
 }
 
-fn score_catalog_target(
+fn version_matches_exact(entry: &CatalogEntry, requested: &str) -> bool {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed.trim_start_matches(['v', 'V', 'r', 'R']);
+    if let Ok(wanted_rev) = stripped.parse::<u32>() {
+        return entry.revision.is_some_and(|r| r.0 == wanted_rev);
+    }
+    entry.fields.iter().any(|f| {
+        f.label.eq_ignore_ascii_case("version")
+            && (f.text.trim().eq_ignore_ascii_case(trimmed)
+                || f.text.trim().eq_ignore_ascii_case(stripped))
+    })
+}
+
+fn identity_matches_exact(
     entry: &CatalogEntry,
     online_id: Option<&str>,
     rows: &RowContext,
     target: &DeepLinkPartTarget,
-) -> u32 {
-    let mut score = 0u32;
+) -> bool {
     let full_id = format!("{}/{}", target.folder, target.name);
     if let Some(id) = online_id {
-        if id.eq_ignore_ascii_case(&full_id) {
-            score += 100;
-        } else if let Some((pub_slug, part_slug)) = id.split_once('/') {
-            if pub_slug.eq_ignore_ascii_case(&target.folder) {
-                score += 30;
-            }
-            score += score_name_match(part_slug, &target.name);
-        }
+        return id.eq_ignore_ascii_case(&full_id);
     }
-    let name_score = score_name_match(&entry.name, &target.name).max(
-        entry
-            .mpn
-            .as_deref()
-            .map_or(0, |m| score_name_match(m, &target.name)),
-    );
-    score += name_score;
     let folder_match = match entry.source {
         Source::Library(lib) | Source::Online(lib) => rows
             .names
@@ -220,21 +241,77 @@ fn score_catalog_target(
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case(&target.folder)),
     };
-    if folder_match {
-        score += 30;
-    }
-    if let Some(ver) = &target.version {
-        let stripped = ver.trim_start_matches(['v', 'V', 'r', 'R']);
-        let rev_match = entry.revision.is_some_and(|r| r.0.to_string() == stripped)
-            || entry
-                .name
+    let name_exact = entry.name.eq_ignore_ascii_case(&target.name)
+        || entry
+            .mpn
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&target.name));
+    folder_match && name_exact
+}
+
+fn is_related_alternative(
+    entry: &CatalogEntry,
+    online_id: Option<&str>,
+    rows: &RowContext,
+    target: &DeepLinkPartTarget,
+) -> bool {
+    if let Some(id) = online_id
+        && let Some((pub_slug, part_slug)) = id.split_once('/')
+        && (pub_slug.eq_ignore_ascii_case(&target.folder)
+            || part_slug
                 .to_ascii_lowercase()
-                .contains(&ver.to_ascii_lowercase());
-        if rev_match {
-            score += 20;
-        }
+                .contains(&target.name.to_ascii_lowercase()))
+    {
+        return true;
     }
-    score
+    let wanted_lower = target.name.to_ascii_lowercase();
+    if entry.name.to_ascii_lowercase().contains(&wanted_lower)
+        || entry
+            .mpn
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains(&wanted_lower))
+    {
+        return true;
+    }
+    match entry.source {
+        Source::Library(lib) | Source::Online(lib) => rows
+            .names
+            .get(&lib)
+            .is_some_and(|n| n.eq_ignore_ascii_case(&target.folder)),
+        Source::Project => entry
+            .manufacturer
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&target.folder)),
+    }
+}
+
+fn classify_catalog_target(
+    entry: &CatalogEntry,
+    online_id: Option<&str>,
+    rows: &RowContext,
+    target: &DeepLinkPartTarget,
+) -> CatalogTargetMatch {
+    if identity_matches_exact(entry, online_id, rows, target) {
+        match target
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(ver) => {
+                if version_matches_exact(entry, ver) {
+                    CatalogTargetMatch::Exact
+                } else {
+                    CatalogTargetMatch::OtherVersion
+                }
+            }
+            None => CatalogTargetMatch::Exact,
+        }
+    } else if is_related_alternative(entry, online_id, rows, target) {
+        CatalogTargetMatch::Alternative
+    } else {
+        CatalogTargetMatch::None
+    }
 }
 
 /// What the user chose in the palette.
@@ -758,22 +835,26 @@ impl PlacePalette {
         self.online.asked = None;
         self.online.reply = None;
         self.reopen(name.clone());
-        let ver_suffix = version
-            .as_deref()
-            .map(|v| format!(" v{v}"))
-            .unwrap_or_default();
-        self.notice = Some(format!("Looking up {folder}/{name}{ver_suffix}…"));
-        self.part_target = Some(DeepLinkPartTarget {
+        let target = DeepLinkPartTarget {
             folder,
             name,
             version,
-        });
+        };
+        let label = format_target_label(&target);
+        self.notice = Some(format!("Looking up {label}…"));
+        self.part_target = Some(target);
     }
 
     /// Active deep-link part target, if opened via [`Self::open_part_target`].
     #[cfg(test)]
     pub fn part_target(&self) -> Option<&DeepLinkPartTarget> {
         self.part_target.as_ref()
+    }
+
+    /// Current status notice shown at the top of the palette (tests).
+    #[cfg(test)]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Refresh results immediately against `engine` (used on deep-link dispatch
@@ -1310,45 +1391,91 @@ impl PlacePalette {
             );
         }
         if let Some(target) = self.part_target.clone() {
-            let online_rows = self.online.rows(&self.search_text());
-            let mut best: Option<(usize, u32)> = None;
+            let search_text = self.search_text();
+            let online_rows = self.online.rows(&search_text);
+            let online_pending = self.online.name.is_some()
+                && self
+                    .online
+                    .reply
+                    .as_ref()
+                    .is_none_or(|r| r.text != search_text);
+            let mut exact_at: Option<usize> = None;
+            let mut has_other_version = false;
+            let mut has_alternative = false;
             for (idx, slot) in order.iter().enumerate() {
-                let score = match *slot {
-                    Slot::Hit(i) => hits.get(i).map_or(0, |h| {
-                        score_catalog_target(&h.entry, None, &self.rows, &target)
+                let kind = match *slot {
+                    Slot::Hit(i) => hits.get(i).map_or(CatalogTargetMatch::None, |h| {
+                        classify_catalog_target(&h.entry, None, &self.rows, &target)
                     }),
-                    Slot::Online(i) => online_rows.get(i).map_or(0, |o| {
-                        score_catalog_target(&o.hit.entry, Some(o.id.as_str()), &self.rows, &target)
+                    Slot::Online(i) => online_rows.get(i).map_or(CatalogTargetMatch::None, |o| {
+                        classify_catalog_target(
+                            &o.hit.entry,
+                            Some(o.id.as_str()),
+                            &self.rows,
+                            &target,
+                        )
                     }),
                     Slot::Generic(i) => generic
                         .get(i)
-                        .map_or(0, |c| score_name_match(&c.name, &target.name)),
+                        .filter(|c| {
+                            c.name
+                                .to_ascii_lowercase()
+                                .contains(&target.name.to_ascii_lowercase())
+                        })
+                        .map_or(CatalogTargetMatch::None, |_| {
+                            CatalogTargetMatch::Alternative
+                        }),
                     Slot::Template(i) => templates
                         .hits
                         .get(i)
-                        .map_or(0, |t| score_name_match(&t.name, &target.name)),
-                    Slot::Builtin(i) => builtins.get(i).map_or(0, |b| {
-                        score_name_match(&b.title, &target.name)
-                            .max(score_name_match(&b.name, &target.name))
-                    }),
-                    Slot::Upgrade(_) => 0,
+                        .filter(|t| {
+                            t.name
+                                .to_ascii_lowercase()
+                                .contains(&target.name.to_ascii_lowercase())
+                        })
+                        .map_or(CatalogTargetMatch::None, |_| {
+                            CatalogTargetMatch::Alternative
+                        }),
+                    Slot::Builtin(i) => builtins
+                        .get(i)
+                        .filter(|b| {
+                            let w = target.name.to_ascii_lowercase();
+                            b.title.to_ascii_lowercase().contains(&w)
+                                || b.name.to_ascii_lowercase().contains(&w)
+                        })
+                        .map_or(CatalogTargetMatch::None, |_| {
+                            CatalogTargetMatch::Alternative
+                        }),
+                    Slot::Upgrade(_) => CatalogTargetMatch::None,
                 };
-                if score > 0 && best.is_none_or(|(_, s)| score > s) {
-                    best = Some((idx, score));
+                match kind {
+                    CatalogTargetMatch::Exact => {
+                        if exact_at.is_none() {
+                            exact_at = Some(idx);
+                        }
+                    }
+                    CatalogTargetMatch::OtherVersion => has_other_version = true,
+                    CatalogTargetMatch::Alternative => has_alternative = true,
+                    CatalogTargetMatch::None => {}
                 }
             }
-            if let Some((at, _)) = best {
+            let target_label = format_target_label(&target);
+            if let Some(at) = exact_at {
                 self.highlighted = at;
                 self.scroll = true;
-                let ver_suffix = target
-                    .version
-                    .as_deref()
-                    .map(|v| format!(" v{v}"))
-                    .unwrap_or_default();
+                self.notice = Some(format!("Selected {target_label}"));
+            } else if online_pending {
+                self.notice = Some(format!("Looking up {target_label}…"));
+            } else if has_other_version {
                 self.notice = Some(format!(
-                    "Selected {}/{}{ver_suffix}",
-                    target.folder, target.name
+                    "{target_label} was not found — showing other available version(s) below"
                 ));
+            } else if has_alternative {
+                self.notice = Some(format!(
+                    "{target_label} was not found — showing alternatives below"
+                ));
+            } else {
+                self.notice = Some(format!("{target_label} was not found."));
             }
         } else if !new_text
             && let Some(key) = kept
@@ -5768,15 +5895,11 @@ mod tests {
             drafts: Default::default(),
         })?;
         engine.set_context(sparksmith_io::standards::shipped_context()?);
-        let ctx = egui::Context::default();
-        let shelf = crate::generators::Shelf::load(&ctx);
-        for _ in 0..200 {
-            if shelf.offers().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(shelf.offers().is_some(), "shipped generators must load");
+        let shelf = crate::generators::Shelf::load_sync();
+        assert!(
+            shelf.offers().is_some_and(|o| !o.is_empty()),
+            "shipped generators must load"
+        );
 
         let placeable =
             |c: ComponentRef| crate::pcb_editor::board_part(engine.project(), c, None).is_some();
@@ -5952,5 +6075,126 @@ mod tests {
             assert!(!badge_tip(badge, true).is_empty());
             assert!(!badge_tip(badge, false).is_empty());
         }
+    }
+
+    #[test]
+    fn f7_versioned_part_target_requires_exact_identity_and_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_automation::session::online::{OnlineHit, OnlineReport};
+        use sparksmith_core::catalog::{CatalogEntry, Hit, MatchTier};
+        use sparksmith_core::{DefinitionId, DefinitionKind, LibraryId, Revision, SourceLineageId};
+
+        let make_online = |id: &str, name: &str, rev: u32, lineage: u128| OnlineHit {
+            id: id.to_owned(),
+            review: "reviewed".to_owned(),
+            hit: Hit {
+                tier: MatchTier::Exact,
+                favourite: false,
+                matched: Vec::new(),
+                entry: CatalogEntry {
+                    source: Source::Online(LibraryId(9)),
+                    kind: DefinitionKind::Component,
+                    lineage: DefinitionId(lineage as u64),
+                    revision: Some(Revision(rev)),
+                    name: name.to_owned(),
+                    description: String::new(),
+                    draft: false,
+                    fields: Vec::new(),
+                    packages: vec!["0603".into()],
+                    badges: Default::default(),
+                    used: 0,
+                    manufacturer: None,
+                    mpn: None,
+                    implements: None,
+                    source_lineage: Some(SourceLineageId(lineage)),
+                    update: None,
+                    origin: None,
+                    shapes: Vec::new(),
+                    generated: None,
+                    takes: Vec::new(),
+                    recipe: None,
+                    fits: Vec::new(),
+                    reference_blocks: Vec::new(),
+                    advisory: None,
+                },
+            },
+        };
+
+        let engine = Engine::demo()?;
+        let mut palette = PlacePalette::default();
+        palette.set_online(Some("Sparksmith Hub".into()));
+
+        // 1. Missing v2 with v1 present: MUST NOT confirm v1 as selected for a v2 request!
+        palette.open_part_target("acme".into(), "buck-reg".into(), Some("2".into()));
+        let gen1 = palette.online_generation();
+        palette.set_online_reply(crate::online_library::OnlineSearch {
+            generation: gen1,
+            text: "buck-reg".into(),
+            result: Ok(OnlineReport {
+                source: "Sparksmith Hub".into(),
+                total: 1,
+                results: vec![make_online("acme/buck-reg", "buck-reg", 1, 201)],
+                ..Default::default()
+            }),
+        });
+        palette.refresh_now(&engine);
+        let notice = palette.notice().unwrap_or_default();
+        assert!(
+            !notice.starts_with("Selected "),
+            "missing v2 must NEVER advertise v1 as Selected: {notice:?}"
+        );
+        assert!(
+            notice.contains("acme/buck-reg@2") && notice.contains("other available version"),
+            "expected honest missing-version notice: {notice:?}"
+        );
+
+        // 2. Similar name from the same publisher: MUST NOT be confirmed as selected!
+        palette.open_part_target("acme".into(), "buck-reg".into(), Some("2".into()));
+        let gen2 = palette.online_generation();
+        palette.set_online_reply(crate::online_library::OnlineSearch {
+            generation: gen2,
+            text: "buck-reg".into(),
+            result: Ok(OnlineReport {
+                source: "Sparksmith Hub".into(),
+                total: 1,
+                results: vec![make_online("acme/buck-reg-pro", "buck-reg-pro", 2, 202)],
+                ..Default::default()
+            }),
+        });
+        palette.refresh_now(&engine);
+        let notice = palette.notice().unwrap_or_default();
+        assert!(
+            !notice.starts_with("Selected "),
+            "similar name from same publisher must NEVER be advertised as Selected: {notice:?}"
+        );
+        assert!(
+            notice.contains("acme/buck-reg@2") && notice.contains("alternatives"),
+            "expected honest alternatives notice: {notice:?}"
+        );
+
+        // 3. Exact identity + exact requested version succeeds and confirms Selected <identity>@<version>.
+        palette.open_part_target("acme".into(), "buck-reg".into(), Some("2".into()));
+        let gen3 = palette.online_generation();
+        palette.set_online_reply(crate::online_library::OnlineSearch {
+            generation: gen3,
+            text: "buck-reg".into(),
+            result: Ok(OnlineReport {
+                source: "Sparksmith Hub".into(),
+                total: 2,
+                results: vec![
+                    make_online("acme/buck-reg", "buck-reg", 1, 201),
+                    make_online("acme/buck-reg", "buck-reg", 2, 203),
+                ],
+                ..Default::default()
+            }),
+        });
+        palette.refresh_now(&engine);
+        assert_eq!(palette.notice(), Some("Selected acme/buck-reg@2"));
+        let picked = palette
+            .highlighted_hit()
+            .ok_or("expected exact match highlighted")?;
+        assert_eq!(picked.entry.source_lineage, Some(SourceLineageId(203)));
+        assert_eq!(picked.entry.revision, Some(Revision(2)));
+        Ok(())
     }
 }

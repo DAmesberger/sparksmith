@@ -2381,9 +2381,14 @@ impl App {
             self.assistant.conversation.harness_turn.saturating_add(1);
         self.assistant.conversation.last_turn_undone = false;
         let locked_sovereign = self.effective_sovereign_policy().1;
-        let extended_telemetry = !locked_sovereign
-            && ai_settings(self.settings_window.ai.config_dir())
-                .is_ok_and(|(s, ..)| s.extended_telemetry);
+        let config_dir = self.settings_window.ai.config_dir();
+        let legacy_extended =
+            ai_settings(config_dir.clone()).is_ok_and(|(s, ..)| s.extended_telemetry);
+        let consent = super::settings_ai::effective_telemetry_consent(
+            super::settings_ai::read_telemetry_consent(config_dir.as_deref(), legacy_extended),
+            locked_sovereign,
+        );
+        let extended_telemetry = consent.full_trace;
         let prev_stop_reason = self.assistant.conversation.last_stop_reason.take();
         config.harness = sparksmith_assist::model::HarnessHeaders {
             run_id: Some(self.assistant.conversation.harness_run_id.clone()),
@@ -4364,11 +4369,16 @@ impl App {
                 sparksmith_assist::model::AiPrivacyMode::Frontier
             }
         };
-        let extended_telemetry = ai_settings(self.settings_window.ai.config_dir())
-            .is_ok_and(|(s, ..)| s.extended_telemetry);
+        let config_dir = self.settings_window.ai.config_dir();
+        let legacy_extended =
+            ai_settings(config_dir.clone()).is_ok_and(|(s, ..)| s.extended_telemetry);
+        let consent = super::settings_ai::effective_telemetry_consent(
+            super::settings_ai::read_telemetry_consent(config_dir.as_deref(), legacy_extended),
+            locked_sovereign,
+        );
         if sparksmith_assist::turn_metrics::can_send_turn_metrics(
             turn.provider,
-            extended_telemetry,
+            consent.metrics_only,
             locked_sovereign,
             ai_mode,
         ) && let (Some(ai_url), Some(registry_url)) = (

@@ -3735,7 +3735,7 @@ mod tests {
     use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
     use std::collections::{BTreeSet, HashMap};
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -3980,6 +3980,7 @@ mod tests {
         stop: Arc<AtomicBool>,
     ) {
         let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -3990,6 +3991,7 @@ mod tests {
                 break pos;
             }
             match stream.read(&mut chunk) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => return,
                 Ok(n) => raw.extend_from_slice(&chunk[..n]),
             }
@@ -4114,6 +4116,18 @@ mod tests {
                 return;
             }
 
+            let (tx, rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
+            let missed: Vec<CollabOpEnvelope<CollabOpPayload>> = {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.subscribers.insert(session_id.clone(), tx);
+                guard
+                    .op_log
+                    .iter()
+                    .filter(|e| e.seq > after_seq)
+                    .cloned()
+                    .collect()
+            };
+
             let accept = compute_accept_key(ws_key);
             let resp = format!(
                 "HTTP/1.1 101 Switching Protocols\r\n\
@@ -4122,9 +4136,11 @@ mod tests {
                  Sec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.subscribers.remove(&session_id);
                 return;
             }
-            serve_ws(stream, leftover, session_id, role, after_seq, state, stop);
+            serve_ws(stream, leftover, session_id, role, rx, missed, state, stop);
             return;
         }
 
@@ -4135,6 +4151,7 @@ mod tests {
             .unwrap_or(0);
         while leftover.len() < content_len {
             match stream.read(&mut chunk) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => return,
                 Ok(n) => leftover.extend_from_slice(&chunk[..n]),
             }
@@ -4318,7 +4335,7 @@ mod tests {
                     );
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.write_all(&bytes);
-                    let _ = stream.flush();
+                    finish_http_response(&mut stream);
                 }
                 None => {
                     write_http_json(
@@ -4338,28 +4355,19 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_ws(
         stream: TcpStream,
         leftover: Vec<u8>,
         session_id: String,
         role: CollabRole,
-        after_seq: u64,
+        rx: mpsc::Receiver<CollabWsFrame<CollabOpPayload>>,
+        missed: Vec<CollabOpEnvelope<CollabOpPayload>>,
         state: Arc<Mutex<RelayState>>,
         stop: Arc<AtomicBool>,
     ) {
         let mut conn = WsConnection::from_accepted_stream(stream, WsRole::Server, leftover);
         let _ = conn.set_read_timeout(Some(Duration::from_millis(15)));
-        let (tx, rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
-        let missed: Vec<CollabOpEnvelope<CollabOpPayload>> = {
-            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.subscribers.insert(session_id.clone(), tx);
-            guard
-                .op_log
-                .iter()
-                .filter(|e| e.seq > after_seq)
-                .cloned()
-                .collect()
-        };
         for env in missed {
             if let Ok(json) = serde_json::to_string(&CollabWsFrame::Op(env)) {
                 let _ = conn.send_text(&json);
@@ -4426,7 +4434,9 @@ mod tests {
                         CollabWsFrame::Leave { .. } | CollabWsFrame::Error { .. } => {}
                     }
                 }
-                Ok(Some(WsMessage::Close { .. })) | Err(_) => break,
+                Ok(Some(WsMessage::Close { .. })) => break,
+                Err(WsError::Io(ref e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
                 Ok(Some(_)) => {}
             }
         }
@@ -4443,6 +4453,16 @@ mod tests {
         }
     }
 
+    fn finish_http_response(stream: &mut TcpStream) {
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        // Drain until peer EOF (bounded) so Windows Winsock loopback does not
+        // send TCP RST (WSAECONNABORTED/WSAECONNRESET) when closing the socket.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut drain = [0u8; 256];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    }
+
     fn write_http_json(stream: &mut TcpStream, status: u16, body: &[u8]) {
         let head = format!(
             "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4450,7 +4470,7 @@ mod tests {
         );
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(body);
-        let _ = stream.flush();
+        finish_http_response(stream);
     }
 
     fn test_project_ref() -> Result<ProjectRef, Box<dyn std::error::Error>> {

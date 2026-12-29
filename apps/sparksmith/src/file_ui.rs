@@ -308,6 +308,27 @@ pub enum Action {
     ExportSchematicPdf,
     Close,
 }
+
+/// Immediate scheduling result of [`FileUi::request_open_path`] (F3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenPathRequest {
+    /// Background file read started immediately at document `epoch`.
+    Started { epoch: u64 },
+    /// Paused behind the unsaved-changes confirmation prompt at document `epoch`.
+    Prompting { epoch: u64 },
+    /// Refused because another file operation or modal prompt is already active.
+    Busy,
+}
+
+/// Terminal non-load outcome of a tracked `OpenPath` transition (F3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenPathOutcome {
+    /// The requested path failed to read or resolve.
+    Failed { path: PathBuf, error: String },
+    /// The user canceled the unsaved-changes prompt or the document changed
+    /// before the read completed.
+    Canceled { path: PathBuf },
+}
 pub enum Effect {
     Replace {
         document: Box<EditorFile>,
@@ -870,6 +891,11 @@ pub struct FileUi {
     /// Last path whose save finished, consumed by the async thumbnail worker
     /// strictly off the save critical path.
     saved_thumbnail_path: Option<PathBuf>,
+    /// Monotonic counter incremented whenever a file is opened or saved to disk,
+    /// allowing sync status to re-hash the local file once per save/open (F8).
+    save_generation: u64,
+    /// Most recent canceled/failed `OpenPath` outcome for deep-link tracking (F3).
+    last_open_outcome: Option<OpenPathOutcome>,
 }
 
 /// Summary of one pending crash-recovery session for the Home screen's RECENT list.
@@ -964,6 +990,8 @@ impl FileUi {
             run_new: RunNew::None,
             run_save: RunSave::None,
             saved_thumbnail_path: None,
+            save_generation: 0,
+            last_open_outcome: None,
             writing: None,
 
             access: (0.0, PathBuf::new()),
@@ -1092,6 +1120,39 @@ impl FileUi {
     }
     pub fn path(&self) -> Option<&Path> {
         self.controller.path.as_deref()
+    }
+    /// Current monotonic document epoch (increments on every adopted open/new).
+    pub fn document_epoch(&self) -> u64 {
+        self.controller.current.epoch
+    }
+    /// Monotonic counter incremented whenever the window's file is opened or
+    /// saved to disk, so sync badges can refresh the local file hash once per
+    /// disk write rather than hashing on every frame (F8).
+    pub fn save_generation(&self) -> u64 {
+        self.save_generation
+    }
+    /// Last observed [`DiskIdentity`] of the window's file on disk.
+    pub fn disk_identity(&self) -> Option<DiskIdentity> {
+        self.controller.disk
+    }
+    /// Consume the latest canceled/failed `OpenPath` outcome, if any (F3).
+    pub fn take_open_outcome(&mut self) -> Option<OpenPathOutcome> {
+        self.last_open_outcome.take()
+    }
+    /// Request opening `path` and report immediately whether the read started,
+    /// paused for an unsaved-changes prompt, or was refused as busy (F3).
+    pub fn request_open_path(&mut self, path: PathBuf) -> OpenPathRequest {
+        if self.busy() || self.prompting() {
+            return OpenPathRequest::Busy;
+        }
+        let epoch = self.controller.current.epoch;
+        self.last_open_outcome = None;
+        if let Some(transition) = self.controller.request(Transition::Open(Some(path))) {
+            self.proceed(transition);
+            OpenPathRequest::Started { epoch }
+        } else {
+            OpenPathRequest::Prompting { epoch }
+        }
     }
     /// The file a project without a path of its own was restored from: its
     /// first save proposes, and gives an Untitled
@@ -1320,6 +1381,7 @@ impl FileUi {
     ) -> Outcome<()> {
         self.controller
             .adopt(engine.revision(), path, identity, recovered)?;
+        self.save_generation = self.save_generation.saturating_add(1);
         if !recovered {
             self.restored_source = None;
             self.restored_origin = None;
@@ -1368,10 +1430,12 @@ impl FileUi {
                 } => {
                     self.controller
                         .adopt(revision, Some(path), Some(identity), false)?;
+                    self.save_generation = self.save_generation.saturating_add(1);
                     self.adopted(engine, revision);
                 }
                 FileChange::New { revision } => {
                     self.controller.adopt(revision, None, None, false)?;
+                    self.save_generation = self.save_generation.saturating_add(1);
                     self.adopted(engine, revision);
                 }
                 FileChange::Saved {
@@ -1388,6 +1452,7 @@ impl FileUi {
                     self.controller.disk = Some(identity);
                     self.controller.unsaved = None;
                     self.controller.saved = Some(stamp);
+                    self.save_generation = self.save_generation.saturating_add(1);
                     self.saved_document =
                         (revision == engine.revision()).then(|| engine.document().clone());
                     if revision == engine.revision() {
@@ -1578,10 +1643,14 @@ impl FileUi {
             Transition::Open(path) => {
                 if let Some(ticket) = self.begin(Kind::Open, None) {
                     if let Some(path) = path {
-                        match absolute_path(path) {
+                        match absolute_path(path.clone()) {
                             Ok(path) => self.send(Job::Read(ticket, path, false)),
                             Err(error) => {
                                 self.controller.cancel(&ticket, Kind::Open);
+                                self.last_open_outcome = Some(OpenPathOutcome::Failed {
+                                    path,
+                                    error: error.clone(),
+                                });
                                 self.status = Some((Level::Error, error));
                             }
                         }
@@ -2200,6 +2269,7 @@ impl FileUi {
                     if let Some((current, continuation)) =
                         self.controller.saved(&ticket, path.clone(), identity)
                     {
+                        self.save_generation = self.save_generation.saturating_add(1);
                         let captured = self.captured.take();
                         self.captured_multi = None;
                         let given = match saved {
@@ -2259,6 +2329,7 @@ impl FileUi {
                         path.clone(),
                         saved.identity,
                     ) {
+                        self.save_generation = self.save_generation.saturating_add(1);
                         self.captured = None;
                         self.captured_multi = None;
                         self.saved_document = Some(saved.document);
@@ -2312,6 +2383,9 @@ impl FileUi {
             }
             Event::Read(ticket, path, as_copy, result) => {
                 if !self.controller.accept(&ticket, Kind::Open) {
+                    if !as_copy {
+                        self.last_open_outcome = Some(OpenPathOutcome::Canceled { path });
+                    }
                     self.status = Some((
                         Level::Warning,
                         "Open cancelled because the current document changed".into(),
@@ -2347,6 +2421,12 @@ impl FileUi {
                         }
                     }
                     Err(error) => {
+                        if !as_copy {
+                            self.last_open_outcome = Some(OpenPathOutcome::Failed {
+                                path,
+                                error: error.clone(),
+                            });
+                        }
                         self.status = Some((Level::Error, format!("Open failed: {error}")))
                     }
                 }
@@ -2605,7 +2685,9 @@ impl FileUi {
                     }
                 }
                 Some(Choice::Cancel) => {
-                    self.controller.prompt = None;
+                    if let Some(Transition::Open(Some(path))) = self.controller.prompt.take() {
+                        self.last_open_outcome = Some(OpenPathOutcome::Canceled { path });
+                    }
                     self.close_pending = false;
                 }
                 None => {}

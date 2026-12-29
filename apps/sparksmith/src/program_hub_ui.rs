@@ -9,7 +9,13 @@ use egui::{Color32, CornerRadius, FontId, Sense, Stroke, StrokeKind, Ui, vec2};
 use sparksmith_assist::hub_org::{
     BoardSlug, OrgDetailReply, OrgSummary, ProjectDetail, RolledUpBom, RolledUpBomLine,
 };
-use sparksmith_assist::hub_review::{AiPrivacyMode, ProjectAiPreferences};
+use sparksmith_assist::hub_review::{
+    AccountAiPreferences as HubAccountAiPreferences, AiPrivacyMode, ProjectAiPreferences,
+};
+use sparksmith_assist::model::AiPrivacyMode as ModelAiPrivacyMode;
+use sparksmith_assist::model::account::{
+    AccountAiPreferences as ModelAccountAiPreferences, AiPolicyState,
+};
 use sparksmith_assist::project_sync::{SyncHash, SyncProjectRef};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
@@ -70,9 +76,12 @@ pub struct ProgramHubState {
     pub account_ai_mode: AiPrivacyMode,
     /// True when the account's plan locks AI routing to EU Sovereign only.
     pub plan_locked_sovereign: bool,
-    /// Optional explicit allow-list of mode slugs (`"eu-sovereign"`,
-    /// `"eu-hybrid"`, `"frontier"`) permitted by the account's plan.
+    /// Explicit allow-list of mode slugs (`"eu-sovereign"`, `"eu-hybrid"`,
+    /// `"frontier"`) permitted by the account's validated policy.
     pub allowed_ai_modes: Vec<String>,
+    /// Validated lifecycle state of the account AI policy (`Loading`,
+    /// `Unavailable`, or `Loaded`). Fails closed until a valid policy is loaded (F12).
+    pub ai_policy: AiPolicyState,
     pub project_ai_prefs: Option<ProjectAiPreferences>,
     pub active_project_label: Option<String>,
     pub busy: bool,
@@ -103,32 +112,86 @@ impl ProgramHubState {
         }
     }
 
-    /// Whether `mode` is allowed under both project and plan locks.
-    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
-        if (self.is_project_sovereign_locked() || self.plan_locked_sovereign)
-            && mode != AiPrivacyMode::EuSovereign
-        {
-            return false;
+    /// Apply a Hub account AI policy document, validating it against the shared
+    /// fail-closed contract (`AiPolicyState::from_validated`) so empty or
+    /// malformed `allowed_modes` degrade to [`AiPolicyState::Unavailable`].
+    pub fn set_account_ai_policy(&mut self, prefs: HubAccountAiPreferences) -> bool {
+        let model_prefs = ModelAccountAiPreferences::from_contract(prefs);
+        let state = AiPolicyState::from_validated(model_prefs);
+        match &state {
+            AiPolicyState::Loaded(valid) => {
+                self.account_ai_mode = hub_ai_mode(valid.ai_mode);
+                self.plan_locked_sovereign = valid.plan_locked_sovereign;
+                self.allowed_ai_modes = valid.allowed_modes.clone();
+                self.ai_policy = state;
+                true
+            }
+            AiPolicyState::Loading | AiPolicyState::Unavailable(_) => {
+                self.plan_locked_sovereign = false;
+                self.allowed_ai_modes.clear();
+                self.ai_policy = state;
+                false
+            }
         }
-        if !self.allowed_ai_modes.is_empty() {
-            return self.allowed_ai_modes.iter().any(|m| m == mode.as_str());
-        }
-        true
     }
 
-    /// Whether any AI mode is locked by the account's plan.
+    /// Mark the account AI policy as currently loading (fail-closed).
+    pub fn set_ai_policy_loading(&mut self) {
+        self.plan_locked_sovereign = false;
+        self.allowed_ai_modes.clear();
+        self.ai_policy = AiPolicyState::Loading;
+    }
+
+    /// Mark the account AI policy as unavailable (fail-closed).
+    pub fn set_ai_policy_unavailable(&mut self, reason: impl Into<String>) {
+        self.plan_locked_sovereign = false;
+        self.allowed_ai_modes.clear();
+        self.ai_policy = AiPolicyState::Unavailable(reason.into());
+    }
+
+    /// Whether `mode` is explicitly permitted under both project lock and the
+    /// validated account AI policy. Fails closed when policy is `Loading`,
+    /// `Unavailable`, or has an empty `allowed_modes` list (F12).
+    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
+        if self.is_project_sovereign_locked() && mode != AiPrivacyMode::EuSovereign {
+            return false;
+        }
+        self.ai_policy.is_mode_allowed(model_ai_mode(mode))
+    }
+
+    /// Whether any AI mode is locked by the account's loaded plan policy.
     pub fn has_plan_mode_restriction(&self) -> bool {
-        self.plan_locked_sovereign
-            || (!self.allowed_ai_modes.is_empty()
-                && AiPrivacyMode::ALL
-                    .iter()
-                    .any(|&m| !self.allowed_ai_modes.iter().any(|a| a == m.as_str())))
+        match &self.ai_policy {
+            AiPolicyState::Loaded(prefs) => {
+                prefs.plan_locked_sovereign
+                    || AiPrivacyMode::ALL
+                        .iter()
+                        .any(|&m| !prefs.is_mode_allowed(model_ai_mode(m)))
+            }
+            AiPolicyState::Loading | AiPolicyState::Unavailable(_) => false,
+        }
     }
 
     /// Whether the currently open Hub-linked project enforces EU Sovereign lock.
     pub fn is_project_sovereign_locked(&self) -> bool {
         self.project_ai_prefs
             .is_some_and(|prefs| prefs.locked_sovereign)
+    }
+}
+
+fn model_ai_mode(mode: AiPrivacyMode) -> ModelAiPrivacyMode {
+    match mode {
+        AiPrivacyMode::EuSovereign => ModelAiPrivacyMode::EuSovereign,
+        AiPrivacyMode::EuHybrid => ModelAiPrivacyMode::EuHybrid,
+        AiPrivacyMode::Frontier => ModelAiPrivacyMode::Frontier,
+    }
+}
+
+fn hub_ai_mode(mode: ModelAiPrivacyMode) -> AiPrivacyMode {
+    match mode {
+        ModelAiPrivacyMode::EuSovereign => AiPrivacyMode::EuSovereign,
+        ModelAiPrivacyMode::EuHybrid => AiPrivacyMode::EuHybrid,
+        ModelAiPrivacyMode::Frontier => AiPrivacyMode::Frontier,
     }
 }
 
@@ -219,16 +282,27 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
             }
 
             let locked = state.is_project_sovereign_locked();
+            let policy_loaded = state.ai_policy.as_loaded().is_some();
             let plan_restricted = state.has_plan_mode_restriction();
             let current = state.account_ai_mode;
+            match &state.ai_policy {
+                AiPolicyState::Loading => {
+                    kit::note(ui, "Loading AI routing policy from Sparksmith Hub…");
+                }
+                AiPolicyState::Unavailable(reason) => {
+                    kit::refusal_wrapped(ui, &format!("AI routing policy unavailable: {reason}"));
+                }
+                AiPolicyState::Loaded(_) => {}
+            }
             ui.horizontal_wrapped(|ui| {
                 for mode in AiPrivacyMode::ALL {
                     let allowed = state.is_mode_allowed(mode);
-                    let active = if locked || state.plan_locked_sovereign {
-                        mode == AiPrivacyMode::EuSovereign
-                    } else {
-                        current == mode
-                    };
+                    let active = policy_loaded
+                        && if locked || state.plan_locked_sovereign {
+                            mode == AiPrivacyMode::EuSovereign
+                        } else {
+                            current == mode
+                        };
                     let enabled = !state.busy && allowed;
                     let style = if active {
                         Button::Primary
@@ -237,9 +311,18 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
                     };
                     let mut resp = ui_kit::button(ui, mode.display_label(), style);
                     if !allowed && !locked {
-                        resp = resp.on_disabled_hover_text(
-                            "Requires Personal or Team — manage on hub.sparksmith.io",
-                        );
+                        let tip = match &state.ai_policy {
+                            AiPolicyState::Loading => {
+                                "Waiting for Sparksmith Hub AI routing policy"
+                            }
+                            AiPolicyState::Unavailable(_) => {
+                                "AI routing policy unavailable from Sparksmith Hub"
+                            }
+                            AiPolicyState::Loaded(_) => {
+                                "Requires Personal or Team — manage on hub.sparksmith.io"
+                            }
+                        };
+                        resp = resp.on_disabled_hover_text(tip);
                     }
                     if resp.clicked() && enabled && mode != state.account_ai_mode {
                         state.account_ai_mode = mode;
@@ -751,5 +834,78 @@ mod tests {
             let _ = program_hub_panel_ui(ui, &mut state);
         });
         Ok(())
+    }
+
+    #[test]
+    fn f12_ai_policy_fails_closed_on_loading_unavailable_and_empty_allowed_modes() {
+        // 1. Default state is Loading -> fails closed for every mode.
+        let mut state = ProgramHubState {
+            signed_in: true,
+            ..Default::default()
+        };
+        assert_eq!(state.ai_policy, AiPolicyState::Loading);
+        for mode in AiPrivacyMode::ALL {
+            assert!(
+                !state.is_mode_allowed(mode),
+                "Loading policy must fail closed for {mode:?}"
+            );
+        }
+
+        // 2. Empty allowed_modes degrades to Unavailable -> fails closed (never unrestricted!).
+        let accepted_empty = state.set_account_ai_policy(HubAccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: Vec::new(),
+        });
+        assert!(!accepted_empty, "empty allowed_modes must be rejected");
+        assert!(matches!(state.ai_policy, AiPolicyState::Unavailable(_)));
+        for mode in AiPrivacyMode::ALL {
+            assert!(
+                !state.is_mode_allowed(mode),
+                "empty allowed_modes must fail closed for {mode:?}"
+            );
+        }
+
+        // 3. Unknown mode identifier degrades to Unavailable -> fails closed.
+        let accepted_unknown = state.set_account_ai_policy(HubAccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuSovereign,
+            plan_locked_sovereign: false,
+            allowed_modes: vec!["eu-sovereign".into(), "mystery-cloud".into()],
+        });
+        assert!(!accepted_unknown);
+        assert!(matches!(state.ai_policy, AiPolicyState::Unavailable(_)));
+        assert!(!state.is_mode_allowed(AiPrivacyMode::EuSovereign));
+
+        // 4. Explicit all-modes policy allows EU Sovereign, EU Hybrid, and Frontier.
+        let accepted_all = state.set_account_ai_policy(HubAccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: vec!["eu-sovereign".into(), "eu-hybrid".into(), "frontier".into()],
+        });
+        assert!(accepted_all);
+        assert!(state.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        assert!(state.is_mode_allowed(AiPrivacyMode::EuHybrid));
+        assert!(state.is_mode_allowed(AiPrivacyMode::Frontier));
+        assert!(!state.has_plan_mode_restriction());
+
+        // 5. Project sovereign lock still restricts Frontier even when account allows it.
+        state.project_ai_prefs = Some(ProjectAiPreferences {
+            project_ai_mode: Some(AiPrivacyMode::EuSovereign),
+            effective_ai_mode: AiPrivacyMode::EuSovereign,
+            locked_sovereign: true,
+            can_edit: true,
+        });
+        assert!(state.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        assert!(!state.is_mode_allowed(AiPrivacyMode::EuHybrid));
+        assert!(!state.is_mode_allowed(AiPrivacyMode::Frontier));
+
+        // 6. Explicit unavailable state renders cleanly without panicking.
+        state.project_ai_prefs = None;
+        state.set_ai_policy_unavailable("Hub offline");
+        assert!(!state.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        let ctx = egui::Context::default();
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            let _ = ai_privacy_mode_ui(ui, &mut state);
+        });
     }
 }

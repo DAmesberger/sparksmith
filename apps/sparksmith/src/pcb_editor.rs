@@ -93,6 +93,9 @@ mod parts_table;
 pub use parts_table::Tab as TableTab;
 mod datum_paint;
 mod interface_card;
+pub(crate) use interface_card::{
+    PendingRerouteBatch, apply_reroute_batch, plan_reroute_operations, reroute_outcome_toast,
+};
 mod interface_host;
 #[cfg(test)]
 mod interface_tests;

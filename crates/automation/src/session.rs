@@ -868,7 +868,7 @@ declare_requests! {
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World)],
     FolderList "assist.folder_list" Read "List files in a granted folder" [in assist, since(1, 3), link, effect(World)],
     FolderSearch "assist.folder_search" Read "Search text files in a granted folder" [in assist, since(1, 3), link, effect(World)],
-    FileRead "assist.file_read" Read "Read lines of a text file in a granted folder" [in assist, since(1, 3), link, effect(World)],
+    FileRead "assist.file_read" Read "Read a text file in a granted folder" [in assist, since(1, 3), link, effect(World)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World)],
     PinoutRows "assist.pinout_rows" Read "Read rows of a working pinout document" [in assist, effect(World)],
     WorkingPreview "assist.pinout_preview" Read "Preview a working pinout document" [in assist, long, link, effect(World)],

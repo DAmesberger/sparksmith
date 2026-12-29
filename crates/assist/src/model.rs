@@ -380,38 +380,66 @@ pub enum DesignPhase {
     GeneralEdit,
 }
 
+impl From<sparksmith_hub_contract::ai::DesignPhase> for DesignPhase {
+    fn from(phase: sparksmith_hub_contract::ai::DesignPhase) -> Self {
+        match phase {
+            sparksmith_hub_contract::ai::DesignPhase::Qa => Self::Qa,
+            sparksmith_hub_contract::ai::DesignPhase::PartDesign => Self::PartDesign,
+            sparksmith_hub_contract::ai::DesignPhase::Schematic => Self::Schematic,
+            sparksmith_hub_contract::ai::DesignPhase::Floorplan => Self::Floorplan,
+            sparksmith_hub_contract::ai::DesignPhase::Placement => Self::Placement,
+            sparksmith_hub_contract::ai::DesignPhase::Routing => Self::Routing,
+            sparksmith_hub_contract::ai::DesignPhase::Repair => Self::Repair,
+            sparksmith_hub_contract::ai::DesignPhase::Fabrication => Self::Fabrication,
+            sparksmith_hub_contract::ai::DesignPhase::VisualCritique => Self::VisualCritique,
+            sparksmith_hub_contract::ai::DesignPhase::GeneralEdit => Self::GeneralEdit,
+        }
+    }
+}
+
+impl From<DesignPhase> for sparksmith_hub_contract::ai::DesignPhase {
+    fn from(phase: DesignPhase) -> Self {
+        match phase {
+            DesignPhase::Qa => Self::Qa,
+            DesignPhase::PartDesign => Self::PartDesign,
+            DesignPhase::Schematic => Self::Schematic,
+            DesignPhase::Floorplan => Self::Floorplan,
+            DesignPhase::Placement => Self::Placement,
+            DesignPhase::Routing => Self::Routing,
+            DesignPhase::Repair => Self::Repair,
+            DesignPhase::Fabrication => Self::Fabrication,
+            DesignPhase::VisualCritique => Self::VisualCritique,
+            DesignPhase::GeneralEdit => Self::GeneralEdit,
+        }
+    }
+}
+
 impl DesignPhase {
-    /// Exact canonical `X-Sparksmith-Phase` header value.
-    pub const fn as_header(self) -> &'static str {
+    /// Convert to the shared contract [`sparksmith_hub_contract::ai::DesignPhase`].
+    pub const fn to_contract(self) -> sparksmith_hub_contract::ai::DesignPhase {
         match self {
-            Self::Qa => "qa",
-            Self::PartDesign => "part_design",
-            Self::Schematic => "schematic",
-            Self::Floorplan => "floorplan",
-            Self::Placement => "placement",
-            Self::Routing => "routing",
-            Self::Repair => "repair",
-            Self::Fabrication => "fabrication",
-            Self::VisualCritique => "visual_critique",
-            Self::GeneralEdit => "general_edit",
+            Self::Qa => sparksmith_hub_contract::ai::DesignPhase::Qa,
+            Self::PartDesign => sparksmith_hub_contract::ai::DesignPhase::PartDesign,
+            Self::Schematic => sparksmith_hub_contract::ai::DesignPhase::Schematic,
+            Self::Floorplan => sparksmith_hub_contract::ai::DesignPhase::Floorplan,
+            Self::Placement => sparksmith_hub_contract::ai::DesignPhase::Placement,
+            Self::Routing => sparksmith_hub_contract::ai::DesignPhase::Routing,
+            Self::Repair => sparksmith_hub_contract::ai::DesignPhase::Repair,
+            Self::Fabrication => sparksmith_hub_contract::ai::DesignPhase::Fabrication,
+            Self::VisualCritique => sparksmith_hub_contract::ai::DesignPhase::VisualCritique,
+            Self::GeneralEdit => sparksmith_hub_contract::ai::DesignPhase::GeneralEdit,
         }
     }
 
-    /// Parse a canonical `X-Sparksmith-Phase` value or any relay-accepted alias.
+    /// Exact canonical `X-Sparksmith-Phase` header value.
+    pub const fn as_header(self) -> &'static str {
+        self.to_contract().as_header()
+    }
+
+    /// Parse a canonical `X-Sparksmith-Phase` value or any relay-accepted alias
+    /// defined in [`sparksmith_hub_contract::ai::DesignPhase`].
     pub fn parse_header(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "qa" | "read_only" => Some(Self::Qa),
-            "part_design" | "part-design" | "datasheet" => Some(Self::PartDesign),
-            "schematic" => Some(Self::Schematic),
-            "floorplan" | "plan" | "characterize" | "revise" => Some(Self::Floorplan),
-            "placement" | "place" => Some(Self::Placement),
-            "routing" | "route" => Some(Self::Routing),
-            "repair" | "debug" | "drc" | "erc" => Some(Self::Repair),
-            "fabrication" | "fab" | "dfm" | "export" => Some(Self::Fabrication),
-            "visual_critique" | "visual-critique" | "visual" => Some(Self::VisualCritique),
-            "general_edit" | "edit" => Some(Self::GeneralEdit),
-            _ => None,
-        }
+        sparksmith_hub_contract::ai::DesignPhase::parse(raw).map(Self::from)
     }
 
     /// Short human-readable label for the Mission-Control header pill.
@@ -1169,6 +1197,39 @@ mod tests {
                 "The window shows: {\"workspace\":\"pcb\",\"view\":\"floorplan\"}"
             ),
             DesignPhase::Floorplan
+        );
+
+        // Exhaustive parity check against all 38 canonical + relay-accepted spellings.
+        let table = sparksmith_hub_contract::ai::DesignPhase::ACCEPTED_HEADER_SPELLING_TABLE;
+        assert_eq!(table.len(), 38);
+        for &(spelling, contract_phase) in table {
+            let expected = DesignPhase::from(contract_phase);
+            assert_eq!(
+                DesignPhase::parse_header(spelling),
+                Some(expected),
+                "parse_header mismatch for relay spelling {spelling:?}"
+            );
+            assert_eq!(
+                DesignPhase::infer_from_workflow_step("", spelling),
+                expected,
+                "infer_from_workflow_step(\"\", {spelling:?}) mismatch"
+            );
+        }
+        assert_eq!(
+            DesignPhase::parse_header("requirements"),
+            Some(DesignPhase::PartDesign)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("", "requirements"),
+            DesignPhase::PartDesign
+        );
+        assert_eq!(
+            DesignPhase::parse_header("architecture"),
+            Some(DesignPhase::PartDesign)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("", "architecture"),
+            DesignPhase::PartDesign
         );
     }
 

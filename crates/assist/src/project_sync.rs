@@ -123,12 +123,63 @@ impl SyncError {
     }
 }
 
+/// Honest cloud-sync status of a locally opened board relative to Hub (F8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoardSyncStatus {
+    /// Local edits or a local save exist whose content differs from the last
+    /// acknowledged upload (or this board has never been uploaded).
+    SavedLocally,
+    /// The clean local file matches the acknowledged uploaded revision and the
+    /// remote head observed in this session agrees with it.
+    Uploaded,
+    /// Hub holds a different head revision than this board's last acknowledged
+    /// upload (another collaborator or machine pushed changes).
+    RemoteChanged,
+    /// Sync state cannot be verified (e.g. reopened offline without a fresh
+    /// remote head check, missing local file hash, or a legacy E2EE record
+    /// without a persisted `local_sha256`).
+    StatusUnknown,
+}
+
+impl BoardSyncStatus {
+    /// Short user-facing status label for the application bar and sync drawer.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SavedLocally => "Saved locally",
+            Self::Uploaded => "Uploaded",
+            Self::RemoteChanged => "Remote changed",
+            Self::StatusUnknown => "Status unknown",
+        }
+    }
+}
+
 /// Per-board revision head tracked locally for a synced project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSyncHead {
+    /// Acknowledged Hub revision SHA-256 (plaintext `.sparksmith` hash for
+    /// standard projects; encrypted ciphertext hash for E2EE projects).
     pub last_sha256: ContentHash,
     #[serde(default)]
     pub uploaded_at: u64,
+    /// SHA-256 of the local plaintext `.sparksmith` bytes corresponding to
+    /// `last_sha256`. Required to compare local disk saves against uploaded
+    /// state on E2EE projects and persisted explicitly on new uploads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_sha256: Option<ContentHash>,
+}
+
+impl BoardSyncHead {
+    /// Resolve the expected local plaintext `.sparksmith` content hash for this
+    /// acknowledged revision.
+    ///
+    /// For non-E2EE records created before `local_sha256` existed, falls back
+    /// to `last_sha256` (which is the plaintext `.sparksmith` hash). For E2EE
+    /// records without `local_sha256`, returns `None` so callers report
+    /// [`BoardSyncStatus::StatusUnknown`] instead of falsely claiming `Uploaded`.
+    pub fn effective_local_sha256(&self, e2ee_enabled: bool) -> Option<ContentHash> {
+        self.local_sha256
+            .or_else(|| (!e2ee_enabled).then_some(self.last_sha256))
+    }
 }
 
 /// Sync metadata remembered per local `.sparksmith` file.
@@ -171,6 +222,41 @@ impl LocalSyncRecord {
             BoardSyncHead {
                 last_sha256,
                 uploaded_at,
+                local_sha256: (!e2ee_enabled).then_some(last_sha256),
+            },
+        );
+        Self {
+            project,
+            boards,
+            visibility,
+            licence,
+            download,
+            uploaded_at,
+            e2ee_enabled,
+        }
+    }
+
+    /// Construct a board-scoped local sync record capturing both the Hub
+    /// revision `last_sha256` and the local plaintext file `local_sha256`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_board_with_local_hash(
+        project: ProjectRef,
+        board: BoardSlug,
+        last_sha256: ContentHash,
+        local_sha256: ContentHash,
+        visibility: Visibility,
+        licence: Option<String>,
+        download: bool,
+        uploaded_at: u64,
+        e2ee_enabled: bool,
+    ) -> Self {
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            board,
+            BoardSyncHead {
+                last_sha256,
+                uploaded_at,
+                local_sha256: Some(local_sha256),
             },
         );
         Self {
@@ -205,10 +291,96 @@ impl LocalSyncRecord {
             BoardSyncHead {
                 last_sha256: sha256,
                 uploaded_at,
+                local_sha256: (!self.e2ee_enabled).then_some(sha256),
             },
         );
         self.uploaded_at = uploaded_at;
     }
+
+    /// Update the tracked head for `board` with both the Hub revision hash
+    /// (`revision_sha256`) and the local plaintext file hash (`local_sha256`).
+    pub fn record_board_push_with_local_hash(
+        &mut self,
+        board: BoardSlug,
+        revision_sha256: ContentHash,
+        local_sha256: ContentHash,
+        uploaded_at: u64,
+    ) {
+        self.boards.insert(
+            board,
+            BoardSyncHead {
+                last_sha256: revision_sha256,
+                uploaded_at,
+                local_sha256: Some(local_sha256),
+            },
+        );
+        self.uploaded_at = uploaded_at;
+    }
+
+    /// Classify the honest cloud-sync status for `board` given the current
+    /// on-disk content hash, local dirty flag, and session-observed remote head.
+    pub fn board_sync_status(
+        &self,
+        board: &BoardSlug,
+        local_disk_sha256: Option<ContentHash>,
+        local_dirty: bool,
+        observed_remote_sha256: Option<ContentHash>,
+    ) -> BoardSyncStatus {
+        classify_board_sync_status(
+            Some(self),
+            board,
+            local_disk_sha256,
+            local_dirty,
+            observed_remote_sha256,
+        )
+    }
+}
+
+/// Classify the honest cloud-sync status of a local board without conflating a
+/// local disk save with a confirmed Hub upload (F8).
+pub fn classify_board_sync_status(
+    record: Option<&LocalSyncRecord>,
+    board: &BoardSlug,
+    local_disk_sha256: Option<ContentHash>,
+    local_dirty: bool,
+    observed_remote_sha256: Option<ContentHash>,
+) -> BoardSyncStatus {
+    let Some(record) = record else {
+        return BoardSyncStatus::SavedLocally;
+    };
+    let Some(head) = record.board_head(board) else {
+        return BoardSyncStatus::SavedLocally;
+    };
+    if let Some(remote) = observed_remote_sha256
+        && remote != head.last_sha256
+    {
+        return BoardSyncStatus::RemoteChanged;
+    }
+    if local_dirty {
+        return BoardSyncStatus::SavedLocally;
+    }
+    let (Some(disk_hash), Some(uploaded_local_hash)) = (
+        local_disk_sha256,
+        head.effective_local_sha256(record.e2ee_enabled),
+    ) else {
+        return BoardSyncStatus::StatusUnknown;
+    };
+    if disk_hash != uploaded_local_hash {
+        return BoardSyncStatus::SavedLocally;
+    }
+    if observed_remote_sha256 == Some(head.last_sha256) {
+        BoardSyncStatus::Uploaded
+    } else {
+        BoardSyncStatus::StatusUnknown
+    }
+}
+
+/// Compute the SHA-256 [`ContentHash`] of a local `.sparksmith` file on disk
+/// (bounded by [`MAX_PROJECT_BYTES`]) for honest sync status comparison.
+pub fn hash_local_file(path: &Path) -> Result<ContentHash, SyncError> {
+    let bytes = read_bounded_file(path, MAX_PROJECT_BYTES as u64)
+        .ok_or_else(|| SyncError::Io(format!("cannot read {}", path.display())))?;
+    Ok(bytes_hash(&bytes))
 }
 
 /// Local per-file sync index (`<data>/project-sync.json`), keyed by canonical
@@ -3911,6 +4083,141 @@ mod tests {
         assert_eq!(roundtrip.parent_for_board(&main_slug), Some(sha_main));
         assert_eq!(roundtrip.parent_for_board(&sensor_slug), Some(sha_sensor));
         assert_eq!(roundtrip.parent_for_board(&power_slug), None);
+        Ok(())
+    }
+
+    #[test]
+    fn f8_board_sync_status_distinguishes_local_save_upload_remote_and_offline()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pref = parse_project_ref("alice/status-board")?;
+        let main_slug = BoardSlug::main();
+        let sensor_slug = BoardSlug::parse("sensor").ok_or("sensor")?;
+        let sha_v1 = bytes_hash(b"board-v1-bytes");
+        let sha_v2_local = bytes_hash(b"board-v2-saved-locally");
+        let sha_remote_new = bytes_hash(b"board-v2-pushed-elsewhere");
+        let sha_cipher = bytes_hash(b"encrypted-ciphertext-v1");
+
+        // 1. Plaintext uploaded & confirmed remote head -> Uploaded.
+        let rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            main_slug.clone(),
+            sha_v1,
+            Visibility::Private,
+            None,
+            false,
+            100,
+            false,
+        );
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v1), false, Some(sha_v1)),
+            BoardSyncStatus::Uploaded
+        );
+        assert_eq!(BoardSyncStatus::Uploaded.label(), "Uploaded");
+
+        // 2. Local save without upload (clean file, changed disk hash) -> SavedLocally.
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v2_local), false, Some(sha_v1)),
+            BoardSyncStatus::SavedLocally
+        );
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v2_local), false, None),
+            BoardSyncStatus::SavedLocally
+        );
+        // Dirty buffer in memory -> SavedLocally.
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v1), true, Some(sha_v1)),
+            BoardSyncStatus::SavedLocally
+        );
+        // Unuploaded sibling board -> SavedLocally.
+        assert_eq!(
+            rec.board_sync_status(&sensor_slug, Some(sha_v1), false, None),
+            BoardSyncStatus::SavedLocally
+        );
+
+        // 3. Reopening offline (clean file matching last upload, remote unconfirmed) -> StatusUnknown.
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v1), false, None),
+            BoardSyncStatus::StatusUnknown
+        );
+        // Missing disk hash -> StatusUnknown.
+        assert_eq!(
+            rec.board_sync_status(&main_slug, None, false, Some(sha_v1)),
+            BoardSyncStatus::StatusUnknown
+        );
+
+        // 4. Remote changed on Hub -> RemoteChanged (even if local is clean or modified).
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v1), false, Some(sha_remote_new)),
+            BoardSyncStatus::RemoteChanged
+        );
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v2_local), false, Some(sha_remote_new)),
+            BoardSyncStatus::RemoteChanged
+        );
+
+        // 5. E2EE record tracks plaintext local_sha256 separately from ciphertext last_sha256.
+        let mut e2ee_rec = LocalSyncRecord::new_for_board_with_local_hash(
+            pref.clone(),
+            main_slug.clone(),
+            sha_cipher,
+            sha_v1,
+            Visibility::Private,
+            None,
+            false,
+            200,
+            true,
+        );
+        assert_eq!(
+            e2ee_rec.board_sync_status(&main_slug, Some(sha_v1), false, Some(sha_cipher)),
+            BoardSyncStatus::Uploaded
+        );
+        assert_eq!(
+            e2ee_rec.board_sync_status(&main_slug, Some(sha_v2_local), false, Some(sha_cipher)),
+            BoardSyncStatus::SavedLocally
+        );
+        // Round-trip persistence preserves local_sha256.
+        let roundtrip: LocalSyncRecord = serde_json::from_slice(&serde_json::to_vec(&e2ee_rec)?)?;
+        assert_eq!(
+            roundtrip
+                .board_head(&main_slug)
+                .and_then(|h| h.local_sha256),
+            Some(sha_v1)
+        );
+        // Backwards compatibility: older persisted JSON without `local_sha256` still deserializes.
+        let legacy_e2ee_json = serde_json::json!({
+            "project": { "publisher": "alice", "project": "status-board" },
+            "boards": {
+                "main": { "last_sha256": sha_cipher.to_string(), "uploaded_at": 200u64 }
+            },
+            "visibility": "private",
+            "download": false,
+            "uploaded_at": 200u64,
+            "e2ee_enabled": true
+        });
+        let legacy_e2ee: LocalSyncRecord = serde_json::from_value(legacy_e2ee_json)?;
+        // Legacy E2EE without local_sha256 refuses to claim Uploaded.
+        assert_eq!(
+            legacy_e2ee.board_sync_status(&main_slug, Some(sha_v1), false, Some(sha_cipher)),
+            BoardSyncStatus::StatusUnknown
+        );
+
+        // 6. `record_board_push_with_local_hash` updates both hashes and `hash_local_file` matches.
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("board.sparksmith");
+        std::fs::write(&board_path, b"board-v2-saved-locally")?;
+        let disk_hash = hash_local_file(&board_path)?;
+        assert_eq!(disk_hash, sha_v2_local);
+        let sha_cipher_v2 = bytes_hash(b"encrypted-ciphertext-v2");
+        e2ee_rec.record_board_push_with_local_hash(
+            main_slug.clone(),
+            sha_cipher_v2,
+            disk_hash,
+            300,
+        );
+        assert_eq!(
+            e2ee_rec.board_sync_status(&main_slug, Some(disk_hash), false, Some(sha_cipher_v2)),
+            BoardSyncStatus::Uploaded
+        );
         Ok(())
     }
 

@@ -31,35 +31,35 @@ fn outputs_odb_defaults_to_false_and_preserves_legacy_set() -> Fallible<()> {
 
     let mut with_odb = opts;
     with_odb.outputs.odb = true;
-    let odb_err = fabrication::generate(&snapshot, &with_odb, engine.check_settings())
-        .err()
-        .ok_or("expected ODB++ refusal in v0.3.5")?;
-    assert!(
-        odb_err.to_string().contains("ODB++")
-            && odb_err.to_string().contains("temporarily disabled"),
-        "unexpected ODB++ error: {odb_err}"
-    );
+    let odb_set = fabrication::generate(&snapshot, &with_odb, engine.check_settings())?;
+    let odb_files: Vec<_> = odb_set
+        .files
+        .iter()
+        .filter(|f| f.group == FileGroup::Odb)
+        .collect();
+    assert_eq!(odb_files.len(), 1);
+    assert!(odb_files[0].name.ends_with("-odb.tgz"));
 
-    // Internal ODB++ emitter determinism and readback remain covered directly.
-    let stem = fabrication::base_name(snapshot.project(), &with_odb)?;
-    let odb_1 =
-        fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
-    assert!(odb_1.name.ends_with("-odb.tgz"));
-    let odb_2 =
-        fabrication::odb::archive_file(snapshot.project(), &legacy.identity, &with_odb, &stem)?;
-    assert_eq!(odb_1.bytes, odb_2.bytes);
+    // Two consecutive generations must produce byte-identical ODB++ archives.
+    let odb_set_2 = fabrication::generate(&snapshot, &with_odb, engine.check_settings())?;
+    let odb_2 = odb_set_2
+        .files
+        .iter()
+        .find(|f| f.group == FileGroup::Odb)
+        .ok_or("missing second odb archive")?;
+    assert_eq!(odb_files[0].bytes, odb_2.bytes);
 
-    let mut pairs: Vec<(String, Vec<u8>)> = legacy
+    // Readback parity must pass with zero mismatches!
+    let pairs: Vec<(String, Vec<u8>)> = odb_set
         .files
         .iter()
         .map(|f| (f.name.clone(), f.bytes.clone()))
         .collect();
-    pairs.push((odb_1.name, odb_1.bytes));
     let found = readback::check(
         &readback::Set {
             snapshot: &snapshot,
             options: &with_odb,
-            identity: &legacy.identity,
+            identity: &odb_set.identity,
             drawing: None,
         },
         &pairs,
@@ -149,26 +149,24 @@ fn panel_2x3_step_and_repeat_odb_and_gerber_readback_parity() -> Fallible<()> {
     assert_eq!(engine.project().production.panel.as_ref(), Some(&spec));
 
     let snapshot = ProductionSnapshot::resolve(engine.project(), None)?;
-    let opts = FabricationOptions::default();
-    let set = fabrication::generate(&snapshot, &opts, engine.check_settings())?;
-
-    // Public ODB++ export is refused cleanly in v0.3.5.
-    let odb_opts = FabricationOptions {
+    let opts = FabricationOptions {
         outputs: Outputs {
             odb: true,
             ..Outputs::default()
         },
         ..FabricationOptions::default()
     };
-    assert!(fabrication::generate(&snapshot, &odb_opts, engine.check_settings()).is_err());
+    let set = fabrication::generate(&snapshot, &opts, engine.check_settings())?;
 
-    // Must contain `{stem}-vscore.gbr`.
+    // Must contain `{stem}-vscore.gbr` and `{stem}-odb.tgz`.
     assert!(set.files.iter().any(|f| f.name.ends_with("-vscore.gbr")));
+    let odb_file = set
+        .files
+        .iter()
+        .find(|f| f.group == FileGroup::Odb)
+        .ok_or("missing odb archive")?;
 
-    // Inspect internal ODB++ Step-and-Repeat emitter directly.
-    let stem = fabrication::base_name(snapshot.project(), &odb_opts)?;
-    let odb_file =
-        fabrication::odb::archive_file(snapshot.project(), &set.identity, &odb_opts, &stem)?;
+    // Inspect ODB++ Step-and-Repeat natively!
     let archive = odb::parse_tgz(&odb_file.bytes)?;
     assert_eq!(archive.info.version_major, 8);
     assert_eq!(archive.info.version_minor, 1);
@@ -180,16 +178,15 @@ fn panel_2x3_step_and_repeat_odb_and_gerber_readback_parity() -> Fallible<()> {
     assert_eq!((sr.nx, sr.ny), (2, 3));
 
     // Full readback parity across Gerber, Excellon, BOM, PnP, Job, and ODB++!
-    let mut pairs: Vec<(String, Vec<u8>)> = set
+    let pairs: Vec<(String, Vec<u8>)> = set
         .files
         .iter()
         .map(|f| (f.name.clone(), f.bytes.clone()))
         .collect();
-    pairs.push((odb_file.name.clone(), odb_file.bytes.clone()));
     let mismatches = readback::check(
         &readback::Set {
             snapshot: &snapshot,
-            options: &odb_opts,
+            options: &opts,
             identity: &set.identity,
             drawing: None,
         },
@@ -372,14 +369,12 @@ fn odb_bijective_nets_and_unconnected_none_sentinel() -> Fallible<()> {
         },
         ..FabricationOptions::default()
     };
-    // Public export refuses ODB++ in v0.3.5; internal emitter remains covered directly.
-    assert!(fabrication::generate(&snapshot, &opts, engine.check_settings()).is_err());
-    let identity = fabrication::Identity {
-        name: snapshot.project().name.clone(),
-        ..fabrication::Identity::default()
-    };
-    let stem = fabrication::base_name(snapshot.project(), &opts)?;
-    let odb_file = fabrication::odb::archive_file(snapshot.project(), &identity, &opts, &stem)?;
+    let set = fabrication::generate(&snapshot, &opts, engine.check_settings())?;
+    let odb_file = set
+        .files
+        .iter()
+        .find(|f| f.group == FileGroup::Odb)
+        .ok_or("missing odb archive")?;
     let archive = odb::parse_tgz(&odb_file.bytes)?;
     let pcb = archive.steps.get("pcb").ok_or("missing pcb step")?;
     let eda = pcb.eda.as_ref().ok_or("missing eda/data")?;
@@ -452,12 +447,16 @@ fn odb_bijective_nets_and_unconnected_none_sentinel() -> Fallible<()> {
     );
 
     // 5. Full readback passes cleanly on the valid archive.
-    let pairs = vec![(odb_file.name.clone(), odb_file.bytes.clone())];
+    let pairs: Vec<(String, Vec<u8>)> = set
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
     let found = readback::check(
         &readback::Set {
             snapshot: &snapshot,
             options: &opts,
-            identity: &identity,
+            identity: &set.identity,
             drawing: None,
         },
         &pairs,
@@ -489,7 +488,7 @@ fn odb_bijective_nets_and_unconnected_none_sentinel() -> Fallible<()> {
         &readback::Set {
             snapshot: &snapshot,
             options: &opts,
-            identity: &identity,
+            identity: &set.identity,
             drawing: None,
         },
         &bad_pairs,
@@ -498,23 +497,6 @@ fn odb_bijective_nets_and_unconnected_none_sentinel() -> Fallible<()> {
     assert!(
         !bad_found.is_empty(),
         "readback MUST refuse unconnected TOP pad aliased to net_num 1"
-    );
-    Ok(())
-}
-
-#[test]
-fn odb_export_is_refused_in_v035() -> Fallible<()> {
-    let engine = Engine::demo()?;
-    let snapshot = ProductionSnapshot::resolve(engine.project(), None)?;
-    let mut opts = FabricationOptions::default();
-    opts.outputs.odb = true;
-    let err = fabrication::generate(&snapshot, &opts, engine.check_settings())
-        .err()
-        .ok_or("expected ODB++ export refusal")?;
-    let msg = err.to_string();
-    assert!(
-        msg.contains("ODB++") && msg.contains("temporarily disabled"),
-        "unexpected ODB++ error: {msg}"
     );
     Ok(())
 }

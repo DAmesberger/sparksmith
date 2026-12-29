@@ -15,6 +15,216 @@ use serde::{Deserialize, Serialize};
 
 /// Nano-euros in one euro.
 pub const NANO_PER_EURO: i64 = 1_000_000_000;
+/// Nano-euros in one euro-cent (`€0.01`).
+pub const NANO_PER_CENT: i64 = 10_000_000;
+/// Nano-euros in one ten-thousandth of a euro (`€0.0001`).
+const NANO_PER_TEN_THOUSANDTH: u64 = 100_000;
+
+/// Canonical euro formatting for nano-euro (`10^-9` EUR) balances and costs,
+/// shared between Hub and Desktop without floating-point rounding drift:
+/// - `0` -> `"€0.00"`
+/// - `>= €0.01` (`>= 10_000_000` neur): nearest-cent **half-up** rounding
+///   (`19_900_000` -> `"€0.02"`, `1_999_900_000` -> `"€2.00"`, `15_000_000` -> `"€0.02"`).
+/// - `< €0.01` and `>= €0.0001`: up to 4 decimals (minimum 3 decimals, trailing
+///   fourth-place zero trimmed; half-up to `0.0001` EUR, rolling over cleanly
+///   to `"€0.01"` at `>= 9_950_000` neur).
+/// - Non-zero magnitude `< €0.0001`: `"< €0.0001"` (prefixed with `"-"` if negative).
+pub fn format_eur(neur: i64) -> String {
+    let neg = neur < 0;
+    let abs = neur.unsigned_abs();
+    let sign = if neg { "-" } else { "" };
+    if abs == 0 {
+        return "€0.00".to_owned();
+    }
+    if abs < NANO_PER_CENT as u64 {
+        if abs < NANO_PER_TEN_THOUSANDTH {
+            return format!("{sign}< €0.0001");
+        }
+        // Half-up rounding to 0.0001 EUR units (100_000 neur; half = 50_000 neur).
+        let ten_thousandths =
+            abs.saturating_add(NANO_PER_TEN_THOUSANDTH / 2) / NANO_PER_TEN_THOUSANDTH;
+        if ten_thousandths >= 100 {
+            return format!("{sign}€0.01");
+        }
+        let frac = format!("{ten_thousandths:04}");
+        let trimmed = frac.trim_end_matches('0');
+        let shown = if trimmed.len() < 3 {
+            &frac[..3]
+        } else {
+            trimmed
+        };
+        return format!("{sign}€0.{shown}");
+    }
+    // Nearest-cent half-up rounding (10_000_000 neur = €0.01; half = 5_000_000 neur).
+    let cents = abs.saturating_add((NANO_PER_CENT as u64) / 2) / (NANO_PER_CENT as u64);
+    let euros = cents / 100;
+    let rem_cents = cents % 100;
+    format!("{sign}€{euros}.{rem_cents:02}")
+}
+
+/// Golden boundary vectors for [`format_eur`] (shared cross-product spec for F13).
+pub const CREDIT_FORMAT_VECTORS: &[(i64, &str)] = &[
+    (0, "€0.00"),
+    (1, "< €0.0001"),
+    (50_000, "< €0.0001"),
+    (99_999, "< €0.0001"),
+    (100_000, "€0.0001"),
+    (3_000_000, "€0.003"),
+    (3_500_000, "€0.0035"),
+    (8_300_000, "€0.0083"),
+    (9_949_999, "€0.0099"),
+    (9_950_000, "€0.01"),
+    (10_000_000, "€0.01"),
+    (14_999_999, "€0.01"),
+    (15_000_000, "€0.02"),
+    (19_900_000, "€0.02"),
+    (420_000_000, "€0.42"),
+    (1_994_999_999, "€1.99"),
+    (1_995_000_000, "€2.00"),
+    (1_999_900_000, "€2.00"),
+    (5_000_000_000, "€5.00"),
+    (-150_000_000, "-€0.15"),
+    (-1_999_900_000, "-€2.00"),
+];
+
+/// Canonical hardware-engineering AI design phase sent in `X-Sparksmith-Phase`
+/// and shared across Desktop, Hub usage attribution, and the AI relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignPhase {
+    Qa,
+    PartDesign,
+    Schematic,
+    Floorplan,
+    Placement,
+    Routing,
+    Repair,
+    Fabrication,
+    VisualCritique,
+    GeneralEdit,
+}
+
+impl DesignPhase {
+    /// All 10 canonical hardware-engineering phases.
+    pub const ALL: [Self; 10] = [
+        Self::Qa,
+        Self::PartDesign,
+        Self::Schematic,
+        Self::Floorplan,
+        Self::Placement,
+        Self::Routing,
+        Self::Repair,
+        Self::Fabrication,
+        Self::VisualCritique,
+        Self::GeneralEdit,
+    ];
+
+    /// Exhaustive list of all 38 canonical and relay-accepted `X-Sparksmith-Phase`
+    /// header spellings and the canonical [`DesignPhase`] each maps to.
+    pub const ACCEPTED_HEADER_SPELLING_TABLE: &'static [(&'static str, Self)] = &[
+        // Qa (2)
+        ("qa", Self::Qa),
+        ("read_only", Self::Qa),
+        // PartDesign (7)
+        ("part_design", Self::PartDesign),
+        ("part-design", Self::PartDesign),
+        ("datasheet", Self::PartDesign),
+        ("requirements_and_parts", Self::PartDesign),
+        ("requirements-and-parts", Self::PartDesign),
+        ("requirements", Self::PartDesign),
+        ("architecture", Self::PartDesign),
+        // Schematic (2)
+        ("schematic", Self::Schematic),
+        ("schematic_and_erc", Self::Schematic),
+        // Floorplan (7)
+        ("floorplan", Self::Floorplan),
+        ("floorplan_review", Self::Floorplan),
+        ("floorplan-review", Self::Floorplan),
+        ("floorplan_anchor_lock", Self::Floorplan),
+        ("plan", Self::Floorplan),
+        ("characterize", Self::Floorplan),
+        ("revise", Self::Floorplan),
+        // Placement (3)
+        ("placement", Self::Placement),
+        ("place", Self::Placement),
+        ("placement_picker", Self::Placement),
+        // Routing (3)
+        ("routing", Self::Routing),
+        ("route", Self::Routing),
+        ("autoroute_repair", Self::Routing),
+        // Repair (4)
+        ("repair", Self::Repair),
+        ("debug", Self::Repair),
+        ("drc", Self::Repair),
+        ("erc", Self::Repair),
+        // Fabrication (4)
+        ("fabrication", Self::Fabrication),
+        ("fab", Self::Fabrication),
+        ("dfm", Self::Fabrication),
+        ("export", Self::Fabrication),
+        // VisualCritique (4)
+        ("visual_critique", Self::VisualCritique),
+        ("visual-critique", Self::VisualCritique),
+        ("visual_critique_fab", Self::VisualCritique),
+        ("visual", Self::VisualCritique),
+        // GeneralEdit (2)
+        ("general_edit", Self::GeneralEdit),
+        ("edit", Self::GeneralEdit),
+    ];
+
+    /// Canonical snake_case `X-Sparksmith-Phase` wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qa => "qa",
+            Self::PartDesign => "part_design",
+            Self::Schematic => "schematic",
+            Self::Floorplan => "floorplan",
+            Self::Placement => "placement",
+            Self::Routing => "routing",
+            Self::Repair => "repair",
+            Self::Fabrication => "fabrication",
+            Self::VisualCritique => "visual_critique",
+            Self::GeneralEdit => "general_edit",
+        }
+    }
+
+    /// Alias of [`Self::as_str`] for header-oriented call sites.
+    pub const fn as_header(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Parse any canonical `X-Sparksmith-Phase` value or relay-accepted alias
+    /// (case-insensitive, surrounding ASCII whitespace trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qa" | "read_only" => Some(Self::Qa),
+            "part_design"
+            | "part-design"
+            | "datasheet"
+            | "requirements_and_parts"
+            | "requirements-and-parts"
+            | "requirements"
+            | "architecture" => Some(Self::PartDesign),
+            "schematic" | "schematic_and_erc" => Some(Self::Schematic),
+            "floorplan"
+            | "floorplan_review"
+            | "floorplan-review"
+            | "floorplan_anchor_lock"
+            | "plan"
+            | "characterize"
+            | "revise" => Some(Self::Floorplan),
+            "placement" | "place" | "placement_picker" => Some(Self::Placement),
+            "routing" | "route" | "autoroute_repair" => Some(Self::Routing),
+            "repair" | "debug" | "drc" | "erc" => Some(Self::Repair),
+            "fabrication" | "fab" | "dfm" | "export" => Some(Self::Fabrication),
+            "visual_critique" | "visual-critique" | "visual_critique_fab" | "visual" => {
+                Some(Self::VisualCritique)
+            }
+            "general_edit" | "edit" => Some(Self::GeneralEdit),
+            _ => None,
+        }
+    }
+}
 
 /// `GET /v1/account/ai`: the account's AI credit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,7 +617,48 @@ where
 
 #[cfg(test)]
 mod privacy_label_tests {
-    use super::{AiPrivacyMode, UpdateAccountAiPreferences};
+    use super::{
+        AiPrivacyMode, CREDIT_FORMAT_VECTORS, DesignPhase, UpdateAccountAiPreferences, format_eur,
+    };
+
+    #[test]
+    fn format_eur_matches_all_golden_boundary_vectors() {
+        for &(neur, expected) in CREDIT_FORMAT_VECTORS {
+            assert_eq!(format_eur(neur), expected, "format_eur({neur}) mismatch");
+        }
+        // Extreme negative integer must never panic.
+        assert!(format_eur(i64::MIN).starts_with("-€"));
+    }
+
+    #[test]
+    fn design_phase_canonical_and_all_38_relay_spellings_match() {
+        assert_eq!(DesignPhase::ALL.len(), 10);
+        assert_eq!(DesignPhase::ACCEPTED_HEADER_SPELLING_TABLE.len(), 38);
+        for phase in DesignPhase::ALL {
+            assert_eq!(DesignPhase::parse(phase.as_str()), Some(phase));
+            assert!(
+                DesignPhase::ACCEPTED_HEADER_SPELLING_TABLE
+                    .iter()
+                    .any(|&(spelling, mapped)| spelling == phase.as_str() && mapped == phase),
+                "canonical spelling {} missing from table",
+                phase.as_str()
+            );
+        }
+        for &(spelling, expected) in DesignPhase::ACCEPTED_HEADER_SPELLING_TABLE {
+            assert_eq!(
+                DesignPhase::parse(spelling),
+                Some(expected),
+                "spelling {spelling:?}"
+            );
+            assert_eq!(
+                DesignPhase::parse(&format!("  {}  ", spelling.to_ascii_uppercase())),
+                Some(expected),
+                "trimmed/uppercased {spelling:?}"
+            );
+        }
+        assert_eq!(DesignPhase::parse("unknown_phase"), None);
+        assert_eq!(DesignPhase::parse(""), None);
+    }
 
     #[test]
     fn privacy_mode_display_labels_are_canonical_and_wire_strings_unchanged()

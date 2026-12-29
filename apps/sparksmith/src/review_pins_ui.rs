@@ -12,9 +12,9 @@ use egui::{
     pos2, vec2,
 };
 use sparksmith_assist::hub_review::{
-    CreateNoteRequest, DocAsset, NoteSeverity, NoteStatus, NoteView, ProjectNote, ProjectReview,
-    ResearchDoc, ResearchDocSummary, ReviewDecision, ReviewDiscipline, WorkspaceRole,
-    WorkspaceSummary,
+    CreateNoteRequest, DocAsset, DocWriteCondition, NoteSeverity, NoteStatus, NoteView,
+    ProjectNote, ProjectReview, ResearchDoc, ResearchDocSummary, ReviewDecision, ReviewDiscipline,
+    WorkspaceRole, WorkspaceSummary,
 };
 use sparksmith_core::ContentHash;
 use sparksmith_hub_contract::ids::BoardSlug;
@@ -301,9 +301,11 @@ pub enum ReviewAction {
         slug: String,
         title: String,
         body_md: String,
+        condition: DocWriteCondition,
     },
     DeleteDoc {
         slug: String,
+        expected_updated_at: u64,
     },
     UploadDocAsset {
         slug: String,
@@ -313,6 +315,52 @@ pub enum ReviewAction {
         asset_id: u64,
         filename: String,
     },
+}
+
+/// Classification of a `409` optimistic-concurrency conflict while saving,
+/// creating, or deleting a shared research document (F1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocConflictKind {
+    /// Another collaborator updated the document since it was loaded (`409 doc.conflict`).
+    StaleVersion,
+    /// A `create_only` save targeted a slug that already exists (`409 doc.slug_exists`).
+    SlugExists,
+}
+
+/// Recovery state shown inline in the research document editor when Hub rejects
+/// a write or delete with `409 Conflict`, keeping the user's draft intact (F1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocConflictState {
+    pub kind: DocConflictKind,
+    pub slug: String,
+    pub message: String,
+    /// Editable alternative slug used when saving the open draft as a new copy.
+    pub copy_slug: String,
+}
+
+impl DocConflictState {
+    pub fn new(kind: DocConflictKind, slug: String, message: String) -> Self {
+        let copy_slug = suggest_copy_slug(&slug);
+        Self {
+            kind,
+            slug,
+            message,
+            copy_slug,
+        }
+    }
+}
+
+fn suggest_copy_slug(slug: &str) -> String {
+    let base = slug.trim().trim_end_matches('-');
+    let suffix = "-copy";
+    let max_base = 64usize.saturating_sub(suffix.len());
+    let truncated: String = base.chars().take(max_base).collect();
+    let clean = truncated.trim_end_matches('-');
+    if clean.is_empty() {
+        "doc-copy".to_owned()
+    } else {
+        format!("{clean}{suffix}")
+    }
 }
 
 /// UI state for the Phase B Board Review Workspace panel (spatial notes,
@@ -347,6 +395,7 @@ pub struct ReviewWorkspaceState {
     pub doc_slug_draft: String,
     pub doc_title_draft: String,
     pub doc_body_draft: String,
+    pub doc_conflict: Option<DocConflictState>,
     pub busy: bool,
     pub status_message: Option<String>,
     pub error_message: Option<String>,
@@ -390,13 +439,22 @@ impl ReviewWorkspaceState {
         }
     }
 
-    /// Load an opened research doc into the edit buffers.
+    /// Load an opened or committed research doc into the edit buffers and close
+    /// the edit form cleanly once the server confirms the write.
     pub fn set_active_doc(&mut self, doc: ResearchDoc) {
         self.doc_slug_draft = doc.slug.clone();
         self.doc_title_draft = doc.title.clone();
         self.doc_body_draft = doc.body_md.clone();
         self.active_doc = Some(doc);
         self.editing_doc = false;
+        self.doc_conflict = None;
+    }
+
+    /// Surface a `409` research-doc conflict while preserving the user's open
+    /// draft (`editing_doc`, `doc_slug_draft`, `doc_title_draft`, `doc_body_draft`).
+    pub fn set_doc_conflict(&mut self, kind: DocConflictKind, slug: String, message: String) {
+        self.error_message = Some(message.clone());
+        self.doc_conflict = Some(DocConflictState::new(kind, slug, message));
     }
 }
 
@@ -959,6 +1017,37 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                 });
 
                 if state.editing_doc && role.can_edit() {
+                    if let Some(conflict) = state.doc_conflict.as_mut() {
+                        kit::refusal_wrapped(ui, &conflict.message);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut conflict.copy_slug)
+                                    .hint_text("New slug for copy (e.g. power-tree-copy)")
+                                    .desired_width(180.0),
+                            );
+                            let copy_slug = conflict.copy_slug.trim().to_owned();
+                            let can_copy = !state.busy
+                                && !copy_slug.is_empty()
+                                && !state.doc_title_draft.trim().is_empty();
+                            if ui_kit::button(ui, "Save as copy", Button::Enabled(can_copy))
+                                .clicked()
+                            {
+                                actions.push(ReviewAction::SaveDoc {
+                                    slug: copy_slug,
+                                    title: state.doc_title_draft.trim().to_owned(),
+                                    body_md: state.doc_body_draft.clone(),
+                                    condition: DocWriteCondition::CreateOnly,
+                                });
+                            }
+                            if ui_kit::button(ui, "Reload latest", Button::Enabled(!state.busy))
+                                .clicked()
+                            {
+                                actions.push(ReviewAction::OpenDoc {
+                                    slug: active.slug.clone(),
+                                });
+                            }
+                        });
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut state.doc_title_draft)
                             .hint_text("Document title"),
@@ -971,24 +1060,42 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                     kit::actions(ui, |ui| {
                         let can_save = !state.busy && !state.doc_title_draft.trim().is_empty();
                         if ui_kit::button(ui, "Save doc", Button::Enabled(can_save)).clicked() {
+                            // Keep the edit form open until Hub confirms the version-guarded
+                            // write; on 409 conflict the user's draft remains intact (F1).
                             actions.push(ReviewAction::SaveDoc {
                                 slug: active.slug.clone(),
                                 title: state.doc_title_draft.trim().to_owned(),
                                 body_md: state.doc_body_draft.clone(),
+                                condition: DocWriteCondition::ExpectedUpdatedAt(active.updated_at),
                             });
-                            state.editing_doc = false;
                         }
-                        if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                        if ui_kit::button(ui, "Cancel", Button::Enabled(!state.busy)).clicked() {
                             state.editing_doc = false;
+                            state.doc_conflict = None;
                         }
                     });
                 } else {
+                    if let Some(conflict) = state.doc_conflict.as_ref()
+                        && conflict.slug == active.slug
+                    {
+                        kit::refusal_wrapped(ui, &conflict.message);
+                        kit::actions(ui, |ui| {
+                            if ui_kit::button(ui, "Reload latest", Button::Enabled(!state.busy))
+                                .clicked()
+                            {
+                                actions.push(ReviewAction::OpenDoc {
+                                    slug: active.slug.clone(),
+                                });
+                            }
+                        });
+                    }
                     render_markdown_preview(ui, &active.body_md);
                     if role.can_edit() {
                         kit::actions(ui, |ui| {
                             if ui_kit::button(ui, "Edit doc", Button::Normal).clicked() {
                                 state.doc_title_draft = active.title.clone();
                                 state.doc_body_draft = active.body_md.clone();
+                                state.doc_conflict = None;
                                 state.editing_doc = true;
                             }
                             if ui_kit::button(ui, "Attach file…", Button::Enabled(!state.busy))
@@ -1003,6 +1110,7 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                             {
                                 actions.push(ReviewAction::DeleteDoc {
                                     slug: active.slug.clone(),
+                                    expected_updated_at: active.updated_at,
                                 });
                             }
                         });
@@ -1020,6 +1128,39 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                 }
             } else if role.can_edit() {
                 ui.add_space(6.0);
+                if let Some(conflict) = state.doc_conflict.as_mut() {
+                    kit::refusal_wrapped(ui, &conflict.message);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut conflict.copy_slug)
+                                .hint_text("New slug (e.g. power-tree-copy)")
+                                .desired_width(180.0),
+                        );
+                        let copy_slug = conflict.copy_slug.trim().to_owned();
+                        let can_copy = !state.busy
+                            && !copy_slug.is_empty()
+                            && !state.doc_title_draft.trim().is_empty();
+                        if ui_kit::button(ui, "Save under new slug", Button::Enabled(can_copy))
+                            .clicked()
+                        {
+                            state.doc_slug_draft = copy_slug.clone();
+                            actions.push(ReviewAction::SaveDoc {
+                                slug: copy_slug,
+                                title: state.doc_title_draft.trim().to_owned(),
+                                body_md: state.doc_body_draft.clone(),
+                                condition: DocWriteCondition::CreateOnly,
+                            });
+                        }
+                        if conflict.kind == DocConflictKind::SlugExists
+                            && ui_kit::button(ui, "Open existing", Button::Enabled(!state.busy))
+                                .clicked()
+                        {
+                            actions.push(ReviewAction::OpenDoc {
+                                slug: conflict.slug.clone(),
+                            });
+                        }
+                    });
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut state.doc_slug_draft)
                         .hint_text("New doc slug (e.g. power-tree)"),
@@ -1042,6 +1183,7 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                             slug: state.doc_slug_draft.trim().to_owned(),
                             title: state.doc_title_draft.trim().to_owned(),
                             body_md: state.doc_body_draft.clone(),
+                            condition: DocWriteCondition::CreateOnly,
                         });
                     }
                 });
@@ -1557,6 +1699,195 @@ mod tests {
         }
         theme::set_dark(false);
         clear_canvas_pins();
+        Ok(())
+    }
+
+    #[test]
+    fn f1_doc_save_create_delete_emit_guarded_conditions_and_preserve_draft_on_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
+        };
+        let editor_summary = WorkspaceSummary {
+            project,
+            visibility: SyncVisibility::Private,
+            licence: None,
+            role: WorkspaceRole::Editor,
+            board: None,
+            latest: None,
+            revisions: 1,
+            open_notes: 0,
+            total_notes: 0,
+            docs: 1,
+            latest_reviews: WorkspaceReviewCounts::default(),
+            project_reviews: None,
+        };
+        let doc = ResearchDoc {
+            id: 1,
+            slug: "power-tree".into(),
+            title: "Power Tree".into(),
+            body_md: "# Original\n".into(),
+            author_email: "ada@acme.example".into(),
+            created_at: 100,
+            updated_at: 1_765_200_500,
+            assets: Vec::new(),
+        };
+
+        // Helper to click a named button inside `research_docs_drawer_ui`.
+        let click_button = |state: &mut ReviewWorkspaceState, label: &str| -> Vec<ReviewAction> {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut rect_found = None;
+            let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                let _ = research_docs_drawer_ui(ui, state);
+            });
+            // Locate button rect by inspecting rendered accesskit output.
+            let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                let _ = research_docs_drawer_ui(ui, state);
+            });
+            if let Some(update) = out.platform_output.accesskit_update {
+                for (_, node) in update.nodes {
+                    if node.role() == egui::Role::Button
+                        && node.label() == Some(label)
+                        && let Some(bounds) = node.bounds()
+                    {
+                        rect_found = Some(pos2(
+                            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+                        ));
+                    }
+                }
+            }
+            let Some(pt) = rect_found else {
+                return Vec::new();
+            };
+            let mut actions = Vec::new();
+            let down = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = crate::test_frame::run(&ctx, down, |ui| {
+                actions.extend(research_docs_drawer_ui(ui, state));
+            });
+            let up = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = crate::test_frame::run(&ctx, up, |ui| {
+                actions.extend(research_docs_drawer_ui(ui, state));
+            });
+            actions
+        };
+
+        // 1. Create doc emits DocWriteCondition::CreateOnly and keeps draft intact.
+        let mut create_state = ReviewWorkspaceState {
+            signed_in: true,
+            summary: Some(editor_summary.clone()),
+            docs_drawer_open: true,
+            doc_slug_draft: "thermal-notes".into(),
+            doc_title_draft: "Thermal Budget".into(),
+            doc_body_draft: "Max 85C".into(),
+            ..Default::default()
+        };
+        let create_actions = click_button(&mut create_state, "Create doc");
+        assert_eq!(
+            create_actions,
+            vec![ReviewAction::SaveDoc {
+                slug: "thermal-notes".into(),
+                title: "Thermal Budget".into(),
+                body_md: "Max 85C".into(),
+                condition: DocWriteCondition::CreateOnly,
+            }]
+        );
+        assert_eq!(create_state.doc_slug_draft, "thermal-notes");
+        assert_eq!(create_state.doc_body_draft, "Max 85C");
+
+        // 2. Edit + Save doc emits ExpectedUpdatedAt(updated_at) and KEEPS editing_doc OPEN until server replies!
+        let mut edit_state = ReviewWorkspaceState {
+            signed_in: true,
+            summary: Some(editor_summary.clone()),
+            docs_drawer_open: true,
+            active_doc: Some(doc.clone()),
+            editing_doc: true,
+            doc_title_draft: "Power Tree Rev 2".into(),
+            doc_body_draft: "My unsaved draft edit".into(),
+            ..Default::default()
+        };
+        let save_actions = click_button(&mut edit_state, "Save doc");
+        assert_eq!(
+            save_actions,
+            vec![ReviewAction::SaveDoc {
+                slug: "power-tree".into(),
+                title: "Power Tree Rev 2".into(),
+                body_md: "My unsaved draft edit".into(),
+                condition: DocWriteCondition::ExpectedUpdatedAt(1_765_200_500),
+            }]
+        );
+        assert!(
+            edit_state.editing_doc,
+            "Save doc must NOT close edit form before Hub confirms the write"
+        );
+
+        // 3. Conflict keeps edit form & draft open and offers Save as copy + Reload latest.
+        edit_state.set_doc_conflict(
+            DocConflictKind::StaleVersion,
+            "power-tree".into(),
+            "Document changed concurrently.".into(),
+        );
+        assert!(edit_state.editing_doc);
+        assert_eq!(edit_state.doc_body_draft, "My unsaved draft edit");
+        assert_eq!(
+            edit_state
+                .doc_conflict
+                .as_ref()
+                .map(|c| c.copy_slug.as_str()),
+            Some("power-tree-copy")
+        );
+        let copy_actions = click_button(&mut edit_state, "Save as copy");
+        assert_eq!(
+            copy_actions,
+            vec![ReviewAction::SaveDoc {
+                slug: "power-tree-copy".into(),
+                title: "Power Tree Rev 2".into(),
+                body_md: "My unsaved draft edit".into(),
+                condition: DocWriteCondition::CreateOnly,
+            }]
+        );
+
+        // 4. Delete doc emits expected_updated_at.
+        let mut del_state = ReviewWorkspaceState {
+            signed_in: true,
+            summary: Some(editor_summary),
+            docs_drawer_open: true,
+            active_doc: Some(doc),
+            editing_doc: false,
+            ..Default::default()
+        };
+        let del_actions = click_button(&mut del_state, "Delete doc");
+        assert_eq!(
+            del_actions,
+            vec![ReviewAction::DeleteDoc {
+                slug: "power-tree".into(),
+                expected_updated_at: 1_765_200_500,
+            }]
+        );
         Ok(())
     }
 }

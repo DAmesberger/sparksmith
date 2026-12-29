@@ -522,7 +522,7 @@ fn a_local_server_asks_for_its_address_and_no_key() -> Fallible {
         ..AssistSettings::default()
     };
     assert!(state.commit(saved.clone()));
-    let read = Quick::read(state, &saved, &shipped, test_keyring::MEMORY, false);
+    let read = Quick::read(state, &saved, &shipped, test_keyring::MEMORY, false, None);
     assert_eq!(read.choice, Choice::Model(index));
     // Ready without a key: the server is on this computer.
     assert_eq!(readiness(&saved, test_keyring::MEMORY), Ok(()));
@@ -1339,8 +1339,7 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
         ax.texts
     );
 
-    // Unlocked account enables all three modes, hides the lock hint, and shows
-    // the active mode's credit-usage description.
+    // Empty allowed_modes fails closed (F12): no mode is unrestricted.
     ax.app
         .settings_window
         .ai
@@ -1350,7 +1349,32 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
             allowed_modes: Vec::new(),
         }));
     ax.settle();
+    assert!(
+        ax.find(Role::Button, "EU Sovereign")?.disabled,
+        "empty allowed_modes must fail closed for EU Sovereign"
+    );
+    assert!(
+        ax.find(Role::Button, "EU Hybrid")?.disabled,
+        "empty allowed_modes must fail closed for EU Hybrid"
+    );
+    assert!(
+        ax.find(Role::Button, "Frontier")?.disabled,
+        "empty allowed_modes must fail closed for Frontier"
+    );
+
+    // Unlocked account with explicit allowed_modes enables all three modes,
+    // hides the lock hint, and shows the active mode's credit-usage description.
+    ax.app
+        .settings_window
+        .ai
+        .set_ai_preferences(Some(AccountAiPreferences {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: AccountAiPreferences::all_modes(),
+        }));
+    ax.settle();
     assert!(!ax.find(Role::Button, "EU Sovereign")?.disabled);
+    assert!(!ax.find(Role::Button, "EU Hybrid")?.disabled);
     assert!(!ax.find(Role::Button, "Frontier")?.disabled);
     assert!(!ax.texts.iter().any(|t| t == AI_MODE_PLAN_LOCKED));
     assert!(
@@ -1381,7 +1405,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
         true,
     );
     ax.settle();
-    assert!(ax.texts.iter().any(|t| t == "AI mode"), "{:?}", ax.texts);
+    scroll_to_text(&mut ax, "AI mode")?;
     for mode in ["EU Sovereign", "EU Hybrid", "Frontier"] {
         assert!(scroll_to(&mut ax, Role::Button, mode)?.disabled, "{mode}");
     }
@@ -1411,7 +1435,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
         .set_ai_preferences(Some(AccountAiPreferences {
             ai_mode: AiPrivacyMode::EuSovereign,
             plan_locked_sovereign: true,
-            allowed_modes: Vec::new(),
+            allowed_modes: vec!["eu-sovereign".into()],
         }));
     ax.settle();
     assert!(!scroll_to(&mut ax, Role::Button, "EU Sovereign")?.disabled);
@@ -1514,7 +1538,7 @@ fn sparksmith_account_leads_with_balance_and_hides_model_and_api_key() -> Fallib
         .set_ai_preferences(Some(AccountAiPreferences {
             ai_mode: AiPrivacyMode::EuHybrid,
             plan_locked_sovereign: false,
-            allowed_modes: Vec::new(),
+            allowed_modes: AccountAiPreferences::all_modes(),
         }));
     ax.app
         .settings_window
@@ -1634,5 +1658,152 @@ fn category_rail_and_live_search_jump_between_pages() -> Fallible {
     ax.settle();
     assert_eq!(ax.app.settings_window.page(), SettingsPage::Updates);
     assert!(ax.has(Role::Button, "Check now"));
+    Ok(())
+}
+
+/// F4: Numeric diagnostics (`metrics_only`) and conversation traces
+/// (`full_trace`) are separate opt-in controls, both default OFF, clearly name
+/// what eligible traces can store (request messages, assistant text, tool
+/// call/result payloads including project details), and honor NDA / Sovereign locks.
+#[test]
+fn f4_telemetry_consent_controls_are_separate_default_off_and_disclose_stored_content() -> Fallible
+{
+    let mut ax = settings_at(LARGE)?;
+    let config = ax.dir.path().join("config");
+
+    // Defaults: both off.
+    let initial = read_telemetry_consent(Some(&config), false);
+    assert!(!initial.metrics_only);
+    assert!(!initial.full_trace);
+
+    unfold(&mut ax, "Privacy & AI Diagnostics")?;
+    let metrics_toggle = scroll_to(
+        &mut ax,
+        Role::Switch,
+        "Share numeric diagnostics (metrics only)",
+    )?;
+    assert_eq!(metrics_toggle.toggled, Some(false));
+    let trace_toggle = scroll_to(
+        &mut ax,
+        Role::Switch,
+        "Share conversation traces to improve Sparksmith AI (30-day max retention)",
+    )?;
+    assert_eq!(trace_toggle.toggled, Some(false));
+
+    // Must explicitly disclose request messages, assistant text, and tool payloads including project details.
+    assert!(
+        ax.texts.iter().any(|t| t.contains("request messages")
+            && t.contains("assistant text")
+            && t.contains("tool call/result payloads")
+            && t.contains("project details")),
+        "trace opt-in must clearly disclose stored content: {:?}",
+        ax.texts
+    );
+
+    // Turning ON metrics_only MUST NOT enable full_trace / extended_telemetry.
+    let metrics_toggle = scroll_to(
+        &mut ax,
+        Role::Switch,
+        "Share numeric diagnostics (metrics only)",
+    )?;
+    ax.click_at(metrics_toggle.center());
+    ax.settle();
+    let after_metrics = read_telemetry_consent(Some(&config), false);
+    assert!(after_metrics.metrics_only);
+    assert!(!after_metrics.full_trace);
+    let stored_after_metrics = stored::read(&stored::user_file(&config))?;
+    assert!(
+        !stored_after_metrics.extended_telemetry,
+        "enabling numeric diagnostics must not enable full conversation traces"
+    );
+
+    // Turning ON full_trace enables extended_telemetry independently; turning OFF metrics_only keeps full_trace ON.
+    let trace_toggle = scroll_to(
+        &mut ax,
+        Role::Switch,
+        "Share conversation traces to improve Sparksmith AI (30-day max retention)",
+    )?;
+    ax.click_at(trace_toggle.center());
+    ax.settle();
+    let metrics_toggle = scroll_to(
+        &mut ax,
+        Role::Switch,
+        "Share numeric diagnostics (metrics only)",
+    )?;
+    ax.click_at(metrics_toggle.center());
+    ax.settle();
+    let after_trace_only = read_telemetry_consent(Some(&config), false);
+    assert!(!after_trace_only.metrics_only);
+    assert!(after_trace_only.full_trace);
+    let stored_after_trace = stored::read(&stored::user_file(&config))?;
+    assert!(stored_after_trace.extended_telemetry);
+
+    // Project NDA / EU Sovereign lock suppresses BOTH regardless of user consent.
+    let both_on = TelemetryConsent {
+        metrics_only: true,
+        full_trace: true,
+    };
+    assert_eq!(
+        effective_telemetry_consent(both_on, true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+    assert_eq!(effective_telemetry_consent(both_on, false), both_on);
+    Ok(())
+}
+
+/// F20: Opening Settings › AI via Home "Set up AI…" presents Sparksmith account
+/// sign-in and Own API key side by side without stealing focus into the API key
+/// box, and remembers explicit provider choices across close/reopen.
+#[test]
+fn f20_home_ai_setup_shows_side_by_side_paths_and_remembers_provider_choice() -> Fallible {
+    let mut ax = app_at(LARGE)?;
+    ax.app.settings_window.ai.focus_setup_choice();
+    ax.app.settings_window.toggle();
+    ax.settle();
+
+    assert!(ax.app.settings_window.is_open());
+    assert!(
+        ax.has(Role::Button, "Sign in with Sparksmith"),
+        "expected Sign in with Sparksmith option:\n{}",
+        ax.dump()
+    );
+    assert!(
+        ax.has(Role::Button, "Own API key"),
+        "expected Own API key option:\n{}",
+        ax.dump()
+    );
+    assert!(
+        !key_focused(&ax),
+        "Home Set up AI… must present both paths side by side without auto-focusing the API key field"
+    );
+
+    // Explicitly choosing Sparksmith account is remembered across Settings close & reopen.
+    let shipped = Shipped::locate()?;
+    let sparksmith_idx = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.provider == Wire::SparksmithAccount)
+        .ok_or("Sparksmith account preset")?;
+    ax.click(Role::Button, "Sign in with Sparksmith")?;
+    ax.settle();
+    assert_eq!(
+        ax.app.settings_window.ai.preferred_choice,
+        Some(Choice::Model(sparksmith_idx))
+    );
+
+    // Close and reopen Settings › AI: the explicit Sparksmith account choice stays selected.
+    ax.app.settings_window.toggle();
+    ax.settle();
+    ax.app
+        .settings_window
+        .open_section(crate::app::settings_window::SettingsSection::Ai);
+    ax.settle();
+    assert_eq!(
+        page(&mut ax)?.quick.as_ref().map(|q| q.choice),
+        Some(Choice::Model(sparksmith_idx))
+    );
     Ok(())
 }

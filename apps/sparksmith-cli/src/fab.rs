@@ -766,23 +766,27 @@ mod tests {
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
         let dir = tempfile::tempdir()?;
-        let out = dir.path().join("fab-odb-1");
+        let out1 = dir.path().join("fab-odb-1");
+        let out2 = dir.path().join("fab-odb-2");
         let arg = |p: &std::path::Path| p.display().to_string();
-        let err = run(&[
-            arg(&example),
-            arg(&out),
-            "--odb".into(),
-            "--date".into(),
-            "none".into(),
-        ])
-        .err()
-        .ok_or("fab --odb must be refused while ODB++ export is disabled in v0.3.5")?;
-        assert!(
-            err.to_string()
-                .contains("ODB++ export is temporarily disabled"),
-            "unexpected error for fab --odb: {err}"
+        for out in [&out1, &out2] {
+            run(&[
+                arg(&example),
+                arg(out),
+                "--odb".into(),
+                "--date".into(),
+                "none".into(),
+            ])?;
+        }
+        let a = std::fs::read(out1.join("esp32-s31-devboard-odb.tgz"))?;
+        let b = std::fs::read(out2.join("esp32-s31-devboard-odb.tgz"))?;
+        assert!(!a.is_empty());
+        assert_eq!(
+            sparksmith_io::odb_archive::sha256_hex(&a),
+            sparksmith_io::odb_archive::sha256_hex(&b),
+            "two consecutive fab --odb runs must have identical SHA-256"
         );
-        assert!(!out.join("esp32-s31-devboard-odb.tgz").exists());
+        assert_eq!(a, b);
         Ok(())
     }
 
@@ -972,28 +976,10 @@ mod tests {
                 sparksmith_core::rules::fixtures::prototype()?,
             )?);
 
-        // 0. AISLER order package cleanly refuses while ODB++ export is disabled (CF-01/CF-02).
-        let aisler_err = super::prepare_order_package(
-            session.engine().project(),
-            super::FabProviderId::Aisler,
-            &profiles,
-            None,
-            "showcase",
-        )
-        .err()
-        .ok_or("AISLER order package must be refused while ODB++ export is disabled")?;
-        assert!(
-            aisler_err
-                .message
-                .contains("ODB++ export is temporarily disabled"),
-            "unexpected AISLER error: {}",
-            aisler_err.message
-        );
-
-        // 1. Compatible board builds a verified ZIP (PCBWay Gerber+Drill) and formats a complete JSON receipt.
+        // 1. Compatible board builds a verified ZIP (AISLER ODB++ + Gerber+Drill) and formats a complete JSON receipt.
         let (gate_ok, pkg) = super::prepare_order_package(
             session.engine().project(),
-            super::FabProviderId::PcbWay,
+            super::FabProviderId::Aisler,
             &profiles,
             None,
             "showcase",
@@ -1002,19 +988,21 @@ mod tests {
         assert!(gate_ok.is_orderable());
         assert!(pkg.zip_bytes.starts_with(b"PK\x03\x04"));
         assert!(!pkg.file_names.is_empty());
+        assert!(pkg.file_names.contains(&"odb.zip".to_owned()));
 
         let fake_receipt = super::FabOrderReceipt {
-            provider: super::FabProviderId::PcbWay,
-            checkout_url: "https://pcbway.com/p/ABCDEF12".into(),
-            aisler_project_id: None,
+            provider: super::FabProviderId::Aisler,
+            checkout_url: "https://aisler.net/p/ABCDEF12".into(),
+            aisler_project_id: Some("ABCDEF12".into()),
             sha256: pkg.sha256.clone(),
         };
         let receipt_json = super::format_order_receipt_json(&fake_receipt, &pkg, &gate_ok);
-        assert_eq!(receipt_json["provider"], "pcbway");
+        assert_eq!(receipt_json["provider"], "aisler");
         assert_eq!(
             receipt_json["checkout_url"],
-            "https://pcbway.com/p/ABCDEF12"
+            "https://aisler.net/p/ABCDEF12"
         );
+        assert_eq!(receipt_json["aisler_project_id"], "ABCDEF12");
         assert_eq!(receipt_json["sha256"], pkg.sha256);
         assert_eq!(receipt_json["bytes"], pkg.zip_bytes.len());
         assert!(

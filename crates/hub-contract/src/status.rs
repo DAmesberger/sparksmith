@@ -175,6 +175,15 @@ pub mod codes {
     /// in the project; callers must specify the target `BoardSlug` (contract 1.15).
     pub const BOARD_AMBIGUOUS: &str = "project.board_ambiguous";
 
+    // Guarded research document writes and deletes (F1).
+
+    /// 409: `create_only: true` was requested on a research document slug that
+    /// already exists.
+    pub const DOC_SLUG_EXISTS: &str = "doc.slug_exists";
+    /// 409: `expected_updated_at` did not match the stored research document's
+    /// current `updated_at` version (concurrent edit or delete conflict).
+    pub const DOC_CONFLICT: &str = "doc.conflict";
+
     // Unified in-app feedback issue reporting (contract 1.11).
 
     /// 429: anonymous or signed-in feedback submission rate limit reached.

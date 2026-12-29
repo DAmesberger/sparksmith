@@ -28,6 +28,7 @@
 //! | [`feedback`] | unified in-app feedback & bug reporting (`POST /v1/feedback/issues`, contract 1.11) |
 //! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
+//! | [`links`] | canonical `sparksmith://` project and 2D/3D review-pin deep links |
 //! | [`sign`] | Ed25519 keys and signature verification |
 //! | [`status`] | statuses, error bodies and their codes |
 //! | [`limits`] | every bound, as data |
@@ -48,6 +49,7 @@ pub mod issues;
 pub mod legal;
 pub mod library;
 pub mod limits;
+pub mod links;
 pub mod org;
 pub mod org_files;
 pub mod project;

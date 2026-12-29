@@ -22,8 +22,6 @@ pub const SPARKSMITH_AI_URL_ENV: &str = "SPARKSMITH_AI_URL";
 pub const SPARKSMITH_AI_CONTEXT: u64 = 131_072;
 /// Maximum response body read from `GET /v1/account/ai`.
 const MAX_ACCOUNT_AI_BYTES: u64 = 1024 * 1024;
-/// One euro-cent in nano-euros.
-const NANO_PER_CENT: i64 = 10_000_000;
 
 /// Effective relay base URL: honors `SPARKSMITH_AI_URL` when set to a non-empty
 /// string, else the configured URL (falling back to [`SPARKSMITH_AI_BASE_URL`]).
@@ -76,39 +74,17 @@ pub fn is_alpha3_enabled(ai: &AccountAi) -> bool {
     ai.allowed && ai.balance_neur > 0
 }
 
-/// Formats integer nano-euros (`10^-9` EUR) as human-readable euros without
-/// floating-point rounding drift:
+/// Formats integer nano-euros (`10^-9` EUR) as human-readable euros using the
+/// canonical rounding and formatting rules shared with Hub in
+/// [`sparksmith_hub_contract::ai::format_eur`]:
 /// - `5_000_000_000` -> `"€5.00"`
-/// - `420_000_000`   -> `"€0.42"`
+/// - `1_999_900_000` -> `"€2.00"` (nearest-cent half-up rounding)
+/// - `19_900_000`    -> `"€0.02"`
+/// - `8_300_000`     -> `"€0.0083"` (sub-cent keeps up to 4 decimals)
 /// - `0`             -> `"€0.00"`
-/// - `3_500_000`     -> `"€0.0035"` (sub-cent spend keeps up to 4 decimals)
 /// - `50_000`        -> `"< €0.0001"`
 pub fn format_eur(neur: i64) -> String {
-    let neg = neur < 0;
-    let abs = neur.unsigned_abs();
-    let sign = if neg { "-" } else { "" };
-    if abs == 0 {
-        return "€0.00".to_owned();
-    }
-    if abs < NANO_PER_CENT as u64 {
-        // Sub-cent: display in 0.0001 EUR units (100_000 neur) rounded up.
-        let ten_thousandths = abs.div_ceil(100_000);
-        if abs < 100_000 {
-            return format!("{sign}< €0.0001");
-        }
-        let frac = format!("{ten_thousandths:04}");
-        let trimmed = frac.trim_end_matches('0');
-        let shown = if trimmed.len() < 3 {
-            &frac[..3]
-        } else {
-            trimmed
-        };
-        return format!("{sign}€0.{shown}");
-    }
-    let cents = abs / (NANO_PER_CENT as u64);
-    let euros = cents / 100;
-    let rem_cents = cents % 100;
-    format!("{sign}€{euros}.{rem_cents:02}")
+    sparksmith_hub_contract::ai::format_eur(neur)
 }
 
 /// Clear user-facing wording for Sparksmith AI relay / parts credit refusals.
@@ -195,29 +171,133 @@ pub fn fetch_account_ai(registry_url: &str, token: &Secret, silence: Silence) ->
     }
 }
 
+fn to_contract_mode(mode: AiPrivacyMode) -> sparksmith_hub_contract::ai::AiPrivacyMode {
+    match mode {
+        AiPrivacyMode::EuSovereign => sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign,
+        AiPrivacyMode::EuHybrid => sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
+        AiPrivacyMode::Frontier => sparksmith_hub_contract::ai::AiPrivacyMode::Frontier,
+    }
+}
+
+fn from_contract_mode(mode: sparksmith_hub_contract::ai::AiPrivacyMode) -> AiPrivacyMode {
+    match mode {
+        sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign => AiPrivacyMode::EuSovereign,
+        sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid => AiPrivacyMode::EuHybrid,
+        sparksmith_hub_contract::ai::AiPrivacyMode::Frontier => AiPrivacyMode::Frontier,
+    }
+}
+
 /// Account-level AI privacy mode (`GET/PUT /v1/account/ai/preferences`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Mirrors [`sparksmith_hub_contract::ai::AccountAiPreferences`] fail-closed
+/// semantics: `allowed_modes` is required on the wire and an empty list permits
+/// NO modes (never treated as unrestricted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountAiPreferences {
-    #[serde(default)]
     pub ai_mode: AiPrivacyMode,
     /// True when the account's plan locks AI routing to EU Sovereign only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan_locked_sovereign: bool,
-    /// Explicit allow-list of mode slugs permitted by the account's plan.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Required explicit allow-list of mode slugs permitted by the account's plan.
+    /// An empty list permits NO modes (fail-closed).
     pub allowed_modes: Vec<String>,
 }
 
+impl Default for AccountAiPreferences {
+    fn default() -> Self {
+        Self {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: Self::all_modes(),
+        }
+    }
+}
+
 impl AccountAiPreferences {
-    /// Whether `mode` is permitted under this account's plan lock and allow-list.
+    /// Explicit list of all supported privacy mode wire identifiers.
+    pub fn all_modes() -> Vec<String> {
+        sparksmith_hub_contract::ai::AccountAiPreferences::all_modes()
+    }
+
+    /// Convert to the shared [`sparksmith_hub_contract::ai::AccountAiPreferences`] type.
+    pub fn to_contract(&self) -> sparksmith_hub_contract::ai::AccountAiPreferences {
+        sparksmith_hub_contract::ai::AccountAiPreferences {
+            ai_mode: to_contract_mode(self.ai_mode),
+            plan_locked_sovereign: self.plan_locked_sovereign,
+            allowed_modes: self.allowed_modes.clone(),
+        }
+    }
+
+    /// Convert from the shared [`sparksmith_hub_contract::ai::AccountAiPreferences`] type.
+    pub fn from_contract(prefs: sparksmith_hub_contract::ai::AccountAiPreferences) -> Self {
+        Self {
+            ai_mode: from_contract_mode(prefs.ai_mode),
+            plan_locked_sovereign: prefs.plan_locked_sovereign,
+            allowed_modes: prefs.allowed_modes,
+        }
+    }
+
+    /// Validate explicit policy semantics identically to `sparksmith-hub-contract`:
+    /// rejects empty `allowed_modes`, unknown mode identifiers, plan-lock
+    /// contradictions, and an `ai_mode` outside `allowed_modes`.
+    pub fn check(&self) -> Result<()> {
+        self.to_contract()
+            .check()
+            .map_err(|e| Error::Protocol(format!("invalid AI preferences policy: {e}")))
+    }
+
+    /// Whether `mode` is explicitly permitted under this account's plan lock and
+    /// allow-list. Fails closed when `allowed_modes` is empty.
     pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
-        if self.plan_locked_sovereign && mode != AiPrivacyMode::EuSovereign {
-            return false;
+        self.to_contract().is_mode_allowed(to_contract_mode(mode))
+    }
+}
+
+/// Explicit lifecycle state of an account's AI routing policy.
+///
+/// Unloaded (`Loading`) and failed/invalid (`Unavailable`) states are never
+/// conflated with an unrestricted policy: all modes are disallowed until a
+/// validated [`AccountAiPreferences`] policy is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AiPolicyState {
+    /// Policy has not yet been loaded from Hub.
+    #[default]
+    Loading,
+    /// Policy lookup failed, timed out, or returned an invalid/incomplete document.
+    Unavailable(String),
+    /// Validated policy loaded from Hub.
+    Loaded(AccountAiPreferences),
+}
+
+impl AiPolicyState {
+    /// Construct a policy state from a candidate [`AccountAiPreferences`],
+    /// degrading invalid/incomplete documents into [`Self::Unavailable`].
+    pub fn from_validated(prefs: AccountAiPreferences) -> Self {
+        match prefs.check() {
+            Ok(()) => Self::Loaded(prefs),
+            Err(err) => Self::Unavailable(err.to_string()),
         }
-        if !self.allowed_modes.is_empty() {
-            return self.allowed_modes.iter().any(|m| m == mode.as_header());
+    }
+
+    /// Return the validated policy when loaded.
+    pub fn as_loaded(&self) -> Option<&AccountAiPreferences> {
+        match self {
+            Self::Loaded(prefs) => Some(prefs),
+            Self::Loading | Self::Unavailable(_) => None,
         }
-        true
+    }
+
+    /// Whether `mode` is explicitly permitted. Fails closed when `Loading` or `Unavailable`.
+    pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
+        matches!(self, Self::Loaded(prefs) if prefs.is_mode_allowed(mode))
+    }
+
+    /// Reason the policy is unavailable, when in [`Self::Unavailable`].
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(reason) => Some(reason.as_str()),
+            Self::Loading | Self::Loaded(_) => None,
+        }
     }
 }
 
@@ -255,7 +335,9 @@ pub fn fetch_ai_preferences(
     match running.next() {
         Next::Step(res) => {
             running.done();
-            res
+            let prefs: AccountAiPreferences = res?;
+            prefs.check()?;
+            Ok(prefs)
         }
         Next::Cancelled => Err(Error::Http("the AI preference check was stopped".into())),
         Next::Gone => Err(Error::Http(
@@ -277,13 +359,8 @@ pub fn update_ai_preferences(
     let agents = Agents::new(endpoint.is_loopback());
     let bearer = format!("Bearer {}", token.expose());
     let token_clean = token.clone();
-    let contract_mode = match ai_mode {
-        AiPrivacyMode::EuSovereign => sparksmith_hub_contract::ai::AiPrivacyMode::EuSovereign,
-        AiPrivacyMode::EuHybrid => sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
-        AiPrivacyMode::Frontier => sparksmith_hub_contract::ai::AiPrivacyMode::Frontier,
-    };
     let payload = sparksmith_hub_contract::ai::UpdateAccountAiPreferences {
-        ai_mode: contract_mode,
+        ai_mode: to_contract_mode(ai_mode),
     };
     let running = agents
         .start(move |agent, said| {
@@ -294,7 +371,9 @@ pub fn update_ai_preferences(
     match running.next() {
         Next::Step(res) => {
             running.done();
-            res
+            let prefs: AccountAiPreferences = res?;
+            prefs.check()?;
+            Ok(prefs)
         }
         Next::Cancelled => Err(Error::Http("the AI preference update was stopped".into())),
         Next::Gone => Err(Error::Http(
@@ -535,14 +614,97 @@ mod tests {
 
     #[test]
     fn formats_nano_euros_without_rounding_loss() {
-        assert_eq!(format_eur(0), "€0.00");
-        assert_eq!(format_eur(5_000_000_000), "€5.00");
-        assert_eq!(format_eur(420_000_000), "€0.42");
-        assert_eq!(format_eur(10_000_000), "€0.01");
-        assert_eq!(format_eur(3_500_000), "€0.0035");
-        assert_eq!(format_eur(3_000_000), "€0.003");
-        assert_eq!(format_eur(50_000), "< €0.0001");
-        assert_eq!(format_eur(-150_000_000), "-€0.15");
+        for &(neur, expected) in sparksmith_hub_contract::ai::CREDIT_FORMAT_VECTORS {
+            assert_eq!(format_eur(neur), expected, "format_eur({neur})");
+        }
+        // Explicitly verify F13 Hub/Desktop parity boundary values.
+        assert_eq!(format_eur(8_300_000), "€0.0083");
+        assert_eq!(format_eur(19_900_000), "€0.02");
+        assert_eq!(format_eur(1_999_900_000), "€2.00");
+    }
+
+    #[test]
+    fn ai_policy_validation_matches_hub_contract_fail_closed() -> Result<()> {
+        // 1. Empty allowed_modes fails closed (never treated as unrestricted).
+        let empty: AccountAiPreferences =
+            serde_json::from_str(r#"{"ai_mode":"eu-hybrid","allowed_modes":[]}"#)?;
+        assert!(!empty.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        assert!(!empty.is_mode_allowed(AiPrivacyMode::EuHybrid));
+        assert!(!empty.is_mode_allowed(AiPrivacyMode::Frontier));
+        assert!(empty.check().is_err());
+        let state_from_empty = AiPolicyState::from_validated(empty);
+        assert!(matches!(state_from_empty, AiPolicyState::Unavailable(_)));
+        assert!(!state_from_empty.is_mode_allowed(AiPrivacyMode::Frontier));
+
+        // 2. Omitted allowed_modes is rejected at deserialization.
+        assert!(
+            serde_json::from_str::<AccountAiPreferences>(r#"{"ai_mode":"eu-hybrid"}"#).is_err(),
+            "omitted allowed_modes must fail deserialization"
+        );
+
+        // 3. Unknown mode identifier in allowed_modes is rejected by check().
+        let unknown: AccountAiPreferences = serde_json::from_str(
+            r#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign","hyper-cloud"]}"#,
+        )?;
+        assert!(unknown.check().is_err());
+        assert!(matches!(
+            AiPolicyState::from_validated(unknown),
+            AiPolicyState::Unavailable(_)
+        ));
+
+        // 4. Explicit Frontier lists are permitted.
+        let explicit_all: AccountAiPreferences = serde_json::from_str(
+            r#"{"ai_mode":"eu-hybrid","allowed_modes":["eu-sovereign","eu-hybrid","frontier"]}"#,
+        )?;
+        explicit_all.check()?;
+        assert!(explicit_all.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        assert!(explicit_all.is_mode_allowed(AiPrivacyMode::EuHybrid));
+        assert!(explicit_all.is_mode_allowed(AiPrivacyMode::Frontier));
+        let loaded = AiPolicyState::from_validated(explicit_all);
+        assert!(loaded.as_loaded().is_some());
+        assert!(loaded.is_mode_allowed(AiPrivacyMode::Frontier));
+
+        let frontier_only: AccountAiPreferences =
+            serde_json::from_str(r#"{"ai_mode":"frontier","allowed_modes":["frontier"]}"#)?;
+        frontier_only.check()?;
+        assert!(!frontier_only.is_mode_allowed(AiPrivacyMode::EuSovereign));
+        assert!(!frontier_only.is_mode_allowed(AiPrivacyMode::EuHybrid));
+        assert!(frontier_only.is_mode_allowed(AiPrivacyMode::Frontier));
+
+        // 5. Loading and Unavailable states fail closed for every mode.
+        let loading = AiPolicyState::Loading;
+        let unavailable = AiPolicyState::Unavailable("Hub unreachable".into());
+        for mode in [
+            AiPrivacyMode::EuSovereign,
+            AiPrivacyMode::EuHybrid,
+            AiPrivacyMode::Frontier,
+        ] {
+            assert!(!loading.is_mode_allowed(mode));
+            assert!(!unavailable.is_mode_allowed(mode));
+        }
+        assert_eq!(unavailable.unavailable_reason(), Some("Hub unreachable"));
+
+        // 6. Wire fetch rejects omitted and empty allowed_modes replies.
+        let (base, handle) = fixture_server(vec![
+            http_reply("200 OK", "application/json", r#"{"ai_mode":"eu-hybrid"}"#),
+            http_reply(
+                "200 OK",
+                "application/json",
+                r#"{"ai_mode":"eu-hybrid","allowed_modes":[]}"#,
+            ),
+            http_reply(
+                "200 OK",
+                "application/json",
+                r#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign","bogus"]}"#,
+            ),
+        ])?;
+        let tok =
+            Secret::new("ssp_pol_test").ok_or_else(|| Error::Config("missing token".into()))?;
+        assert!(fetch_ai_preferences(&base, &tok, Silence::default()).is_err());
+        assert!(fetch_ai_preferences(&base, &tok, Silence::default()).is_err());
+        assert!(fetch_ai_preferences(&base, &tok, Silence::default()).is_err());
+        let _ = handle.join();
+        Ok(())
     }
 
     #[test]
@@ -722,8 +884,10 @@ mod tests {
 
     #[test]
     fn ai_preferences_routes_round_trip() -> Result<()> {
-        let get_body = r#"{"ai_mode":"eu-sovereign"}"#;
-        let put_body = r#"{"ai_mode":"frontier"}"#;
+        let get_body =
+            r#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign","eu-hybrid","frontier"]}"#;
+        let put_body =
+            r#"{"ai_mode":"frontier","allowed_modes":["eu-sovereign","eu-hybrid","frontier"]}"#;
         let proj_body = r#"{"project_ai_mode":"eu-sovereign","effective_ai_mode":"eu-sovereign","locked_sovereign":true,"can_edit":false}"#;
         let (base, handle) = fixture_server(vec![
             http_reply("200 OK", "application/json", get_body),

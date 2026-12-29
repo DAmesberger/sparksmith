@@ -3979,3 +3979,73 @@ fn xr1_e2ee_envelope_version_2_rejects_v1_with_version_error() -> Fallible {
     );
     Ok(())
 }
+
+#[test]
+fn f1_guarded_research_doc_upsert_and_delete_wire_contract() -> Fallible {
+    use crate::review::{DeleteDocQuery, DocWriteCondition, UpsertDocRequest};
+
+    // 1. Create-only request matches Hub's PutDocRequest wire JSON exactly.
+    let create = UpsertDocRequest::create("Power Tree", "# Rails");
+    assert_eq!(create.check()?, DocWriteCondition::CreateOnly);
+    let create_json = serde_json::to_string(&create)?;
+    assert_eq!(
+        create_json,
+        r##"{"title":"Power Tree","body_md":"# Rails","create_only":true}"##
+    );
+    assert_eq!(
+        serde_json::from_str::<UpsertDocRequest>(&create_json)?,
+        create
+    );
+
+    // 2. Version-guarded update matches Hub's PutDocRequest wire JSON exactly.
+    let update = UpsertDocRequest::update("Power Tree", "# Updated", 1_765_200_200);
+    assert_eq!(
+        update.check()?,
+        DocWriteCondition::ExpectedUpdatedAt(1_765_200_200)
+    );
+    let update_json = serde_json::to_string(&update)?;
+    assert_eq!(
+        update_json,
+        r##"{"title":"Power Tree","body_md":"# Updated","expected_updated_at":1765200200}"##
+    );
+    assert_eq!(
+        serde_json::from_str::<UpsertDocRequest>(&update_json)?,
+        update
+    );
+
+    // 3. `expected_version` is accepted as a wire alias on deserialize and normalizes to `expected_updated_at`.
+    let from_alias: UpsertDocRequest = serde_json::from_str(
+        r##"{"title":"Power Tree","body_md":"# Updated","expected_version":1765200200}"##,
+    )?;
+    assert_eq!(from_alias, update);
+
+    // 4. Unguarded or contradictory requests are rejected by check().
+    let unguarded: UpsertDocRequest =
+        serde_json::from_str(r##"{"title":"Power Tree","body_md":"# Stale"}"##)?;
+    assert!(matches!(unguarded.check(), Err(Error::Invalid(_))));
+    let both = UpsertDocRequest {
+        title: "Power Tree".into(),
+        body_md: "# Both".into(),
+        create_only: true,
+        expected_updated_at: Some(1_765_200_200),
+    };
+    assert!(matches!(both.check(), Err(Error::Invalid(_))));
+    let empty_title = UpsertDocRequest::create("   ", "# Body");
+    assert!(matches!(empty_title.check(), Err(Error::Invalid(_))));
+
+    // 5. Version-guarded delete query formats `?expected_updated_at=<u64>` and refuses missing version.
+    let del = DeleteDocQuery::if_updated_at(1_765_200_200);
+    assert_eq!(del.check()?, 1_765_200_200);
+    assert_eq!(
+        del.append_to_path("/v1/projects/acme/flight-ctrl/docs/power-tree"),
+        "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200200"
+    );
+    assert!(matches!(
+        DeleteDocQuery::default().check(),
+        Err(Error::Invalid(_))
+    ));
+    let del_alias: DeleteDocQuery = serde_json::from_str(r#"{"expected_version":1765200200}"#)?;
+    assert_eq!(del_alias, del);
+
+    Ok(())
+}

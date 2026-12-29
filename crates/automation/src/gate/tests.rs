@@ -248,7 +248,17 @@ fn every_path_a_command_can_name_reaches_the_gate() -> Fallible {
         .filter(|info| info.takes_path)
         .map(|info| info.id)
         .collect();
-    assert_eq!(named, typed);
+    let mut expected = typed.clone();
+    // Sandboxed read-only folder/PDF helpers enforce `Grant::folders` directly
+    // via `folder_tools::resolve_granted_path` without becoming `Kind::Action`.
+    expected.extend([
+        "assist.document_page",
+        "assist.document_text",
+        "assist.file_read",
+        "assist.folder_list",
+        "assist.folder_search",
+    ]);
+    assert_eq!(named, expected);
     assert_eq!(typed.len(), 27, "{typed:?}");
     let at = "/samples/f";
     let policy = Grant::new(Mode::AllowAll, [PathBuf::from("/allowed")]);

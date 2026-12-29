@@ -109,7 +109,18 @@ fn send(ax: &mut Ax, message: &str) -> Fallible {
 }
 
 fn idle(ax: &Ax) -> bool {
-    !ax.app.assistant.conversation.state.busy() && ax.app.assistant.job.is_none()
+    let items = &ax.app.assistant.conversation.items;
+    let you_count = items
+        .iter()
+        .filter(|i| matches!(i, Item::You { .. }))
+        .count();
+    let summary_count = items
+        .iter()
+        .filter(|i| matches!(i, Item::Summary(_)))
+        .count();
+    !ax.app.assistant.conversation.state.busy()
+        && ax.app.assistant.job.is_none()
+        && summary_count >= you_count
 }
 
 /// A via on the demo board's first net at `x`, as `apply` takes it.

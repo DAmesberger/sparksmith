@@ -9,14 +9,16 @@
 use super::App;
 use crate::kit::severity::Level;
 use crate::kit::toast::ToastAction;
+pub(crate) use crate::pcb_editor::{
+    apply_reroute_batch, plan_reroute_operations, reroute_outcome_toast,
+};
 use sparksmith_core::interface::assembly_link::{
     analyze_resize, board_bounds, bounds_shift, outline_shift,
 };
 use sparksmith_core::layout;
-use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::library::Outline;
 use sparksmith_core::model::board::BoardShape;
-use sparksmith_core::{Engine, Id, Operation, Project};
+use sparksmith_core::{Engine, Id, Project};
 use sparksmith_ui::frame::Side;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, Container, Surface};
@@ -212,67 +214,15 @@ fn outline_matches_pre_resize(curr: &Project, banner: &ResizeBanner) -> bool {
     }
 }
 
-/// Plan the operations needed to unroute/re-route `affected_nets` and refill
-/// any stale copper fills on `project`. Shared by both the resize banner and
-/// the linked-design "Update & Reroute" action.
-pub(crate) fn plan_reroute_operations(
-    project: &Project,
-    affected_nets: &[Id],
-    refill_stale_fills: bool,
-) -> Result<(Vec<Operation>, Option<layout::autoroute::AutorouteReport>), String> {
-    let nets: Vec<Id> = affected_nets
-        .iter()
-        .copied()
-        .filter(|id| project.net(*id).is_some())
-        .collect();
-    let has_fills = !project.fills.is_empty();
-    let mut ops: Vec<Operation> = Vec::new();
-    let mut report = None;
-    if !nets.is_empty() {
-        project.rules.require().map_err(|e| e.to_string())?;
-        let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
-        let brief = layout::autoroute::AutorouteBrief {
-            nets,
-            rip_up_existing: true,
-            ..Default::default()
-        };
-        let strategy = sparksmith_io::shipped::load_routing_strategy();
-        let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
-            project,
-            &brief,
-            &profile,
-            strategy.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
-        let need_refill = (plan.refill_pours || refill_stale_fills) && has_fills;
-        let (plan_ops, plan_report) = plan.into_operations_with_report(need_refill);
-        ops = plan_ops;
-        report = Some(plan_report);
-    } else if refill_stale_fills && has_fills {
-        ops.push(Operation::Fill(FillCommand::Refill {
-            target: RefillTarget::Stale,
-        }));
-    }
-    Ok((ops, report))
-}
-
 /// Unroute and re-route strictly `affected_nets` as a single atomic undoable
 /// edit on `engine`.
 pub(crate) fn reroute_nets(
     engine: &mut Engine,
     affected_nets: &[Id],
 ) -> Result<Option<layout::autoroute::AutorouteReport>, String> {
+    let rev = engine.revision();
     let (ops, report) = plan_reroute_operations(engine.project(), affected_nets, false)?;
-    if !ops.is_empty() {
-        let evaluators = sparksmith_core::Evaluators {
-            footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-            board: crate::pcb_editor::board_shape::host_evaluator(),
-        };
-        let rev = engine.revision();
-        engine
-            .apply_all_hosted(rev, ops, evaluators)
-            .map_err(|e| e.to_string())?;
-    }
+    apply_reroute_batch(engine, rev, ops)?;
     Ok(report)
 }
 
@@ -376,18 +326,20 @@ impl App {
                 ctx.request_repaint();
             }
             BannerAction::Reroute => {
-                let count = banner.affected_nets.len();
                 let before_rev = self.engine.revision();
                 match reroute_nets(&mut self.engine, &banner.affected_nets) {
-                    Ok(_) => {
+                    Ok(report) => {
                         self.resize_reroute.dismiss_and_sync(&self.engine);
+                        let (level, msg) = reroute_outcome_toast(
+                            "",
+                            "Refilled stale copper",
+                            report.as_ref(),
+                            false,
+                        );
                         if self.engine.revision() != before_rev {
-                            let noun = if count == 1 { "net" } else { "nets" };
-                            self.say_with(
-                                Level::Info,
-                                format!("Re-routed {count} affected {noun}"),
-                                vec![ToastAction::Undo],
-                            );
+                            self.say_with(level, msg, vec![ToastAction::Undo]);
+                        } else if level == Level::Warning {
+                            self.say(level, msg);
                         }
                     }
                     Err(err) => {
@@ -407,6 +359,7 @@ mod tests {
     use crate::app::ax_harness::{Ax, Fallible};
     use crate::shell::Workspace;
     use egui::{Key, Role};
+    use sparksmith_core::Operation;
     use sparksmith_core::layout::LayoutCommand;
     use sparksmith_core::layout::dimensions::DimensionCommand;
     use sparksmith_core::layout::outline::{BoardCommand, BoardEdit};
@@ -789,5 +742,116 @@ mod tests {
         assert!(!ax.has(Role::Button, "Re-route affected nets"));
         assert!(!ax.has(Role::Button, "Dismiss"));
         Ok(())
+    }
+
+    #[test]
+    fn f5_stale_revision_intervening_edit_invalidates_reroute_batch() -> Fallible {
+        let (mut engine, net) = sketched_demo(true)?;
+        let planned_rev = engine.revision();
+        let (ops, _report) = plan_reroute_operations(engine.project(), &[net], false)?;
+        assert!(!ops.is_empty(), "expected planned reroute operations");
+        let tracks_before_intervening = engine.project().tracks.clone();
+
+        // Intervening edit advances the document revision.
+        apply(
+            &mut engine,
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Intervening edit".into(),
+                },
+            ),
+        )?;
+        assert_eq!(engine.revision(), planned_rev + 1);
+
+        // Stale reroute batch MUST be rejected without mutating copper or revision.
+        let Err(err) = apply_reroute_batch(&mut engine, planned_rev, ops) else {
+            return Err("stale revision must invalidate reroute batch".into());
+        };
+        assert!(err.contains("board changed"), "{err}");
+        assert_eq!(engine.revision(), planned_rev + 1);
+        assert_eq!(engine.project().tracks, tracks_before_intervening);
+        Ok(())
+    }
+
+    #[test]
+    fn f5_failed_operation_in_batch_leaves_zero_partial_reroute() -> Fallible {
+        let (mut engine, net) = sketched_demo(true)?;
+        let rev_before = engine.revision();
+        let tracks_before = engine.project().tracks.clone();
+        let (mut ops, _report) = plan_reroute_operations(engine.project(), &[net], false)?;
+        assert!(!ops.is_empty());
+
+        // Append an invalid operation at the end of the batch (deleting a non-existent
+        // net / invalid route edit via a bogus object reference or invalid fill).
+        ops.push(Operation::Board(BoardCommand::SetRectangle {
+            size: [-10.0, 20.0],
+        }));
+
+        let res = apply_reroute_batch(&mut engine, rev_before, ops);
+        assert!(res.is_err(), "invalid trailing operation must fail batch");
+        assert_eq!(
+            engine.revision(),
+            rev_before,
+            "failed batch must not advance revision"
+        );
+        assert_eq!(
+            engine.project().tracks,
+            tracks_before,
+            "failed batch must roll back completely with no partial reroute"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f5_reroute_outcome_toast_reports_open_nets_accurately() {
+        let partial = layout::autoroute::AutorouteReport {
+            clean_pass: false,
+            profile: "default".into(),
+            nets_total: 3,
+            nets_routed: 1,
+            nets_open: 2,
+            open_connections: 3,
+            tracks_added: 2,
+            vias_added: 0,
+            total_tracks: 2,
+            total_vias: 0,
+            total_length_mm: 10.0,
+            negotiation_rounds: 1,
+            ripup_rounds: 0,
+            nets: Vec::new(),
+            cuts: Vec::new(),
+            findings_new: Vec::new(),
+            findings_resolved: 0,
+            summary_lines: Vec::new(),
+            diagnostics: None,
+            prior_backend: None,
+            prior_infer_ms: None,
+            prior_nets: None,
+            stage_grades: Vec::new(),
+            pin_swaps_applied: Vec::new(),
+        };
+        let (level, msg) = reroute_outcome_toast(
+            "Updated from linked design",
+            "Updated from linked design and refilled stale copper",
+            Some(&partial),
+            false,
+        );
+        assert_eq!(level, Level::Warning);
+        assert!(
+            msg.contains("routed 1 of 3") && msg.contains("2 nets (3 connections) still open"),
+            "unexpected partial message: {msg}"
+        );
+
+        let full = layout::autoroute::AutorouteReport {
+            clean_pass: true,
+            nets_total: 2,
+            nets_routed: 2,
+            nets_open: 0,
+            open_connections: 0,
+            ..partial
+        };
+        let (ok_level, ok_msg) = reroute_outcome_toast("", "Refilled", Some(&full), false);
+        assert_eq!(ok_level, Level::Ok);
+        assert_eq!(ok_msg, "Re-routed 2 affected nets");
     }
 }

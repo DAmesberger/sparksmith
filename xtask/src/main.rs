@@ -801,7 +801,10 @@ impl WorkspaceTestBins {
             })?;
         eprintln!("{} {}", bin.executable.display(), args.join(" "));
         let mut command = Command::new(&bin.executable);
-        command.args(args).current_dir(&bin.manifest_dir);
+        command
+            .args(args)
+            .current_dir(&bin.manifest_dir)
+            .env("CARGO_MANIFEST_DIR", &bin.manifest_dir);
         for key in env_remove {
             command.env_remove(key);
         }

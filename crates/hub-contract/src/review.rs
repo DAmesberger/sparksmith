@@ -650,11 +650,146 @@ pub struct ResearchDocReply {
     pub doc: ResearchDoc,
 }
 
-/// `PUT` research document request.
+/// Query parameter name carrying the optimistic concurrency token on
+/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`.
+pub const DELETE_DOC_EXPECTED_UPDATED_AT_PARAM: &str = "expected_updated_at";
+
+/// Explicit optimistic concurrency precondition for saving a research document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DocWriteCondition {
+    /// Create a brand-new document; refuse with `409 doc.slug_exists` if the
+    /// slug already exists.
+    CreateOnly,
+    /// Update an existing document only if its stored `updated_at` matches this
+    /// version token; refuse with `409 doc.conflict` if modified concurrently.
+    ExpectedUpdatedAt(u64),
+}
+
+/// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertDocRequest {
     pub title: String,
     pub body_md: String,
+    /// When `true`, refuse with `409 doc.slug_exists` instead of overwriting an
+    /// existing document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_only: bool,
+    /// Optimistic concurrency token matching the stored [`ResearchDoc::updated_at`].
+    /// Refuse with `409 doc.conflict` when another collaborator modified the doc.
+    #[serde(
+        default,
+        alias = "expected_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_updated_at: Option<u64>,
+}
+
+impl UpsertDocRequest {
+    /// Construct a create-only request (`create_only: true`).
+    pub fn create(title: impl Into<String>, body_md: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body_md: body_md.into(),
+            create_only: true,
+            expected_updated_at: None,
+        }
+    }
+
+    /// Construct a version-guarded update request (`expected_updated_at`).
+    pub fn update(
+        title: impl Into<String>,
+        body_md: impl Into<String>,
+        expected_updated_at: u64,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            body_md: body_md.into(),
+            create_only: false,
+            expected_updated_at: Some(expected_updated_at),
+        }
+    }
+
+    /// Construct a request with an explicit [`DocWriteCondition`].
+    pub fn with_condition(
+        title: impl Into<String>,
+        body_md: impl Into<String>,
+        condition: DocWriteCondition,
+    ) -> Self {
+        match condition {
+            DocWriteCondition::CreateOnly => Self::create(title, body_md),
+            DocWriteCondition::ExpectedUpdatedAt(ts) => Self::update(title, body_md, ts),
+        }
+    }
+
+    /// Resolve the explicit concurrency precondition, refusing both missing and
+    /// mutually exclusive (`create_only` + `expected_updated_at`) combinations.
+    pub fn condition(&self) -> Result<DocWriteCondition> {
+        match (self.create_only, self.expected_updated_at) {
+            (true, Some(_)) => Err(Error::Invalid(
+                "research doc write cannot set both create_only and expected_updated_at".into(),
+            )),
+            (true, None) => Ok(DocWriteCondition::CreateOnly),
+            (false, Some(ts)) => Ok(DocWriteCondition::ExpectedUpdatedAt(ts)),
+            (false, None) => Err(Error::Invalid(
+                "research doc write requires either create_only or expected_updated_at".into(),
+            )),
+        }
+    }
+
+    /// Validate title and concurrency precondition.
+    pub fn check(&self) -> Result<DocWriteCondition> {
+        let trimmed = self.title.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid(
+                "research doc title must not be empty".into(),
+            ));
+        }
+        if trimmed.chars().count() > 140 {
+            return Err(Error::TooLarge(
+                "research doc title exceeds 140 characters".into(),
+            ));
+        }
+        self.condition()
+    }
+}
+
+/// Optimistic concurrency precondition for
+/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeleteDocQuery {
+    /// Expected [`ResearchDoc::updated_at`] version token. When present (or
+    /// required by the server), delete refuses with `409 doc.conflict` if the
+    /// document changed concurrently.
+    #[serde(
+        default,
+        alias = "expected_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_updated_at: Option<u64>,
+}
+
+impl DeleteDocQuery {
+    /// Construct a version-guarded delete query matching `expected_updated_at`.
+    pub const fn if_updated_at(expected_updated_at: u64) -> Self {
+        Self {
+            expected_updated_at: Some(expected_updated_at),
+        }
+    }
+
+    /// Require an explicit `expected_updated_at` version token.
+    pub fn check(&self) -> Result<u64> {
+        self.expected_updated_at.ok_or_else(|| {
+            Error::Invalid("research doc delete requires expected_updated_at".into())
+        })
+    }
+
+    /// Append `?expected_updated_at=<u64>` to a route path when present.
+    pub fn append_to_path(&self, path: &str) -> String {
+        match self.expected_updated_at {
+            Some(ts) => format!("{path}?{DELETE_DOC_EXPECTED_UPDATED_AT_PARAM}={ts}"),
+            None => path.to_owned(),
+        }
+    }
 }
 
 /// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets` reply.

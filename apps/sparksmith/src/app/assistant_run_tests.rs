@@ -253,8 +253,22 @@ fn a_dropped_datasheet_runs_in_the_chat_and_undoes_as_one_step() -> Fallible {
         ax.type_text("What did you make?");
         ax.key(egui::Key::Enter);
         wait(&mut ax, "the reply", |ax| {
-            ax.app.assistant.job.is_none() && !ax.app.assistant.conversation.state.busy()
+            let items = &ax.app.assistant.conversation.items;
+            let you_count = items
+                .iter()
+                .filter(|i| matches!(i, crate::assistant::Item::You { .. }))
+                .count();
+            let summary_count = items
+                .iter()
+                .filter(|i| matches!(i, crate::assistant::Item::Summary(_)))
+                .count();
+            ax.app.assistant.job.is_none()
+                && !ax.app.assistant.conversation.state.busy()
+                && summary_count >= you_count
         })?;
+        // Settle the transcript scroll after the reply and summary card arrive
+        // before scrolling up to click follow-up actions like "Undo run".
+        ax.settle();
         let told = ax.app.assistant.history.iter().any(|m| {
             m.role == Speaker::User
                 && m.content.iter().any(|p| {

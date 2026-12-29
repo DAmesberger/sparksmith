@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::completeness;
 use sparksmith_core::fabrication::{
-    self, FabFile, FabricationOptions, FileGroup, Outputs, ProductionSnapshot, assembly, preflight,
-    readback,
+    self, FabFile, FabricationOptions, FileGroup, Outputs, ProductionSnapshot, assembly, odb,
+    preflight, readback,
 };
 use sparksmith_core::format::MANIFEST_PATH;
 use sparksmith_core::issues::Severity;
@@ -844,9 +844,13 @@ fn build_verified_fab_zip_from_snapshot_inner(
 
     match provider {
         FabProviderId::Aisler => {
-            return Err(FabPackageError::Export(
-                sparksmith_core::fabrication::ODB_DISABLED_MESSAGE.into(),
-            ));
+            let odb_tree = odb::build_tree(snapshot.project(), &set.identity, &options, &stem)
+                .map_err(|e| FabPackageError::Export(e.to_string()))?;
+            let odb_zip = pack_deterministic_zip(&odb_tree.files)?;
+            entries.insert("odb.zip".to_owned(), odb_zip);
+
+            let components_json = build_aisler_components_json(snapshot.project(), &options)?;
+            entries.insert("components.json".to_owned(), components_json);
         }
         FabProviderId::PcbWay => {
             let bom = assembly::bom_csv(snapshot.project())
@@ -942,7 +946,6 @@ fn pack_deterministic_zip(
 }
 
 /// AISLER `components.json` entry matching `AislerHQ/PushForKiCad`.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct AislerComponent {
     pos_x: f64,
@@ -957,7 +960,6 @@ struct AislerComponent {
     place: bool,
 }
 
-#[allow(dead_code)]
 fn build_aisler_components_json(
     project: &Project,
     options: &FabricationOptions,
@@ -1041,7 +1043,6 @@ fn build_aisler_components_json(
     Ok(json)
 }
 
-#[allow(dead_code)]
 fn infer_mount_type(decision: &completeness::Assembly<'_>) -> &'static str {
     let Some(physical) = &decision.fitted.physical else {
         return "other";
@@ -1625,14 +1626,46 @@ mod tests {
     fn verified_fab_zips_pack_provider_specific_files_and_are_deterministic() -> Fallible {
         let project = showcase_project()?;
 
-        // 1. AISLER is refused cleanly while ODB++ export is temporarily disabled in v0.3.5.
-        let aisler_err = build_verified_fab_zip(&project, FabProviderId::Aisler, "Demo Board")
-            .err()
-            .ok_or("expected AISLER refusal while ODB++ is disabled")?;
-        assert!(
-            matches!(&aisler_err, FabPackageError::Export(msg) if msg.contains("ODB++") && msg.contains("temporarily disabled")),
-            "unexpected AISLER error: {aisler_err}"
-        );
+        // 1. AISLER: Gerber X2 + Excellon + odb.zip + components.json
+        let aisler_1 = build_verified_fab_zip(&project, FabProviderId::Aisler, "Demo Board")?;
+        let aisler_2 = build_verified_fab_zip(&project, FabProviderId::Aisler, "Demo Board")?;
+        assert_eq!(aisler_1.sha256, aisler_2.sha256);
+        assert_eq!(aisler_1.zip_bytes, aisler_2.zip_bytes);
+        assert_eq!(aisler_1.provider, FabProviderId::Aisler);
+        assert_eq!(aisler_1.layer_count, project.stackup.copper.len());
+        assert!(aisler_1.board_width_mm > 0.0 && aisler_1.board_height_mm > 0.0);
+        let aisler_names = zip_entry_names(&aisler_1.zip_bytes)?;
+        assert_eq!(aisler_names, aisler_1.file_names);
+        assert!(aisler_names.iter().any(|n| n.ends_with(".gbr")));
+        assert!(aisler_names.iter().any(|n| n.ends_with(".drl")));
+        assert!(aisler_names.contains(&"odb.zip".to_owned()));
+        assert!(aisler_names.contains(&"components.json".to_owned()));
+
+        // Nested odb.zip is itself a valid ZIP containing ODB++ files.
+        let odb_bytes = zip_entry_bytes(&aisler_1.zip_bytes, "odb.zip")?;
+        let odb_names = zip_entry_names(&odb_bytes)?;
+        assert!(odb_names.iter().any(|n| n.ends_with("/misc/info")));
+        assert!(odb_names.iter().any(|n| n.ends_with("/matrix/matrix")));
+
+        // components.json matches AISLER schema fields.
+        let comp_bytes = zip_entry_bytes(&aisler_1.zip_bytes, "components.json")?;
+        let comps: Vec<Value> = serde_json::from_slice(&comp_bytes)?;
+        assert!(!comps.is_empty());
+        let first = &comps[0];
+        for key in [
+            "pos_x",
+            "pos_y",
+            "rotation",
+            "side",
+            "designator",
+            "mpn",
+            "pack",
+            "value",
+            "mount_type",
+            "place",
+        ] {
+            assert!(first.get(key).is_some(), "missing {key} in {first}");
+        }
 
         // 2. PCBWay: Gerber X2 + Excellon + PCBWay_bom.csv + PCBWay_positions.csv
         let pcbway = build_verified_fab_zip(&project, FabProviderId::PcbWay, "Demo Board")?;
@@ -1833,25 +1866,14 @@ mod tests {
                 }
             }
 
-            // Ensure normal single-board orders still succeed for enabled providers
-            // (and AISLER fails cleanly with the ODB++ temporary-disable error).
+            // Ensure normal single-board orders still succeed for every provider.
             let ok_report = check_fab_profile_compatibility(&single, fab_id, &profiles);
             assert!(
                 ok_report.is_orderable(),
                 "{fab_id} single board: {ok_report:#?}"
             );
-            if provider == FabProviderId::Aisler {
-                let err = build_verified_fab_zip(&single, provider, "Single Board")
-                    .err()
-                    .ok_or("expected AISLER refusal while ODB++ is disabled")?;
-                assert!(
-                    matches!(&err, FabPackageError::Export(msg) if msg.contains("ODB++") && msg.contains("temporarily disabled")),
-                    "unexpected AISLER error: {err}"
-                );
-            } else {
-                let ok_pkg = build_verified_fab_zip(&single, provider, "Single Board")?;
-                assert!(!ok_pkg.zip_bytes.is_empty());
-            }
+            let ok_pkg = build_verified_fab_zip(&single, provider, "Single Board")?;
+            assert!(!ok_pkg.zip_bytes.is_empty());
         }
 
         // Public Hub ZIP must also refuse panelized projects.
@@ -2074,19 +2096,6 @@ mod tests {
         assert!(
             matches!(&zip_err, FabPackageError::Export(msg) if msg.contains("fill.limit")),
             "unexpected refill failure error: {zip_err}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn aisler_order_package_refused_while_odb_disabled() -> Fallible {
-        let project = showcase_project()?;
-        let err = build_verified_fab_zip(&project, FabProviderId::Aisler, "Demo Board")
-            .err()
-            .ok_or("expected AISLER refusal while ODB++ is disabled")?;
-        assert!(
-            matches!(&err, FabPackageError::Export(msg) if msg.contains("ODB++") && msg.contains("temporarily disabled")),
-            "unexpected AISLER error: {err}"
         );
         Ok(())
     }

@@ -339,7 +339,7 @@ impl App {
             self.hub_status_chip(ui);
             return;
         };
-        let label = format!("{handle} · {balance}");
+        let label = self.hub_status_chip_label(&handle, Some(&balance));
         let t = Tokens::get();
         let galley = ui.painter().layout_no_wrap(
             label.clone(),
@@ -846,7 +846,7 @@ impl App {
                     self.files.discard_older_recoveries();
                 }
                 super::welcome::Choice::ConnectAi => {
-                    self.settings_window.ai.focus_connection();
+                    self.settings_window.ai.focus_setup_choice();
                     if !self.settings_window.is_open() {
                         self.settings_window.toggle();
                     }
@@ -891,11 +891,20 @@ impl App {
                 super::welcome::Choice::RetryFeaturedExamples => {
                     self.start_featured_examples_refresh(&ctx);
                 }
-                super::welcome::Choice::FirstBoardGuide => {
+                super::welcome::Choice::FirstBoardGuide { brief } => {
                     self.files.keep_recoveries_for_later();
                     self.enter_project();
                     self.window().show_workspace(Workspace::Schematic);
-                    self.help.open_topic("guide/first-board");
+                    if !brief.is_empty() && self.assistant.composer.trim().is_empty() {
+                        self.assistant.composer = brief;
+                    }
+                    // Automatic guide open must NOT steal keyboard focus into Help search (`F21`).
+                    self.help.open_topic_passive("guide/first-board");
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
                 }
                 super::welcome::Choice::OpenProject => {
                     self.files.keep_recoveries_for_later();
@@ -1038,6 +1047,9 @@ impl App {
         {
             self.apply_floorplan_batch(done_msg, ops);
         }
+        if let Some(batch) = self.pcb.take_reroute_batch() {
+            self.apply_reroute_batch(batch);
+        }
         self.open_new_part();
         if let Some(id) = self.pcb.take_show_in_schematic() {
             self.workspace = Workspace::Schematic;
@@ -1117,6 +1129,34 @@ impl App {
                 );
             }
             Err(error) => self.say(crate::kit::severity::Level::Warning, error),
+        }
+    }
+
+    /// Commit an atomic linked-design reroute batch in one single undo step,
+    /// strictly verifying `batch.expected_revision` and reporting actual routed
+    /// and remaining open nets from the engine report (`F5`).
+    pub(super) fn apply_reroute_batch(&mut self, batch: crate::pcb_editor::PendingRerouteBatch) {
+        if self.engine.revision() != batch.expected_revision {
+            self.say(
+                crate::kit::severity::Level::Warning,
+                "Updated from linked design, but skipped automatic re-route because the board changed before re-routing could run",
+            );
+            return;
+        }
+        match self.commit_engine_ops(batch.ops) {
+            Ok(_) => {
+                let (level, msg) = crate::pcb_editor::reroute_outcome_toast(
+                    "Updated from linked design",
+                    "Updated from linked design and refilled stale copper",
+                    batch.report.as_ref(),
+                    batch.refill_only,
+                );
+                self.say_with(level, msg, vec![crate::kit::toast::ToastAction::Undo]);
+            }
+            Err(error) => self.say(
+                crate::kit::severity::Level::Warning,
+                format!("Updated from linked design, but re-routing failed: {error}"),
+            ),
         }
     }
 

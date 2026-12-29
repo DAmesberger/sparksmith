@@ -807,7 +807,11 @@ fn placed_labels(
                 .and_then(|id| project.label(id))
                 .is_some_and(|l| !l.manual)
         };
-        if is_auto_attach(w.from) || is_auto_attach(w.to) {
+        if is_auto_attach(w.from)
+            || is_auto_attach(w.to)
+            || matches!(w.from, crate::model::WireEnd::Free(_))
+            || matches!(w.to, crate::model::WireEnd::Free(_))
+        {
             continue;
         }
         if let Some(path) = wiring::wire_path(project, w) {

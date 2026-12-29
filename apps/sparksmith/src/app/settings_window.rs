@@ -677,6 +677,10 @@ pub(crate) struct SettingsWindow {
     open: bool,
     page: SettingsPage,
     search: String,
+    /// Last trimmed search query, used to reset `search_show_all_commands` when the query changes.
+    last_search: String,
+    /// Whether the Keyboard shortcuts search results group shows all matches past the initial 8.
+    search_show_all_commands: bool,
     filter: String,
     /// The command whose next key press is recorded.
     recording: Option<String>,
@@ -883,6 +887,8 @@ impl Default for SettingsWindow {
             open: false,
             page: SettingsPage::default(),
             search: String::new(),
+            last_search: String::new(),
+            search_show_all_commands: false,
             filter: String::new(),
             recording: None,
             pending: None,
@@ -924,6 +930,8 @@ impl SettingsWindow {
             self.pending = None;
             self.libraries.e2ee_rotate_confirm_open = false;
             self.search.clear();
+            self.last_search.clear();
+            self.search_show_all_commands = false;
         }
     }
     pub fn is_open(&self) -> bool {
@@ -939,6 +947,8 @@ impl SettingsWindow {
     pub fn open_section(&mut self, section: SettingsSection) {
         self.page = section.page();
         self.search.clear();
+        self.last_search.clear();
+        self.search_show_all_commands = false;
         if !self.open {
             self.toggle();
         }
@@ -1091,7 +1101,9 @@ impl SettingsWindow {
         let mut waiver_changed = false;
         let mut profile_changed = false;
         let profiles = self.profiles.get_or_insert_with(profile_choices).clone();
-        // Subtle modal backdrop scrim so underlying canvas copper and CTAs recede cleanly.
+        // Subtle modal backdrop scrim strictly behind the `Order::Middle`
+        // Settings window so underlying canvas copper and CTAs recede cleanly
+        // without dimming dialog text contrast (`F20`).
         {
             let scrim = if sparksmith_ui::theme::is_dark() {
                 egui::Color32::from_black_alpha(96)
@@ -1099,7 +1111,7 @@ impl SettingsWindow {
                 egui::Color32::from_black_alpha(44)
             };
             ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
+                egui::Order::Background,
                 egui::Id::unique("settings-backdrop-scrim"),
             ))
             .rect_filled(ctx.content_rect(), 0.0, scrim);
@@ -1144,6 +1156,10 @@ impl SettingsWindow {
                 );
 
                 let query = self.search.trim().to_owned();
+                if query != self.last_search {
+                    self.last_search = query.clone();
+                    self.search_show_all_commands = false;
+                }
                 let setting_hits = if query.is_empty() {
                     Vec::new()
                 } else {
@@ -1157,7 +1173,6 @@ impl SettingsWindow {
                         .commands()
                         .iter()
                         .filter(|c| Registry::bindable(c) && matches(registry, c, &lower_query))
-                        .take(8)
                         .collect()
                 };
                 let total_matches = setting_hits.len() + command_hits.len();
@@ -1459,9 +1474,31 @@ impl SettingsWindow {
             });
         }
         if !command_hits.is_empty() {
+            const SEARCH_COMMAND_LIMIT: usize = 8;
+            let total_commands = command_hits.len();
+            let truncated = total_commands > SEARCH_COMMAND_LIMIT && !self.search_show_all_commands;
+            let visible = if truncated {
+                &command_hits[..SEARCH_COMMAND_LIMIT]
+            } else {
+                command_hits
+            };
             sc::group_heading(ui, "Keyboard shortcuts");
             sc::card(ui, "settings-search-keys", |ui| {
-                for (idx, cmd) in command_hits.iter().enumerate() {
+                if total_commands > SEARCH_COMMAND_LIMIT {
+                    let status = if truncated {
+                        format!("Showing {SEARCH_COMMAND_LIMIT} of {total_commands} commands")
+                    } else {
+                        format!("Showing all {total_commands} commands")
+                    };
+                    let btn_label = if truncated { "Show all" } else { "Show fewer" };
+                    sc::setting_row(ui, &status, "", None, 110.0, |ui| {
+                        if ui_kit::button(ui, btn_label, Button::Small).clicked() {
+                            self.search_show_all_commands = !self.search_show_all_commands;
+                        }
+                    });
+                    sc::divider(ui);
+                }
+                for (idx, cmd) in visible.iter().enumerate() {
                     if idx > 0 {
                         sc::divider(ui);
                     }
@@ -1474,6 +1511,8 @@ impl SettingsWindow {
                             self.page = SettingsPage::Keyboard;
                             self.filter = cmd.title.clone();
                             self.search.clear();
+                            self.last_search.clear();
+                            self.search_show_all_commands = false;
                         }
                     });
                 }
@@ -4382,6 +4421,213 @@ mod tests {
         assert!(
             texts_confirm.iter().any(|t| t.contains("Recovery Key")),
             "expected confirmation modal to mention new Recovery Key: {texts_confirm:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f9_command_search_counts_all_matches_discloses_limit_and_reveals_ninth_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn collect_all_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_all_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let registry = Registry::standard();
+        // Pick a broad command query with <= 2 setting matches so the Keyboard
+        // shortcuts section is immediately visible inside the ScrollArea viewport.
+        let query = [
+            "select", "delete", "zoom", "place", "move", "wire", "view", "add", "e",
+        ]
+        .into_iter()
+        .find(|q| {
+            let cmd_count = registry
+                .commands()
+                .iter()
+                .filter(|c| Registry::bindable(c) && matches(&registry, c, q))
+                .count();
+            search_settings(q).len() <= 2 && cmd_count > 8
+        })
+        .ok_or("expected a command query matching >8 bindable commands and <=2 settings")?;
+        let all_cmds: Vec<&Command> = registry
+            .commands()
+            .iter()
+            .filter(|c| Registry::bindable(c) && matches(&registry, c, query))
+            .collect();
+        assert!(
+            all_cmds.len() > 8,
+            "expected broad query to match >8 bindable commands, got {}",
+            all_cmds.len()
+        );
+        let ninth_title = all_cmds[8].title.clone();
+        let expected_total = search_settings(query).len() + all_cmds.len();
+
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut win = SettingsWindow::default();
+        win.open();
+        win.search = query.to_owned();
+        let mut reveal = RevealSettings::default();
+        let mut waiver = false;
+        let mut profile = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1200.0));
+
+        // Frame 1 & 2: truncated view shows full total match count + "Showing 8 of N commands" + "Show all".
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    win.show(
+                        ui.ctx(),
+                        &registry,
+                        &mut reveal,
+                        &mut waiver,
+                        &mut profile,
+                        &[],
+                    );
+                },
+            );
+            texts.clear();
+            for c in &out.shapes {
+                collect_all_texts(&c.shape, &mut texts);
+            }
+        }
+        let expected_crumb = format!("{expected_total} matches");
+        let expected_limit_note = format!("Showing 8 of {} commands", all_cmds.len());
+        assert!(
+            texts.iter().any(|t| t == &expected_crumb),
+            "expected full match count {expected_crumb:?} in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == &expected_limit_note),
+            "expected limit disclosure {expected_limit_note:?} in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Show all"),
+            "expected Show all toggle in {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == &ninth_title),
+            "9th command {ninth_title:?} should be hidden before Show all"
+        );
+
+        // Reveal all commands: 9th command is now present and "Show fewer" is offered.
+        win.search_show_all_commands = true;
+        let out_all = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                win.show(
+                    ui.ctx(),
+                    &registry,
+                    &mut reveal,
+                    &mut waiver,
+                    &mut profile,
+                    &[],
+                );
+            },
+        );
+        let mut texts_all = Vec::new();
+        for c in &out_all.shapes {
+            collect_all_texts(&c.shape, &mut texts_all);
+        }
+        assert!(
+            texts_all.iter().any(|t| t == &ninth_title),
+            "9th command {ninth_title:?} must be revealed after Show all: {texts_all:?}"
+        );
+        assert!(
+            texts_all
+                .iter()
+                .any(|t| t == &format!("Showing all {} commands", all_cmds.len())),
+            "expected expanded count label in {texts_all:?}"
+        );
+        assert!(
+            texts_all.iter().any(|t| t == "Show fewer"),
+            "expected Show fewer toggle in {texts_all:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f20_settings_backdrop_scrim_paints_strictly_under_settings_dialog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let mut win = SettingsWindow::default();
+        win.open_section(SettingsSection::Ai);
+        let mut reveal = RevealSettings::default();
+        let mut waiver = false;
+        let mut profile = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        let mut last_out = None;
+        for _ in 0..2 {
+            last_out = Some(crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    win.show(
+                        ui.ctx(),
+                        &registry,
+                        &mut reveal,
+                        &mut waiver,
+                        &mut profile,
+                        &[],
+                    );
+                },
+            ));
+        }
+        let out = last_out.ok_or("missing output")?;
+
+        fn has_fullscreen_scrim(shape: &egui::epaint::Shape, screen: egui::Rect) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => {
+                    r.rect == screen && r.fill.a() > 0 && r.fill.a() < 200
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_fullscreen_scrim(s, screen)),
+                _ => false,
+            }
+        }
+        fn has_text(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => t.galley.text() == needle,
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+
+        let scrim_idx = out
+            .shapes
+            .iter()
+            .position(|c| has_fullscreen_scrim(&c.shape, screen))
+            .ok_or("expected backdrop scrim shape")?;
+        let settings_text_idx = out
+            .shapes
+            .iter()
+            .position(|c| has_text(&c.shape, "Settings"))
+            .ok_or("expected Settings title text shape")?;
+        assert!(
+            scrim_idx < settings_text_idx,
+            "backdrop scrim (idx {scrim_idx}) must paint BEFORE Settings dialog text (idx {settings_text_idx}), never on top of it"
         );
         Ok(())
     }

@@ -691,6 +691,7 @@ fn slice_b7_live_subscribe_streams_drag_and_feature_changes() -> Fallible {
     let server_stop = Arc::clone(&stop);
     let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
 
     // Server loop answering `control.subscribe` with the initial snapshot and
     // seeding the baseline features on the watch right before replying.
@@ -737,7 +738,8 @@ fn slice_b7_live_subscribe_streams_drag_and_feature_changes() -> Fallible {
     });
 
     let watch = SolidCraftWatch::connect(port, token, true, move || {
-        wake_counter.fetch_add(1, Ordering::Relaxed);
+        wake_counter.fetch_add(1, Ordering::Release);
+        let _ = wake_tx.send(());
     })
     .map_err(|e| format!("watch connect failed: {e}"))?;
     assert_eq!(watch.initial().document_id, doc_id);
@@ -819,7 +821,14 @@ fn slice_b7_live_subscribe_streams_drag_and_feature_changes() -> Fallible {
             params: json!({"path": "shell.solidcraft"}),
         }
     );
-    assert!(wake_count.load(Ordering::Relaxed) >= 3);
+    // Synchronize on the reader thread's `wake()` callbacks rather than racing
+    // `tx.send(event)` against the subsequent `wake()` call under CI load.
+    for _ in 0..3 {
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "expected wake callback for streamed event")?;
+    }
+    assert!(wake_count.load(Ordering::Acquire) >= 3);
 
     watch.disconnect();
     stop.store(true, Ordering::Release);

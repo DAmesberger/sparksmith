@@ -136,7 +136,9 @@ pub(super) enum Choice {
     /// Retry fetching featured public examples from Hub.
     RetryFeaturedExamples,
     /// Open the 5-step onboarding guide in Schematic workspace.
-    FirstBoardGuide,
+    /// Open the bundled first-board guide on a blank schematic, optionally
+    /// keeping any typed Home brief in an unsent Assistant draft (`F20`).
+    FirstBoardGuide { brief: String },
     /// Open a local project file via the file picker.
     OpenProject,
     /// Open a recent project by path.
@@ -580,10 +582,16 @@ fn composer_actions(
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = t.space_12;
         ui.spacing_mut().button_padding = vec2(t.space_14, t.space_8);
+        let has_brief = !prompt.trim().is_empty();
         let (label, tip) = if ready {
             (
                 "Start building →",
                 "Open the board workflow from requirements through fabrication",
+            )
+        } else if has_brief {
+            (
+                "Open blank schematic",
+                "Open a blank schematic with the first board guide; your brief is kept in an unsent Assistant draft",
             )
         } else {
             (
@@ -604,7 +612,9 @@ fn composer_actions(
                     prompt: prompt.trim().to_owned(),
                 }
             } else {
-                Choice::FirstBoardGuide
+                Choice::FirstBoardGuide {
+                    brief: prompt.trim().to_owned(),
+                }
             });
         }
         let (link, tip) = if ready {
@@ -660,7 +670,9 @@ fn render_start_column(ui: &mut Ui, has_recent: bool, height: f32, choice: &mut 
     }
     if has_recent && start_action_row(ui, "help", "First board in 5 steps", None, height).clicked()
     {
-        *choice = Some(Choice::FirstBoardGuide);
+        *choice = Some(Choice::FirstBoardGuide {
+            brief: String::new(),
+        });
     }
 }
 
@@ -698,7 +710,9 @@ fn render_recent_column(
 
     if available.is_empty() {
         if first_board_guide_card(ui, width).clicked() {
-            *choice = Some(Choice::FirstBoardGuide);
+            *choice = Some(Choice::FirstBoardGuide {
+                brief: String::new(),
+            });
         }
         return;
     }
@@ -1789,14 +1803,24 @@ mod tests {
             "typed brief must be preserved across AI setup: {kept_brief:?}"
         );
 
-        // Close Settings, click "Start offline" -> enters Schematic with First board guide.
+        // Close Settings: with a brief typed and AI still unconfigured, the CTA
+        // clearly labels itself "Open blank schematic" and preserves the brief
+        // in an unsent Assistant draft (`F20`).
         ax.app.settings_window.toggle();
         ax.settle();
-        ax.click(Role::Button, "Start offline")?;
+        ax.click(Role::Button, "Open blank schematic")?;
         ax.settle();
         assert_eq!(ax.app.stage, WorkspaceStage::Project);
         assert_eq!(ax.app.workspace, Workspace::Schematic);
         assert!(ax.app.help.open);
+        assert!(
+            ax.app
+                .assistant
+                .composer
+                .contains("ESP32-S3 USB-C sensor node"),
+            "Home brief should be preserved as an unsent Assistant draft: {:?}",
+            ax.app.assistant.composer
+        );
         Ok(())
     }
 
