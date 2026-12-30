@@ -1234,6 +1234,7 @@ fn publishing_vectors(
                 title: "Power Tree Bring-Up".into(),
                 body_md: "# Power Tree\n\nAll rails nominal.\n".into(),
                 author_email: "bob@acme.com".into(),
+                version: 0,
                 created_at: 1_765_200_100,
                 updated_at: 1_765_200_400,
                 assets: vec![sparksmith_hub_contract::review::DocAsset {

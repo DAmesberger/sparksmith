@@ -922,6 +922,10 @@ fn unresolved_optional_marking_stage_reports_open_question_in_summary() -> Falli
         summary.starts_with("Made and published Exemplar EXS-6DBVR"),
         "expected published summary: {summary:?}"
     );
+    assert!(
+        summary.contains("open") && summary.contains("marking"),
+        "completion summary must explicitly name the open marking stage: {summary:?}"
+    );
 
     let folder = block(&ax)
         .and_then(|b| b.folder.clone())

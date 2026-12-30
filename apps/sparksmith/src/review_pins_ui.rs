@@ -305,6 +305,8 @@ pub enum ReviewAction {
     },
     DeleteDoc {
         slug: String,
+        expected_id: u64,
+        expected_version: u64,
         expected_updated_at: u64,
     },
     UploadDocAsset {
@@ -1066,7 +1068,11 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                                 slug: active.slug.clone(),
                                 title: state.doc_title_draft.trim().to_owned(),
                                 body_md: state.doc_body_draft.clone(),
-                                condition: DocWriteCondition::ExpectedUpdatedAt(active.updated_at),
+                                condition: DocWriteCondition::ExpectedDoc {
+                                    id: active.id,
+                                    version: active.version.max(1),
+                                    updated_at: Some(active.updated_at),
+                                },
                             });
                         }
                         if ui_kit::button(ui, "Cancel", Button::Enabled(!state.busy)).clicked() {
@@ -1110,6 +1116,8 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
                             {
                                 actions.push(ReviewAction::DeleteDoc {
                                     slug: active.slug.clone(),
+                                    expected_id: active.id,
+                                    expected_version: active.version.max(1),
                                     expected_updated_at: active.updated_at,
                                 });
                             }
@@ -1581,6 +1589,7 @@ mod tests {
                 title: "Power Tree".into(),
                 body_md: "# Rails\n- 3V3 nominal\n".into(),
                 author_email: "bob@acme.com".into(),
+                version: 1,
                 created_at: 1_765_200_100,
                 updated_at: 1_765_200_200,
                 assets: vec![DocAsset {
@@ -1724,11 +1733,12 @@ mod tests {
             project_reviews: None,
         };
         let doc = ResearchDoc {
-            id: 1,
+            id: 42,
             slug: "power-tree".into(),
             title: "Power Tree".into(),
             body_md: "# Original\n".into(),
             author_email: "ada@acme.example".into(),
+            version: 3,
             created_at: 100,
             updated_at: 1_765_200_500,
             assets: Vec::new(),
@@ -1819,7 +1829,7 @@ mod tests {
         assert_eq!(create_state.doc_slug_draft, "thermal-notes");
         assert_eq!(create_state.doc_body_draft, "Max 85C");
 
-        // 2. Edit + Save doc emits ExpectedUpdatedAt(updated_at) and KEEPS editing_doc OPEN until server replies!
+        // 2. Edit + Save doc emits ExpectedDoc(id, version, updated_at) and KEEPS editing_doc OPEN until server replies!
         let mut edit_state = ReviewWorkspaceState {
             signed_in: true,
             summary: Some(editor_summary.clone()),
@@ -1837,7 +1847,11 @@ mod tests {
                 slug: "power-tree".into(),
                 title: "Power Tree Rev 2".into(),
                 body_md: "My unsaved draft edit".into(),
-                condition: DocWriteCondition::ExpectedUpdatedAt(1_765_200_500),
+                condition: DocWriteCondition::ExpectedDoc {
+                    id: 42,
+                    version: 3,
+                    updated_at: Some(1_765_200_500),
+                },
             }]
         );
         assert!(
@@ -1871,7 +1885,7 @@ mod tests {
             }]
         );
 
-        // 4. Delete doc emits expected_updated_at.
+        // 4. Delete doc emits expected_id, expected_version, and expected_updated_at.
         let mut del_state = ReviewWorkspaceState {
             signed_in: true,
             summary: Some(editor_summary),
@@ -1885,6 +1899,8 @@ mod tests {
             del_actions,
             vec![ReviewAction::DeleteDoc {
                 slug: "power-tree".into(),
+                expected_id: 42,
+                expected_version: 3,
                 expected_updated_at: 1_765_200_500,
             }]
         );

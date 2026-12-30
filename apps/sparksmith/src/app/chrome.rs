@@ -576,6 +576,7 @@ impl App {
                         &selection,
                     );
                     self.issue_request(&ctx, shown);
+                    self.poll_resize_reroute(&ctx);
                     if self.workspace == Workspace::Pcb {
                         self.resize_reroute_banner(ui, layout.canvas, badge);
                     }

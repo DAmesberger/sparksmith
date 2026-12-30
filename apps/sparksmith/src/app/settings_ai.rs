@@ -58,16 +58,22 @@ pub(crate) struct TelemetryConsent {
 
 const TELEMETRY_CONSENT_FILE: &str = "ai-telemetry-consent.json";
 
-/// Read the desktop telemetry consent flags from `config_dir`, falling back to
-/// `legacy_extended` (which defaults to `false`) if no split consent file
-/// exists yet.
+/// Read the desktop telemetry consent flags from `config_dir`.
+///
+/// Always defaults to both flags OFF (`TelemetryConsent { metrics_only: false,
+/// full_trace: false }`) when `ai-telemetry-consent.json` is missing or fails
+/// to read/parse — even if the legacy `extended_telemetry` flag was `true` —
+/// because the legacy toggle did not disclose that conversation messages and
+/// tool payloads could be stored. Users must explicitly opt in under the new
+/// disclosure (`F4`).
 pub(crate) fn read_telemetry_consent(
     config_dir: Option<&Path>,
-    legacy_extended: bool,
+    _legacy_extended: bool,
 ) -> TelemetryConsent {
     if let Some(dir) = config_dir
         && let Ok(bytes) = std::fs::read(dir.join(TELEMETRY_CONSENT_FILE))
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && val.is_object()
     {
         return TelemetryConsent {
             metrics_only: val
@@ -80,10 +86,7 @@ pub(crate) fn read_telemetry_consent(
                 .unwrap_or(false),
         };
     }
-    TelemetryConsent {
-        metrics_only: legacy_extended,
-        full_trace: legacy_extended,
-    }
+    TelemetryConsent::default()
 }
 
 /// Persist the desktop telemetry consent flags beside `assist/settings.json`.
@@ -729,12 +732,22 @@ struct State {
 
 impl State {
     fn read(config: Option<PathBuf>) -> Self {
-        let settings = match &config {
+        let mut settings = match &config {
             Some(c) => stored::read(&stored::user_file(c)).map_err(|e| e.to_string()),
             None => Err("No config folder: set SPARKSMITH_CONFIG_DIR or a home folder".into()),
         };
         let legacy_extended = settings.as_ref().is_ok_and(|s| s.extended_telemetry);
         let telemetry_consent = read_telemetry_consent(config.as_deref(), legacy_extended);
+        if let Ok(ref mut loaded) = settings
+            && loaded.extended_telemetry != telemetry_consent.full_trace
+        {
+            loaded.extended_telemetry = telemetry_consent.full_trace;
+            if let Some(dir) = config.as_deref()
+                && stored::user_file(dir).exists()
+            {
+                let _ = stored::write(&stored::user_file(dir), loaded);
+            }
+        }
         let shipped_library = sparksmith_io::shipped::ShippedLibrary::locate().ok();
         let library = AssistLibrary::locate().map_err(|e| e.to_string());
         let shipped_workflows = shipped_library.as_ref().map(load::shipped_folder);
@@ -775,11 +788,12 @@ impl State {
     }
 
     /// Check and write `next`; the refusal is kept when it fails.
-    fn commit(&mut self, next: AssistSettings) -> bool {
+    fn commit(&mut self, mut next: AssistSettings) -> bool {
         let Some(config) = &self.config else {
             self.refusal = Some("No config folder to save to".into());
             return false;
         };
+        next.extended_telemetry = self.telemetry_consent.full_trace;
         match stored::write(&stored::user_file(config), &next) {
             Ok(()) => {
                 // Connections may have changed: Connection reads them again.

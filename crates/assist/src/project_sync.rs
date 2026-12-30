@@ -126,7 +126,9 @@ impl SyncError {
 /// Honest cloud-sync status of a locally opened board relative to Hub (F8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BoardSyncStatus {
-    /// Local edits or a local save exist whose content differs from the last
+    /// Unsaved in-memory edits exist that have not yet been written to disk.
+    UnsavedChanges,
+    /// A clean local save exists on disk whose content differs from the last
     /// acknowledged upload (or this board has never been uploaded).
     SavedLocally,
     /// The clean local file matches the acknowledged uploaded revision and the
@@ -145,6 +147,7 @@ impl BoardSyncStatus {
     /// Short user-facing status label for the application bar and sync drawer.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::UnsavedChanges => "Unsaved changes",
             Self::SavedLocally => "Saved locally",
             Self::Uploaded => "Uploaded",
             Self::RemoteChanged => "Remote changed",
@@ -336,8 +339,8 @@ impl LocalSyncRecord {
     }
 }
 
-/// Classify the honest cloud-sync status of a local board without conflating a
-/// local disk save with a confirmed Hub upload (F8).
+/// Classify the honest cloud-sync status of a local board without conflating
+/// unsaved in-memory edits, a local disk save, or a confirmed Hub upload (F8).
 pub fn classify_board_sync_status(
     record: Option<&LocalSyncRecord>,
     board: &BoardSlug,
@@ -345,6 +348,9 @@ pub fn classify_board_sync_status(
     local_dirty: bool,
     observed_remote_sha256: Option<ContentHash>,
 ) -> BoardSyncStatus {
+    if local_dirty {
+        return BoardSyncStatus::UnsavedChanges;
+    }
     let Some(record) = record else {
         return BoardSyncStatus::SavedLocally;
     };
@@ -355,9 +361,6 @@ pub fn classify_board_sync_status(
         && remote != head.last_sha256
     {
         return BoardSyncStatus::RemoteChanged;
-    }
-    if local_dirty {
-        return BoardSyncStatus::SavedLocally;
     }
     let (Some(disk_hash), Some(uploaded_local_hash)) = (
         local_disk_sha256,
@@ -4119,16 +4122,34 @@ mod tests {
             rec.board_sync_status(&main_slug, Some(sha_v2_local), false, Some(sha_v1)),
             BoardSyncStatus::SavedLocally
         );
+        assert_eq!(BoardSyncStatus::SavedLocally.label(), "Saved locally");
         assert_eq!(
             rec.board_sync_status(&main_slug, Some(sha_v2_local), false, None),
             BoardSyncStatus::SavedLocally
         );
-        // Dirty buffer in memory -> SavedLocally.
+        // Unsaved in-memory edits (local_dirty == true) -> UnsavedChanges, distinct from SavedLocally.
         assert_eq!(
             rec.board_sync_status(&main_slug, Some(sha_v1), true, Some(sha_v1)),
+            BoardSyncStatus::UnsavedChanges
+        );
+        assert_eq!(BoardSyncStatus::UnsavedChanges.label(), "Unsaved changes");
+        assert_eq!(
+            rec.board_sync_status(&main_slug, Some(sha_v2_local), true, Some(sha_remote_new)),
+            BoardSyncStatus::UnsavedChanges
+        );
+        assert_eq!(
+            classify_board_sync_status(None, &main_slug, Some(sha_v1), true, None),
+            BoardSyncStatus::UnsavedChanges
+        );
+        assert_eq!(
+            rec.board_sync_status(&sensor_slug, Some(sha_v1), true, None),
+            BoardSyncStatus::UnsavedChanges
+        );
+        // Clean unuploaded sibling board or unlinked file -> SavedLocally.
+        assert_eq!(
+            classify_board_sync_status(None, &main_slug, Some(sha_v1), false, None),
             BoardSyncStatus::SavedLocally
         );
-        // Unuploaded sibling board -> SavedLocally.
         assert_eq!(
             rec.board_sync_status(&sensor_slug, Some(sha_v1), false, None),
             BoardSyncStatus::SavedLocally

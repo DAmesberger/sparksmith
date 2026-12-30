@@ -2058,16 +2058,15 @@ pub(crate) fn clean_description(raw: &str) -> Option<String> {
 }
 
 /// The run's one-sentence summary at its end: what became of the part,
-/// and how many questions it left open (`open`, as the ledger holds them;
+/// how many questions it left open (`open`, as the ledger holds them;
 /// `more` when the ledger's view was cut, so there are at least that
-/// many). Each stage's own outcome is in the result's `stages`.
+/// many), and which stages remain open (`STATUS_OPEN`, e.g. `marking`).
+/// Each stage's own outcome is also in the result's `stages`.
 pub fn summary_line(state: &State, outcome: Outcome, open: usize, more: bool) -> String {
-    let part = cut_to(&state.part, SUMMARY_PART_BYTES);
-    let made = match outcome {
-        Outcome::Made => format!("Made and published {part}"),
-        _ if state.part_draft > 0 || state.published_part[0] > 0 => {
-            format!("Made {part}, not published")
-        }
+    let has_part = outcome == Outcome::Made || state.part_draft > 0 || state.published_part[0] > 0;
+    let (prefix, mid_suffix) = match outcome {
+        Outcome::Made => ("Made and published ", String::new()),
+        _ if has_part => ("Made ", ", not published".into()),
         _ => {
             let stopped = state
                 .stages
@@ -2076,19 +2075,40 @@ pub fn summary_line(state: &State, outcome: Outcome, open: usize, more: bool) ->
                 .find(|s| s.status != STATUS_DONE)
                 .map(|s| s.stage.as_str());
             match stopped {
-                Some(stage) => {
-                    format!("Incomplete for {part}: stopped at {stage} (0 Parts created)")
-                }
-                None => format!("Incomplete for {part}: 0 Parts created, not published"),
+                Some(stage) => (
+                    "Incomplete for ",
+                    format!(": stopped at {stage} (0 Parts created)"),
+                ),
+                None => ("Incomplete for ", ": 0 Parts created, not published".into()),
             }
         }
     };
-    let line = match (open, more) {
-        (0, false) => format!("{made}."),
-        (1, false) => format!("{made}; 1 question open."),
-        (n, false) => format!("{made}; {n} questions open."),
-        (n, true) => format!("{made}; at least {n} questions open."),
+    let open_stages: Vec<&str> = state
+        .stages
+        .iter()
+        .filter(|s| s.status == STATUS_OPEN)
+        .map(|s| s.stage.as_str())
+        .collect();
+    let stage_suffix = if open_stages.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", open_stages.join(", "))
     };
+    let tail = match (open, more) {
+        (0, false) if has_part && !open_stages.is_empty() => {
+            format!("; {} open.", open_stages.join(", "))
+        }
+        (0, false) => ".".into(),
+        (1, false) => format!("; 1 question open{stage_suffix}."),
+        (n, false) => format!("; {n} questions open{stage_suffix}."),
+        (n, true) => format!("; at least {n} questions open{stage_suffix}."),
+    };
+    let reserved = prefix.len() + mid_suffix.len() + tail.len();
+    let part_budget = limits::NAME_BYTES
+        .saturating_sub(reserved)
+        .min(SUMMARY_PART_BYTES);
+    let part = cut_to(&state.part, part_budget);
+    let line = format!("{prefix}{part}{mid_suffix}{tail}");
     cut_to(&line, limits::NAME_BYTES)
 }
 
@@ -6454,7 +6474,12 @@ mod tests {
                 "{} bytes: {line}",
                 line.len()
             );
-            assert!(line.ends_with("; 300 questions open."), "{line}");
+            assert!(
+                line.ends_with(
+                    "; 300 questions open (package, defaults, modes, rules, marking, publish)."
+                ),
+                "{line}"
+            );
         }
         assert_eq!(
             state
@@ -6560,8 +6585,24 @@ mod tests {
             summary_line(&state, Outcome::Partial, 0, false),
             "Incomplete for Exemplar EXR-6DBVR: stopped at pins (0 Parts created)."
         );
-        // Once a Part draft actually exists, Partial truthfully reports it.
+        // Once a Part draft actually exists, Partial truthfully reports it
+        // alongside any open stage names.
         state.part_draft = 42;
+        assert_eq!(
+            summary_line(&state, Outcome::Partial, 0, false),
+            "Made Exemplar EXR-6DBVR, not published; pins open."
+        );
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 1, false),
+            "Made and published Exemplar EXR-6DBVR; 1 question open (pins)."
+        );
+        // A ledger too long to read whole in one view: at least that many.
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 5, true),
+            "Made and published Exemplar EXR-6DBVR; at least 5 questions open (pins)."
+        );
+        // When no stages remain open, the summary omits any parenthetical stage list.
+        report(&mut state, STAGE_PINS, STATUS_DONE, "All pins applied.");
         assert_eq!(
             summary_line(&state, Outcome::Partial, 0, false),
             "Made Exemplar EXR-6DBVR, not published."
@@ -6570,10 +6611,57 @@ mod tests {
             summary_line(&state, Outcome::Made, 1, false),
             "Made and published Exemplar EXR-6DBVR; 1 question open."
         );
-        // A ledger too long to read whole in one view: at least that many.
         assert_eq!(
             summary_line(&state, Outcome::Made, 5, true),
             "Made and published Exemplar EXR-6DBVR; at least 5 questions open."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn summary_names_open_stages_when_questions_or_stages_remain_open() -> Result<(), String> {
+        let mut state = started("Exemplar EXS-6DBVR")?;
+        report(&mut state, STAGE_PACKAGE, STATUS_DONE, "Made.");
+        report(&mut state, STAGE_PINS, STATUS_DONE, "Applied.");
+        report(&mut state, Stage::Publish.name(), STATUS_DONE, "Published.");
+
+        // Clean completion: no open stages and no open questions.
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 0, false),
+            "Made and published Exemplar EXS-6DBVR."
+        );
+
+        // F22: Unresolved optional marking stage named explicitly both with
+        // open questions and when marking was recorded as unverified (`open == 0`).
+        report(
+            &mut state,
+            Stage::Marking.name(),
+            STATUS_OPEN,
+            "It is not marked: no marking table found.",
+        );
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 0, false),
+            "Made and published Exemplar EXS-6DBVR; marking open."
+        );
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 1, false),
+            "Made and published Exemplar EXS-6DBVR; 1 question open (marking)."
+        );
+
+        // Multiple open stages are listed in stage order.
+        report(
+            &mut state,
+            Stage::Rules.name(),
+            STATUS_OPEN,
+            "One rule left open.",
+        );
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 2, false),
+            "Made and published Exemplar EXS-6DBVR; 2 questions open (marking, rules)."
+        );
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 0, false),
+            "Made and published Exemplar EXS-6DBVR; marking, rules open."
         );
         Ok(())
     }

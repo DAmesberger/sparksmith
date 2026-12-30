@@ -19,16 +19,22 @@ pub const NANO_PER_EURO: i64 = 1_000_000_000;
 pub const NANO_PER_CENT: i64 = 10_000_000;
 /// Nano-euros in one ten-thousandth of a euro (`€0.0001`).
 const NANO_PER_TEN_THOUSANDTH: u64 = 100_000;
+/// Boundary where 4-decimal sub-cent formatting rolls over to nearest-cent
+/// (`€0.01`) half-up rounding (`9_950_000` neur = €0.00995).
+const SUB_CENT_ROUND_THRESHOLD: u64 = 9_950_000;
 
 /// Canonical euro formatting for nano-euro (`10^-9` EUR) balances and costs,
-/// shared between Hub and Desktop without floating-point rounding drift:
+/// shared verbatim between Desktop (`hub-contract`) and Hub Web (F13):
 /// - `0` -> `"€0.00"`
-/// - `>= €0.01` (`>= 10_000_000` neur): nearest-cent **half-up** rounding
-///   (`19_900_000` -> `"€0.02"`, `1_999_900_000` -> `"€2.00"`, `15_000_000` -> `"€0.02"`).
-/// - `< €0.01` and `>= €0.0001`: up to 4 decimals (minimum 3 decimals, trailing
-///   fourth-place zero trimmed; half-up to `0.0001` EUR, rolling over cleanly
-///   to `"€0.01"` at `>= 9_950_000` neur).
-/// - Non-zero magnitude `< €0.0001`: `"< €0.0001"` (prefixed with `"-"` if negative).
+/// - Negative amounts always use ASCII hyphen `'-'` (e.g. `"-€0.15"`, `"-€2.00"`).
+/// - `0 < |neur| < 100_000` (below €0.0001): `"< €0.0001"` (or `"-< €0.0001"` if negative).
+/// - `100_000 <= |neur| < 9_950_000`: half-up round to 4 decimals (`0.0001` EUR =
+///   `100_000` neur), stripping trailing zeros after the decimal point
+///   (`100_000 -> "€0.0001"`, `3_000_000 -> "€0.003"`, `3_500_000 -> "€0.0035"`,
+///   `8_300_000 -> "€0.0083"`, `9_949_999 -> "€0.0099"`).
+/// - `|neur| >= 9_950_000`: half-up round to nearest cent (`10_000_000` neur = €0.01)
+///   with exactly 2 decimal places (`9_950_000 -> "€0.01"`, `15_000_000 -> "€0.02"`,
+///   `19_900_000 -> "€0.02"`, `1_999_900_000 -> "€2.00"`).
 pub fn format_eur(neur: i64) -> String {
     let neg = neur < 0;
     let abs = neur.unsigned_abs();
@@ -36,23 +42,15 @@ pub fn format_eur(neur: i64) -> String {
     if abs == 0 {
         return "€0.00".to_owned();
     }
-    if abs < NANO_PER_CENT as u64 {
-        if abs < NANO_PER_TEN_THOUSANDTH {
-            return format!("{sign}< €0.0001");
-        }
+    if abs < NANO_PER_TEN_THOUSANDTH {
+        return format!("{sign}< €0.0001");
+    }
+    if abs < SUB_CENT_ROUND_THRESHOLD {
         // Half-up rounding to 0.0001 EUR units (100_000 neur; half = 50_000 neur).
         let ten_thousandths =
             abs.saturating_add(NANO_PER_TEN_THOUSANDTH / 2) / NANO_PER_TEN_THOUSANDTH;
-        if ten_thousandths >= 100 {
-            return format!("{sign}€0.01");
-        }
         let frac = format!("{ten_thousandths:04}");
-        let trimmed = frac.trim_end_matches('0');
-        let shown = if trimmed.len() < 3 {
-            &frac[..3]
-        } else {
-            trimmed
-        };
+        let shown = frac.trim_end_matches('0');
         return format!("{sign}€0.{shown}");
     }
     // Nearest-cent half-up rounding (10_000_000 neur = €0.01; half = 5_000_000 neur).
@@ -623,9 +621,18 @@ mod privacy_label_tests {
 
     #[test]
     fn format_eur_matches_all_golden_boundary_vectors() {
+        assert_eq!(CREDIT_FORMAT_VECTORS.len(), 21);
         for &(neur, expected) in CREDIT_FORMAT_VECTORS {
             assert_eq!(format_eur(neur), expected, "format_eur({neur}) mismatch");
         }
+        // Negative sub-€0.0001 and sub-cent boundaries use ASCII hyphen '-'.
+        assert_eq!(format_eur(-1), "-< €0.0001");
+        assert_eq!(format_eur(-50_000), "-< €0.0001");
+        assert_eq!(format_eur(-99_999), "-< €0.0001");
+        assert_eq!(format_eur(-100_000), "-€0.0001");
+        assert_eq!(format_eur(-3_000_000), "-€0.003");
+        assert_eq!(format_eur(-9_949_999), "-€0.0099");
+        assert_eq!(format_eur(-9_950_000), "-€0.01");
         // Extreme negative integer must never panic.
         assert!(format_eur(i64::MIN).starts_with("-€"));
     }

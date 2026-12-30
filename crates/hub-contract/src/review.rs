@@ -622,6 +622,10 @@ pub struct ResearchDocSummary {
     pub asset_count: u64,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Full Markdown research document with its CAS attachments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDoc {
@@ -631,6 +635,10 @@ pub struct ResearchDoc {
     #[serde(default)]
     pub body_md: String,
     pub author_email: String,
+    /// Monotonic per-document revision counter starting at `1` on create and
+    /// incremented on every update (F1).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u64,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default)]
@@ -650,9 +658,24 @@ pub struct ResearchDocReply {
     pub doc: ResearchDoc,
 }
 
-/// Query parameter name carrying the optimistic concurrency token on
-/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`.
+/// Query parameter name carrying the immutable document ID precondition on
+/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}` (F1).
+pub const DELETE_DOC_EXPECTED_ID_PARAM: &str = "expected_id";
+/// Query parameter name carrying the monotonic document version precondition on
+/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}` (F1).
+pub const DELETE_DOC_EXPECTED_VERSION_PARAM: &str = "expected_version";
+/// Query parameter name carrying the optional optimistic timestamp precondition
+/// on `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`.
 pub const DELETE_DOC_EXPECTED_UPDATED_AT_PARAM: &str = "expected_updated_at";
+
+/// Validated immutable document identity + monotonic version precondition
+/// returned by [`DeleteDocQuery::check`] (F1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DocPrecondition {
+    pub id: u64,
+    pub version: u64,
+    pub updated_at: Option<u64>,
+}
 
 /// Explicit optimistic concurrency precondition for saving a research document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -660,9 +683,14 @@ pub enum DocWriteCondition {
     /// Create a brand-new document; refuse with `409 doc.slug_exists` if the
     /// slug already exists.
     CreateOnly,
-    /// Update an existing document only if its stored `updated_at` matches this
-    /// version token; refuse with `409 doc.conflict` if modified concurrently.
-    ExpectedUpdatedAt(u64),
+    /// Update an existing document only if its immutable `id`, monotonic
+    /// `version`, and optional `updated_at` match; refuse with
+    /// `409 doc.conflict` if deleted/recreated or modified concurrently (F1).
+    ExpectedDoc {
+        id: u64,
+        version: u64,
+        updated_at: Option<u64>,
+    },
 }
 
 /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` request.
@@ -674,13 +702,19 @@ pub struct UpsertDocRequest {
     /// existing document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub create_only: bool,
-    /// Optimistic concurrency token matching the stored [`ResearchDoc::updated_at`].
-    /// Refuse with `409 doc.conflict` when another collaborator modified the doc.
-    #[serde(
-        default,
-        alias = "expected_version",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// Immutable document ID matching [`ResearchDoc::id`] (F1). Required
+    /// together with `expected_version` for updates so a same-second delete +
+    /// recreate of the same slug cannot be overwritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_id: Option<u64>,
+    /// Monotonic per-document revision counter matching [`ResearchDoc::version`]
+    /// (starting at `1` on create, incremented on every update) (F1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    /// Optional secondary optimistic concurrency timestamp matching
+    /// [`ResearchDoc::updated_at`]. Never sufficient on its own without
+    /// `expected_id` and `expected_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_updated_at: Option<u64>,
 }
 
@@ -691,20 +725,27 @@ impl UpsertDocRequest {
             title: title.into(),
             body_md: body_md.into(),
             create_only: true,
+            expected_id: None,
+            expected_version: None,
             expected_updated_at: None,
         }
     }
 
-    /// Construct a version-guarded update request (`expected_updated_at`).
+    /// Construct an identity + version-guarded update request
+    /// (`expected_id`, `expected_version`, and `expected_updated_at`).
     pub fn update(
         title: impl Into<String>,
         body_md: impl Into<String>,
+        expected_id: u64,
+        expected_version: u64,
         expected_updated_at: u64,
     ) -> Self {
         Self {
             title: title.into(),
             body_md: body_md.into(),
             create_only: false,
+            expected_id: Some(expected_id),
+            expected_version: Some(expected_version),
             expected_updated_at: Some(expected_updated_at),
         }
     }
@@ -717,21 +758,49 @@ impl UpsertDocRequest {
     ) -> Self {
         match condition {
             DocWriteCondition::CreateOnly => Self::create(title, body_md),
-            DocWriteCondition::ExpectedUpdatedAt(ts) => Self::update(title, body_md, ts),
+            DocWriteCondition::ExpectedDoc {
+                id,
+                version,
+                updated_at,
+            } => Self {
+                title: title.into(),
+                body_md: body_md.into(),
+                create_only: false,
+                expected_id: Some(id),
+                expected_version: Some(version),
+                expected_updated_at: updated_at,
+            },
         }
     }
 
-    /// Resolve the explicit concurrency precondition, refusing both missing and
-    /// mutually exclusive (`create_only` + `expected_updated_at`) combinations.
+    /// Resolve the explicit concurrency precondition, requiring either
+    /// `create_only: true` (with all `expected_*` fields absent) or both
+    /// non-zero `expected_id` and `expected_version`.
     pub fn condition(&self) -> Result<DocWriteCondition> {
-        match (self.create_only, self.expected_updated_at) {
-            (true, Some(_)) => Err(Error::Invalid(
-                "research doc write cannot set both create_only and expected_updated_at".into(),
+        if self.create_only {
+            if self.expected_id.is_some()
+                || self.expected_version.is_some()
+                || self.expected_updated_at.is_some()
+            {
+                return Err(Error::Invalid(
+                    "research doc write cannot combine create_only with expected_id, expected_version, or expected_updated_at".into(),
+                ));
+            }
+            return Ok(DocWriteCondition::CreateOnly);
+        }
+        match (self.expected_id, self.expected_version) {
+            (Some(id), Some(version)) if id > 0 && version > 0 => {
+                Ok(DocWriteCondition::ExpectedDoc {
+                    id,
+                    version,
+                    updated_at: self.expected_updated_at,
+                })
+            }
+            (Some(0), _) | (_, Some(0)) => Err(Error::Invalid(
+                "research doc update requires non-zero expected_id and expected_version".into(),
             )),
-            (true, None) => Ok(DocWriteCondition::CreateOnly),
-            (false, Some(ts)) => Ok(DocWriteCondition::ExpectedUpdatedAt(ts)),
-            (false, None) => Err(Error::Invalid(
-                "research doc write requires either create_only or expected_updated_at".into(),
+            _ => Err(Error::Invalid(
+                "research doc write requires either create_only or both expected_id and expected_version".into(),
             )),
         }
     }
@@ -754,40 +823,67 @@ impl UpsertDocRequest {
 }
 
 /// Optimistic concurrency precondition for
-/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}`.
+/// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}` (F1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeleteDocQuery {
-    /// Expected [`ResearchDoc::updated_at`] version token. When present (or
-    /// required by the server), delete refuses with `409 doc.conflict` if the
-    /// document changed concurrently.
-    #[serde(
-        default,
-        alias = "expected_version",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// Expected immutable [`ResearchDoc::id`]. Required together with
+    /// `expected_version` so deleting an old document cannot delete a
+    /// same-second replacement carrying the same slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_id: Option<u64>,
+    /// Expected monotonic [`ResearchDoc::version`] revision counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    /// Optional secondary [`ResearchDoc::updated_at`] timestamp token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_updated_at: Option<u64>,
 }
 
 impl DeleteDocQuery {
-    /// Construct a version-guarded delete query matching `expected_updated_at`.
-    pub const fn if_updated_at(expected_updated_at: u64) -> Self {
+    /// Construct an identity + version-guarded delete query matching
+    /// `(expected_id, expected_version, expected_updated_at)`.
+    pub const fn if_doc(expected_id: u64, expected_version: u64, expected_updated_at: u64) -> Self {
         Self {
+            expected_id: Some(expected_id),
+            expected_version: Some(expected_version),
             expected_updated_at: Some(expected_updated_at),
         }
     }
 
-    /// Require an explicit `expected_updated_at` version token.
-    pub fn check(&self) -> Result<u64> {
-        self.expected_updated_at.ok_or_else(|| {
-            Error::Invalid("research doc delete requires expected_updated_at".into())
-        })
+    /// Require explicit non-zero `expected_id` and `expected_version` tokens.
+    pub fn check(&self) -> Result<DocPrecondition> {
+        match (self.expected_id, self.expected_version) {
+            (Some(id), Some(version)) if id > 0 && version > 0 => Ok(DocPrecondition {
+                id,
+                version,
+                updated_at: self.expected_updated_at,
+            }),
+            (Some(0), _) | (_, Some(0)) => Err(Error::Invalid(
+                "research doc delete requires non-zero expected_id and expected_version".into(),
+            )),
+            _ => Err(Error::Invalid(
+                "research doc delete requires both expected_id and expected_version".into(),
+            )),
+        }
     }
 
-    /// Append `?expected_updated_at=<u64>` to a route path when present.
+    /// Append `?expected_id=<id>&expected_version=<ver>&expected_updated_at=<ts>`
+    /// (for whichever parameters are present) to a route path.
     pub fn append_to_path(&self, path: &str) -> String {
-        match self.expected_updated_at {
-            Some(ts) => format!("{path}?{DELETE_DOC_EXPECTED_UPDATED_AT_PARAM}={ts}"),
-            None => path.to_owned(),
+        let mut params = Vec::new();
+        if let Some(id) = self.expected_id {
+            params.push(format!("{DELETE_DOC_EXPECTED_ID_PARAM}={id}"));
+        }
+        if let Some(version) = self.expected_version {
+            params.push(format!("{DELETE_DOC_EXPECTED_VERSION_PARAM}={version}"));
+        }
+        if let Some(ts) = self.expected_updated_at {
+            params.push(format!("{DELETE_DOC_EXPECTED_UPDATED_AT_PARAM}={ts}"));
+        }
+        if params.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{}", params.join("&"))
         }
     }
 }

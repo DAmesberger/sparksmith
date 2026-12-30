@@ -221,32 +221,17 @@ fn version_matches_exact(entry: &CatalogEntry, requested: &str) -> bool {
     })
 }
 
-fn identity_matches_exact(
-    entry: &CatalogEntry,
-    online_id: Option<&str>,
-    rows: &RowContext,
-    target: &DeepLinkPartTarget,
-) -> bool {
-    let full_id = format!("{}/{}", target.folder, target.name);
-    if let Some(id) = online_id {
-        return id.eq_ignore_ascii_case(&full_id);
+fn identity_matches_exact(online_id: Option<&str>, target: &DeepLinkPartTarget) -> bool {
+    let folder = target.folder.trim();
+    let name = target.name.trim();
+    if folder.is_empty() || name.is_empty() {
+        return false;
     }
-    let folder_match = match entry.source {
-        Source::Library(lib) | Source::Online(lib) => rows
-            .names
-            .get(&lib)
-            .is_some_and(|n| n.eq_ignore_ascii_case(&target.folder)),
-        Source::Project => entry
-            .manufacturer
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case(&target.folder)),
+    let Some(id) = online_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return false;
     };
-    let name_exact = entry.name.eq_ignore_ascii_case(&target.name)
-        || entry
-            .mpn
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case(&target.name));
-    folder_match && name_exact
+    let full_id = format!("{folder}/{name}");
+    id.eq_ignore_ascii_case(&full_id)
 }
 
 fn is_related_alternative(
@@ -291,7 +276,7 @@ fn classify_catalog_target(
     rows: &RowContext,
     target: &DeepLinkPartTarget,
 ) -> CatalogTargetMatch {
-    if identity_matches_exact(entry, online_id, rows, target) {
+    if identity_matches_exact(online_id, target) {
         match target
             .version
             .as_deref()
@@ -6195,6 +6180,83 @@ mod tests {
             .ok_or("expected exact match highlighted")?;
         assert_eq!(picked.entry.source_lineage, Some(SourceLineageId(203)));
         assert_eq!(picked.entry.revision, Some(Revision(2)));
+
+        // 4. Direct classification checks covering all 5 cases from F7 recheck:
+        //    Only rows with a verified matching Hub ID can return Exact or OtherVersion;
+        //    local Library and Project rows without a Hub ID MUST return Alternative.
+        let sensor_target = DeepLinkPartTarget {
+            folder: "acme".into(),
+            name: "sensor".into(),
+            version: Some("2".into()),
+        };
+        let mut rows = RowContext::default();
+        rows.names.insert(LibraryId(1), "Acme".into());
+        let make_entry = |source: Source, rev: u32| CatalogEntry {
+            source,
+            kind: DefinitionKind::Part,
+            lineage: DefinitionId(10),
+            revision: Some(Revision(rev)),
+            name: "different".into(),
+            description: String::new(),
+            draft: false,
+            fields: Vec::new(),
+            packages: vec!["0603".into()],
+            badges: Default::default(),
+            used: 0,
+            manufacturer: Some("Acme".into()),
+            mpn: Some("sensor".into()),
+            implements: None,
+            source_lineage: None,
+            update: None,
+            origin: None,
+            shapes: Vec::new(),
+            generated: None,
+            takes: Vec::new(),
+            recipe: None,
+            fits: Vec::new(),
+            reference_blocks: Vec::new(),
+            advisory: None,
+        };
+        assert_eq!(
+            classify_catalog_target(
+                &make_entry(Source::Online(LibraryId(1)), 1),
+                Some("acme/sensor"),
+                &rows,
+                &sensor_target,
+            ),
+            CatalogTargetMatch::OtherVersion
+        );
+        assert_eq!(
+            classify_catalog_target(
+                &make_entry(Source::Online(LibraryId(1)), 2),
+                Some("acme/sensor"),
+                &rows,
+                &sensor_target,
+            ),
+            CatalogTargetMatch::Exact
+        );
+        assert_eq!(
+            classify_catalog_target(
+                &make_entry(Source::Online(LibraryId(1)), 2),
+                Some("other/sensor"),
+                &rows,
+                &sensor_target,
+            ),
+            CatalogTargetMatch::Alternative
+        );
+        assert_eq!(
+            classify_catalog_target(
+                &make_entry(Source::Library(LibraryId(1)), 2),
+                None,
+                &rows,
+                &sensor_target,
+            ),
+            CatalogTargetMatch::Alternative
+        );
+        assert_eq!(
+            classify_catalog_target(&make_entry(Source::Project, 2), None, &rows, &sensor_target,),
+            CatalogTargetMatch::Alternative
+        );
         Ok(())
     }
 }

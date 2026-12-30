@@ -10,7 +10,7 @@ use super::App;
 use crate::kit::severity::Level;
 use crate::kit::toast::ToastAction;
 pub(crate) use crate::pcb_editor::{
-    apply_reroute_batch, plan_reroute_operations, reroute_outcome_toast,
+    PendingRerouteBatch, apply_reroute_batch, plan_reroute_operations, reroute_outcome_toast,
 };
 use sparksmith_core::interface::assembly_link::{
     analyze_resize, board_bounds, bounds_shift, outline_shift,
@@ -18,12 +18,12 @@ use sparksmith_core::interface::assembly_link::{
 use sparksmith_core::layout;
 use sparksmith_core::library::Outline;
 use sparksmith_core::model::board::BoardShape;
-use sparksmith_core::{Engine, Id, Project};
+use sparksmith_core::{Engine, Id, Operation, Project};
 use sparksmith_ui::frame::Side;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, Container, Surface};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 /// Tolerance for matching the pre-resize outline on undo.
 const UNDO_MATCH_EPS_MM: f64 = 1e-3;
@@ -56,14 +56,37 @@ impl ResizeBanner {
     }
 }
 
+type PlanResult = Result<(Vec<Operation>, Option<layout::autoroute::AutorouteReport>), String>;
+
+struct PendingPlan {
+    opening: u64,
+    expected_revision: u64,
+    rx: mpsc::Receiver<PlanResult>,
+}
+
+/// Outcome of polling the off-thread resize-reroute planner (`F5`).
+pub(crate) enum ResizeReroutePoll {
+    /// No planning job is running.
+    Idle,
+    /// Background planner is still running.
+    Running,
+    /// Background planner delivered an atomic batch bound to `expected_revision`.
+    Ready(Box<PendingRerouteBatch>),
+    /// Board revision or project opening changed while planning; stale batch discarded.
+    Stale,
+    /// Background planner failed or stopped unexpectedly.
+    Failed(String),
+}
+
 /// Observer tracking board outline changes and affected routed nets across
 /// document revisions.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ResizeReroute {
     opening: u64,
     content_revision: u64,
     last_project: Option<Arc<Project>>,
     banner: Option<ResizeBanner>,
+    pending_plan: Option<PendingPlan>,
 }
 
 impl ResizeReroute {
@@ -73,6 +96,7 @@ impl ResizeReroute {
             content_revision: engine.content_revision(),
             last_project: Some(engine.project_arc().clone()),
             banner: None,
+            pending_plan: None,
         }
     }
 
@@ -83,6 +107,7 @@ impl ResizeReroute {
         self.content_revision = engine.content_revision();
         self.last_project = Some(engine.project_arc().clone());
         self.banner = None;
+        self.pending_plan = None;
     }
 
     /// Currently active banner, if any.
@@ -90,15 +115,94 @@ impl ResizeReroute {
         self.banner.as_ref()
     }
 
+    /// Whether a background resize-reroute planner is currently running.
+    pub(crate) fn is_planning(&self) -> bool {
+        self.pending_plan.is_some()
+    }
+
     /// Dismiss the banner without mutating project copper.
     pub(crate) fn dismiss(&mut self) {
         self.banner = None;
+        self.pending_plan = None;
     }
 
     /// Dismiss the banner and advance the observer baseline to `engine` so the
     /// re-route edit itself never re-triggers the banner.
     pub(crate) fn dismiss_and_sync(&mut self, engine: &Engine) {
         self.reset(engine);
+    }
+
+    /// Spawn off-thread reroute planning against a cloned snapshot of `engine`
+    /// bound to its current `opening` and `revision` (`F5`).
+    pub(crate) fn start_planning(
+        &mut self,
+        engine: &Engine,
+        affected_nets: Vec<Id>,
+        wake: Option<egui::Context>,
+    ) -> Result<(), String> {
+        if self.pending_plan.is_some() {
+            return Ok(());
+        }
+        let opening = engine.opening();
+        let expected_revision = engine.revision();
+        let project = engine.project().clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("resize-reroute-plan".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let res = plan_reroute_operations(&project, &affected_nets, false);
+                let _ = tx.send(res);
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            }))
+            .map_err(|e| e.to_string())?;
+        self.pending_plan = Some(PendingPlan {
+            opening,
+            expected_revision,
+            rx,
+        });
+        Ok(())
+    }
+
+    /// Non-blocking poll for any in-flight off-thread resize-reroute plan (`F5`).
+    pub(crate) fn poll_planning(&mut self, engine: &Engine) -> ResizeReroutePoll {
+        let Some(pending) = self.pending_plan.take() else {
+            return ResizeReroutePoll::Idle;
+        };
+        if engine.opening() != pending.opening || engine.revision() != pending.expected_revision {
+            return ResizeReroutePoll::Stale;
+        }
+        match pending.rx.try_recv() {
+            Ok(Ok((ops, report))) => ResizeReroutePoll::Ready(Box::new(PendingRerouteBatch {
+                expected_revision: pending.expected_revision,
+                ops,
+                report,
+                refill_only: false,
+            })),
+            Ok(Err(err)) => ResizeReroutePoll::Failed(err),
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_plan = Some(pending);
+                ResizeReroutePoll::Running
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                ResizeReroutePoll::Failed("re-route planner stopped unexpectedly".into())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_plan_for_test(
+        &mut self,
+        opening: u64,
+        expected_revision: u64,
+        rx: mpsc::Receiver<PlanResult>,
+    ) {
+        self.pending_plan = Some(PendingPlan {
+            opening,
+            expected_revision,
+            rx,
+        });
     }
 
     /// Observe `engine` for opening or content-revision changes.
@@ -214,18 +318,6 @@ fn outline_matches_pre_resize(curr: &Project, banner: &ResizeBanner) -> bool {
     }
 }
 
-/// Unroute and re-route strictly `affected_nets` as a single atomic undoable
-/// edit on `engine`.
-pub(crate) fn reroute_nets(
-    engine: &mut Engine,
-    affected_nets: &[Id],
-) -> Result<Option<layout::autoroute::AutorouteReport>, String> {
-    let rev = engine.revision();
-    let (ops, report) = plan_reroute_operations(engine.project(), affected_nets, false)?;
-    apply_reroute_batch(engine, rev, ops)?;
-    Ok(report)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BannerAction {
     None,
@@ -234,6 +326,54 @@ enum BannerAction {
 }
 
 impl App {
+    /// Poll the off-thread resize-reroute worker and commit any delivered
+    /// [`PendingRerouteBatch`] atomically bound to `expected_revision` (`F5`).
+    pub(super) fn poll_resize_reroute(&mut self, ctx: &egui::Context) {
+        match self.resize_reroute.poll_planning(&self.engine) {
+            ResizeReroutePoll::Idle => {}
+            ResizeReroutePoll::Running => {
+                ctx.request_repaint();
+            }
+            ResizeReroutePoll::Ready(batch) => {
+                let before_rev = self.engine.revision();
+                let report = batch.report;
+                match apply_reroute_batch(&mut self.engine, batch.expected_revision, batch.ops) {
+                    Ok(_) => {
+                        self.resize_reroute.dismiss_and_sync(&self.engine);
+                        let (level, msg) = reroute_outcome_toast(
+                            "",
+                            "Refilled stale copper",
+                            report.as_ref(),
+                            batch.refill_only,
+                        );
+                        if self.engine.revision() != before_rev {
+                            self.say_with(level, msg, vec![ToastAction::Undo]);
+                        } else if level == Level::Warning {
+                            self.say(level, msg);
+                        }
+                    }
+                    Err(err) => {
+                        self.resize_reroute.dismiss_and_sync(&self.engine);
+                        self.say(Level::Error, format!("Can't re-route affected nets: {err}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            ResizeReroutePoll::Stale => {
+                self.say(
+                    Level::Warning,
+                    "Skipped re-route because the board changed while planning",
+                );
+                ctx.request_repaint();
+            }
+            ResizeReroutePoll::Failed(err) => {
+                self.resize_reroute.dismiss_and_sync(&self.engine);
+                self.say(Level::Error, format!("Can't re-route affected nets: {err}"));
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Draw the opt-in "Re-route affected nets" banner at the top of the PCB
     /// workspace when a major parametric board resize stretched or impacted
     /// routed nets.
@@ -244,6 +384,7 @@ impl App {
         badge: Option<egui::Rect>,
     ) {
         self.resize_reroute.observe(&self.engine);
+        let planning = self.resize_reroute.is_planning();
         let Some(banner) = self.resize_reroute.banner().cloned() else {
             return;
         };
@@ -303,14 +444,25 @@ impl App {
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = t.space_8;
-                        let label = ui.add(egui::Label::new(
-                            egui::RichText::new(&text).size(t.font_label).color(t.text),
-                        ));
-                        if !net_names.is_empty() {
-                            label.on_hover_text(format!("Affected nets: {net_names}"));
-                        }
-                        if ui_kit::button(ui, "Re-route affected nets", Button::Primary).clicked() {
-                            action = BannerAction::Reroute;
+                        if planning {
+                            ui.spinner();
+                            ui.add(egui::Label::new(
+                                egui::RichText::new("Planning reroute…")
+                                    .size(t.font_label)
+                                    .color(t.text),
+                            ));
+                        } else {
+                            let label = ui.add(egui::Label::new(
+                                egui::RichText::new(&text).size(t.font_label).color(t.text),
+                            ));
+                            if !net_names.is_empty() {
+                                label.on_hover_text(format!("Affected nets: {net_names}"));
+                            }
+                            if ui_kit::button(ui, "Re-route affected nets", Button::Primary)
+                                .clicked()
+                            {
+                                action = BannerAction::Reroute;
+                            }
                         }
                         if ui_kit::button(ui, "Dismiss", Button::Normal).clicked() {
                             action = BannerAction::Dismiss;
@@ -326,26 +478,13 @@ impl App {
                 ctx.request_repaint();
             }
             BannerAction::Reroute => {
-                let before_rev = self.engine.revision();
-                match reroute_nets(&mut self.engine, &banner.affected_nets) {
-                    Ok(report) => {
-                        self.resize_reroute.dismiss_and_sync(&self.engine);
-                        let (level, msg) = reroute_outcome_toast(
-                            "",
-                            "Refilled stale copper",
-                            report.as_ref(),
-                            false,
-                        );
-                        if self.engine.revision() != before_rev {
-                            self.say_with(level, msg, vec![ToastAction::Undo]);
-                        } else if level == Level::Warning {
-                            self.say(level, msg);
-                        }
-                    }
-                    Err(err) => {
-                        self.resize_reroute.dismiss_and_sync(&self.engine);
-                        self.say(Level::Error, format!("Can't re-route affected nets: {err}"));
-                    }
+                if let Err(err) = self.resize_reroute.start_planning(
+                    &self.engine,
+                    banner.affected_nets.clone(),
+                    Some(ctx.clone()),
+                ) {
+                    self.resize_reroute.dismiss_and_sync(&self.engine);
+                    self.say(Level::Error, format!("Can't start re-route planner: {err}"));
                 }
                 ctx.request_repaint();
             }
@@ -689,6 +828,9 @@ mod tests {
 
         let btn = ax.find(Role::Button, "Re-route affected nets")?;
         ax.click_at(btn.center());
+        ax.until("off-thread resize reroute finished", |ax| {
+            !ax.app.resize_reroute.is_planning() && ax.app.resize_reroute.banner().is_none()
+        })?;
         ax.settle();
 
         // Banner is dismissed.
@@ -853,5 +995,162 @@ mod tests {
         let (ok_level, ok_msg) = reroute_outcome_toast("", "Refilled", Some(&full), false);
         assert_eq!(ok_level, Level::Ok);
         assert_eq!(ok_msg, "Re-routed 2 affected nets");
+    }
+
+    #[test]
+    fn f5_off_thread_planning_delivers_atomic_batch_and_applies_in_one_undo_step() -> Fallible {
+        let (mut engine, net) = sketched_demo(true)?;
+        let mut observer = ResizeReroute::new(&engine);
+        let w = engine.project().board_size.x_nm.to_mm_f64();
+        apply(
+            &mut engine,
+            crate::pcb_editor::board_shape::operation(vec![set_param(
+                "width",
+                &format!("{} mm", w + 20.0),
+            )]),
+        )?;
+        assert!(observer.observe(&engine));
+        let affected_nets = observer
+            .banner()
+            .ok_or("expected banner")?
+            .affected_nets
+            .clone();
+        let rev_before = engine.revision();
+        let stretched_tracks = engine.project().tracks.clone();
+
+        observer.start_planning(&engine, affected_nets, None)?;
+        assert!(observer.is_planning());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let batch = loop {
+            match observer.poll_planning(&engine) {
+                ResizeReroutePoll::Ready(batch) => break batch,
+                ResizeReroutePoll::Running => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "off-thread resize reroute planner timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                ResizeReroutePoll::Idle => return Err("planner unexpectedly idle".into()),
+                ResizeReroutePoll::Stale => return Err("planner unexpectedly stale".into()),
+                ResizeReroutePoll::Failed(err) => return Err(err.into()),
+            }
+        };
+
+        assert!(!observer.is_planning());
+        assert_eq!(batch.expected_revision, rev_before);
+        assert!(!batch.ops.is_empty());
+        let applied = apply_reroute_batch(&mut engine, batch.expected_revision, batch.ops)?;
+        assert!(applied);
+        assert_eq!(engine.revision(), rev_before + 1);
+        assert_ne!(engine.project().tracks, stretched_tracks);
+        let unrouted = layout::checks(engine.project(), &Default::default())
+            .into_iter()
+            .filter(|f| {
+                f.code == "board.unrouted" && f.objects.contains(&ObjectRef::Net { id: net })
+            })
+            .count();
+        assert_eq!(unrouted, 0, "re-routed net must be fully connected");
+
+        // Single undo restores the exact pre-reroute copper.
+        engine.undo()?;
+        assert_eq!(engine.project().tracks, stretched_tracks);
+        Ok(())
+    }
+
+    #[test]
+    fn f5_off_thread_planning_discards_stale_batch_on_intervening_edit() -> Fallible {
+        let (mut engine, _net) = sketched_demo(true)?;
+        let mut observer = ResizeReroute::new(&engine);
+        let w = engine.project().board_size.x_nm.to_mm_f64();
+        apply(
+            &mut engine,
+            crate::pcb_editor::board_shape::operation(vec![set_param(
+                "width",
+                &format!("{} mm", w + 20.0),
+            )]),
+        )?;
+        assert!(observer.observe(&engine));
+        let affected_nets = observer
+            .banner()
+            .ok_or("expected banner")?
+            .affected_nets
+            .clone();
+        let planned_rev = engine.revision();
+        let tracks_before = engine.project().tracks.clone();
+
+        observer.start_planning(&engine, affected_nets, None)?;
+        assert!(observer.is_planning());
+
+        // Intervening edit advances the board revision while the background thread runs.
+        apply(
+            &mut engine,
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Edited while planning".into(),
+                },
+            ),
+        )?;
+        assert_eq!(engine.revision(), planned_rev + 1);
+
+        assert!(
+            matches!(observer.poll_planning(&engine), ResizeReroutePoll::Stale),
+            "intervening edit must invalidate the in-flight background reroute plan"
+        );
+        assert!(!observer.is_planning());
+        assert_eq!(engine.revision(), planned_rev + 1);
+        assert_eq!(engine.project().tracks, tracks_before);
+        Ok(())
+    }
+
+    #[test]
+    fn f5_banner_shows_planning_indicator_and_discards_stale_batch_in_ui() -> Fallible {
+        let (engine, _net) = sketched_demo(true)?;
+        let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
+        let w = ax.app.engine.project().board_size.x_nm.to_mm_f64();
+        apply(
+            &mut ax.app.engine,
+            crate::pcb_editor::board_shape::operation(vec![set_param(
+                "width",
+                &format!("{} mm", w + 20.0),
+            )]),
+        )?;
+        ax.settle();
+        assert!(ax.has(Role::Button, "Re-route affected nets"));
+
+        // Inject an in-flight background plan channel so the busy state is deterministic.
+        let (tx, rx) = mpsc::channel();
+        let rev_before = ax.app.engine.revision();
+        let tracks_before = ax.app.engine.project().tracks.clone();
+        ax.app
+            .resize_reroute
+            .inject_pending_plan_for_test(ax.app.engine.opening(), rev_before, rx);
+        ax.frame(vec![]);
+
+        assert!(
+            ax.texts.iter().any(|t| t == "Planning reroute…"),
+            "expected Planning reroute… indicator while worker runs: {:?}",
+            ax.texts
+        );
+        assert!(!ax.has(Role::Button, "Re-route affected nets"));
+        assert!(ax.has(Role::Button, "Dismiss"));
+
+        // Advance the board revision while planning is still in progress.
+        apply(
+            &mut ax.app.engine,
+            Operation::Schematic(
+                sparksmith_core::schematic::SchematicCommand::RenameProject {
+                    name: "Board edited mid-plan".into(),
+                },
+            ),
+        )?;
+        let _ = tx.send(Ok((Vec::new(), None)));
+        ax.settle();
+
+        assert!(!ax.app.resize_reroute.is_planning());
+        assert_eq!(ax.app.engine.revision(), rev_before + 1);
+        assert_eq!(ax.app.engine.project().tracks, tracks_before);
+        Ok(())
     }
 }

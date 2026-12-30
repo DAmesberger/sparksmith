@@ -1054,8 +1054,8 @@ impl App {
     /// Format the top-bar account / AI balance / honest board-sync chip label (F8).
     ///
     /// Never claims `"Synced"` from a clean local save alone; distinguishes
-    /// `"Saved locally"`, `"Uploaded"`, `"Remote changed"`, and `"Status unknown"`
-    /// both with and without a cached AI credit balance.
+    /// `"Unsaved changes"`, `"Saved locally"`, `"Uploaded"`, `"Remote changed"`,
+    /// and `"Status unknown"` both with and without a cached AI credit balance.
     pub(super) fn hub_status_chip_label(&self, handle: &str, balance: Option<&str>) -> String {
         let sync_suffix: Option<&'static str> =
             if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some() {
@@ -1077,10 +1077,29 @@ impl App {
     pub(super) fn hub_status_chip(&mut self, ui: &mut egui::Ui) {
         let signed_in = self.signed_in_handle();
         let is_signed_in = signed_in.is_some();
+        let sync_status = if is_signed_in
+            && self.project_sync.job.is_none()
+            && self.project_sync.hub_job.is_none()
+        {
+            self.active_board_sync_status()
+        } else {
+            None
+        };
         let (label, hover_text) = match signed_in {
             Some(handle) => (
                 self.hub_status_chip_label(&handle, None),
-                "Sparksmith Hub & Account",
+                match sync_status {
+                    Some(BoardSyncStatus::UnsavedChanges) => {
+                        "Sparksmith Hub & Account — unsaved local edits (save before uploading)"
+                    }
+                    Some(BoardSyncStatus::SavedLocally) => {
+                        "Sparksmith Hub & Account — saved locally, not yet uploaded to Hub"
+                    }
+                    Some(BoardSyncStatus::RemoteChanged) => {
+                        "Sparksmith Hub & Account — Sparksmith Hub has a newer revision"
+                    }
+                    _ => "Sparksmith Hub & Account",
+                },
             ),
             None => (
                 "Sign in".to_owned(),
@@ -1088,27 +1107,40 @@ impl App {
             ),
         };
         let t = Tokens::get();
+        let warn_style = (sync_status == Some(BoardSyncStatus::UnsavedChanges))
+            .then(|| sparksmith_ui::chat_cards::ChipTone::Warning.style(&t));
+        let text_color = warn_style.map_or(t.app_bar_text, |s| s.ink);
         let galley = ui.painter().layout_no_wrap(
             label.clone(),
             egui::FontId::proportional(t.font_small),
-            t.app_bar_text,
+            text_color,
         );
         let size = vec2(galley.size().x + t.space_16, t.control_height);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        let bg = if response.hovered() || response.has_focus() {
-            t.app_bar_hover
+        let (bg, border_color) = if let Some(style) = warn_style {
+            let fill = if response.hovered() || response.has_focus() {
+                style.fill.lerp_to_gamma(style.border, 0.12)
+            } else {
+                style.fill
+            };
+            (fill, style.border)
         } else {
-            t.app_bar_tab_active
+            let fill = if response.hovered() || response.has_focus() {
+                t.app_bar_hover
+            } else {
+                t.app_bar_tab_active
+            };
+            (fill, t.border)
         };
         ui.painter().rect(
             rect.shrink2(vec2(0.0, 2.0)),
             t.radius_sm,
             bg,
-            egui::Stroke::new(1.0, t.border),
+            egui::Stroke::new(1.0, border_color),
             egui::StrokeKind::Inside,
         );
         ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
+            .galley(rect.center() - galley.size() / 2.0, galley, text_color);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         if response.on_hover_text(hover_text).clicked() {
             if is_signed_in {
@@ -2102,6 +2134,13 @@ impl App {
                         kit::value_row(ui, "Project", &slug);
                         kit::value_row(ui, "Board", &board_label);
                         kit::value_row(ui, "Sync status", honest_sync_status.label());
+                        if honest_sync_status == BoardSyncStatus::UnsavedChanges {
+                            kit::status(
+                                ui,
+                                "Unsaved local edits are in memory — save locally before uploading to Sparksmith Hub.",
+                                kit::Tone::Warning,
+                            );
+                        }
                         if let Err(err) = &active_board_res {
                             kit::refusal(ui, err);
                         }
@@ -3789,7 +3828,14 @@ impl App {
         {
             let want = &expected_rev.to_string()[..8];
             let got = &loaded_rev.to_string()[..8];
-            missing.push(format!("requested revision {want} (loaded {got})"));
+            self.say(
+                Level::Warning,
+                format!(
+                    "Opened {} from Sparksmith Hub, but loaded revision {got} does not match requested revision {want}; review pin jump was not applied.",
+                    jump.label
+                ),
+            );
+            return;
         }
 
         match jump.view {
@@ -6562,9 +6608,17 @@ fn run_review_action_with_client(
         },
         ReviewAction::DeleteDoc {
             slug,
+            expected_id,
+            expected_version,
             expected_updated_at,
         } => match DocSlug::parse(&slug) {
-            Some(parsed) => match client.delete_doc(project, &parsed, expected_updated_at) {
+            Some(parsed) => match client.delete_doc(
+                project,
+                &parsed,
+                expected_id,
+                expected_version,
+                expected_updated_at,
+            ) {
                 Ok(()) => ReviewJobDone::DeletedDoc {
                     target_project: project.clone(),
                     target_board: board.clone(),
@@ -10837,8 +10891,9 @@ mod tests {
     }
 
     /// F1: Verify Desktop's review doc worker sends `create_only: true` on
-    /// Create, `expected_updated_at` on Edit and Delete, and that `409`
-    /// conflicts keep the user's open edit draft intact with conflict recovery.
+    /// Create, `expected_id` + `expected_version` (+ `expected_updated_at`) on
+    /// Edit and Delete, and that `409` conflicts keep the user's open edit
+    /// draft intact with conflict recovery.
     #[test]
     fn f1_doc_wire_preconditions_and_conflict_preserves_open_draft() -> Fallible {
         use sparksmith_assist::hub_review::DocWriteCondition;
@@ -10855,11 +10910,12 @@ mod tests {
 
         let created_doc_json = serde_json::json!({
             "doc": {
-                "id": 1,
+                "id": 42,
                 "slug": "power-tree",
                 "title": "Power Tree",
                 "body_md": "# Rails",
                 "author_email": "ada@acme.example",
+                "version": 1,
                 "created_at": 1000,
                 "updated_at": 2000,
                 "assets": []
@@ -10868,11 +10924,12 @@ mod tests {
         .to_string();
         let updated_doc_json = serde_json::json!({
             "doc": {
-                "id": 1,
+                "id": 42,
                 "slug": "power-tree",
                 "title": "Power Tree v2",
                 "body_md": "# Updated",
                 "author_email": "ada@acme.example",
+                "version": 2,
                 "created_at": 1000,
                 "updated_at": 3000,
                 "assets": []
@@ -10974,7 +11031,7 @@ mod tests {
         );
         assert!(matches!(r1, ReviewJobDone::SavedDoc { .. }));
 
-        // 2. Edit doc -> sends expected_updated_at: 2000.
+        // 2. Edit doc -> sends expected_id: 42, expected_version: 1, expected_updated_at: 2000.
         let r2 = run_review_action_with_client(
             &client,
             &project,
@@ -10985,12 +11042,16 @@ mod tests {
                 slug: "power-tree".into(),
                 title: "Power Tree v2".into(),
                 body_md: "# Updated".into(),
-                condition: DocWriteCondition::ExpectedUpdatedAt(2000),
+                condition: DocWriteCondition::ExpectedDoc {
+                    id: 42,
+                    version: 1,
+                    updated_at: Some(2000),
+                },
             },
         );
         assert!(matches!(r2, ReviewJobDone::SavedDoc { .. }));
 
-        // 3. Delete doc -> sends ?expected_updated_at=3000.
+        // 3. Delete doc -> sends ?expected_id=42&expected_version=2&expected_updated_at=3000.
         let r3 = run_review_action_with_client(
             &client,
             &project,
@@ -10999,6 +11060,8 @@ mod tests {
             1,
             ReviewAction::DeleteDoc {
                 slug: "power-tree".into(),
+                expected_id: 42,
+                expected_version: 2,
                 expected_updated_at: 3000,
             },
         );
@@ -11015,7 +11078,11 @@ mod tests {
                 slug: "power-tree".into(),
                 title: "My Unsaved Draft".into(),
                 body_md: "Keep this body open!".into(),
-                condition: DocWriteCondition::ExpectedUpdatedAt(2000),
+                condition: DocWriteCondition::ExpectedDoc {
+                    id: 42,
+                    version: 1,
+                    updated_at: Some(2000),
+                },
             },
         );
         assert!(matches!(
@@ -11057,6 +11124,8 @@ mod tests {
             1,
             ReviewAction::DeleteDoc {
                 slug: "power-tree".into(),
+                expected_id: 42,
+                expected_version: 1,
                 expected_updated_at: 2000,
             },
         );
@@ -11073,22 +11142,26 @@ mod tests {
         assert!(
             seen[0].starts_with("PUT /v1/projects/acme/flight-ctrl/docs/power-tree ")
                 && seen[0].contains("\"create_only\":true")
+                && !seen[0].contains("expected_id")
+                && !seen[0].contains("expected_version")
                 && !seen[0].contains("expected_updated_at"),
-            "create request must send create_only: true without expected_updated_at: {}",
+            "create request must send create_only: true without expected_* fields: {}",
             seen[0]
         );
         assert!(
             seen[1].starts_with("PUT /v1/projects/acme/flight-ctrl/docs/power-tree ")
+                && seen[1].contains("\"expected_id\":42")
+                && seen[1].contains("\"expected_version\":1")
                 && seen[1].contains("\"expected_updated_at\":2000")
                 && !seen[1].contains("create_only"),
-            "edit request must send expected_updated_at without create_only: {}",
+            "edit request must send expected_id, expected_version, and expected_updated_at without create_only: {}",
             seen[1]
         );
         assert!(
             seen[2].starts_with(
-                "DELETE /v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=3000 "
+                "DELETE /v1/projects/acme/flight-ctrl/docs/power-tree?expected_id=42&expected_version=2&expected_updated_at=3000 "
             ),
-            "delete request must send expected_updated_at query param: {}",
+            "delete request must send expected_id, expected_version, and expected_updated_at query params: {}",
             seen[2]
         );
 
@@ -11107,11 +11180,12 @@ mod tests {
         ));
         let epoch = ax.app.project_sync.project_epoch;
         ax.app.project_sync.review_state.active_doc = Some(ResearchDoc {
-            id: 1,
+            id: 42,
             slug: "power-tree".into(),
             title: "Power Tree".into(),
             body_md: "# Rails".into(),
             author_email: "ada@acme.example".into(),
+            version: 1,
             created_at: 1000,
             updated_at: 2000,
             assets: Vec::new(),
@@ -11345,6 +11419,114 @@ mod tests {
         Ok(())
     }
 
+    /// F3: When a deep link requests an explicit revision `rev = A` with
+    /// workspace/coordinates/refdes/note and the loaded board has `rev = B != A`,
+    /// Desktop keeps the opened board open, clears the pending jump, does NOT
+    /// apply any workspace switch / selection / spatial focus / note focus on
+    /// the wrong revision, and reports an honest revision-mismatch warning.
+    #[test]
+    fn f3_revision_mismatch_aborts_spatial_jump_and_warns_honestly() -> Fallible {
+        let _guard = ax_test_lock();
+        let tmp = tempfile::tempdir()?;
+
+        // Save a real board containing an actual component so we prove refdes
+        // selection is skipped on mismatch even when the designator exists.
+        let mut seed_ax = Ax::new(Workspace::Pcb)?;
+        let target_refdes = seed_ax
+            .app
+            .engine
+            .project()
+            .instances
+            .first()
+            .map(|inst| inst.designator.clone())
+            .ok_or("starter board has at least one instance")?;
+        let board_path = tmp.path().join("drone.sparksmith");
+        seed_ax.app.files.save_as_to(board_path.clone());
+        seed_ax.until("seed board saved", |ax| {
+            ax.app.files.path() == Some(board_path.as_path()) && !ax.app.files.dirty()
+        })?;
+        drop(seed_ax);
+
+        let rev_a_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rev_b_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let rev_b = SyncHash::parse(rev_b_hex).ok_or("rev B")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("drone").ok_or("proj")?,
+        };
+        let main_slug = SyncBoardSlug::main();
+
+        let mut ax = Ax::new(Workspace::Schematic)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.store_path_override = Some(tmp.path().join("project-sync.json"));
+
+        let link = deep_link::parse(&format!(
+            "sparksmith://open/project/acme/drone?board=main&rev={rev_a_hex}&note=77&view=pcb&x_nm=12500000&y_nm=-4200000&refdes={target_refdes}"
+        ))?;
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), link);
+
+        let rec_b = LocalSyncRecord::new_for_board(
+            pref,
+            main_slug.clone(),
+            rev_b,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(HubJobDone::OpenedProject {
+            label: "acme/drone".into(),
+            path: board_path.clone(),
+            record: Some(rec_b),
+            board: Some(main_slug),
+            revision: Some(rev_b),
+        })?;
+        ax.app.project_sync.hub_job = Some(("Opening…".into(), rx));
+        ax.app.poll_project_sync(&ax.ctx);
+
+        ax.until("mismatched revision board opened and jump cleared", |ax| {
+            ax.app.files.path() == Some(board_path.as_path())
+                && ax.app.project_sync.pending_spatial_jump.is_none()
+        })?;
+        ax.frame(vec![]);
+
+        // Board stays open, but NO workspace switch, selection, note focus, or spatial jump was applied.
+        assert_eq!(ax.app.files.path(), Some(board_path.as_path()));
+        assert_eq!(
+            ax.app.workspace,
+            Workspace::Schematic,
+            "revision mismatch must NOT switch workspace to PCB"
+        );
+        assert!(
+            ax.app.pcb.selected().is_empty(),
+            "revision mismatch must NOT select component '{target_refdes}' on PCB"
+        );
+        assert!(
+            ax.app.schematic.selected_objects(&ax.app.engine).is_empty(),
+            "revision mismatch must NOT select component '{target_refdes}' on Schematic"
+        );
+        assert_eq!(
+            ax.app.project_sync.review_state.selected_note_id, None,
+            "revision mismatch must NOT focus review note #77"
+        );
+        assert_eq!(
+            ax.app.project_sync.pending_note_focus, None,
+            "revision mismatch must NOT queue pending note focus"
+        );
+        assert!(
+            ax.texts.iter().any(|t| {
+                t.contains("bbbbbbbb")
+                    && t.contains("aaaaaaaa")
+                    && t.contains("jump was not applied")
+            }),
+            "expected honest revision-mismatch warning toast: {:?}",
+            ax.texts
+        );
+        Ok(())
+    }
+
     /// F8: Verify honest per-board sync status and top-bar chip labels across:
     /// uploaded, local save without upload, failed upload, offline reopen,
     /// remote newer revision, and AI balance refresh.
@@ -11435,7 +11617,7 @@ mod tests {
         );
         ax.find(Role::Button, "@alice · €17.00 · Uploaded")?;
 
-        // 2. Local edit + local save WITHOUT upload -> clean file MUST show "Saved locally" (never "Synced" or "Uploaded"!).
+        // 2. Local edit BEFORE saving -> dirty file MUST show "Unsaved changes" (distinct from "Saved locally"!).
         ax.app.engine.apply(
             ax.app.engine.revision(),
             Operation::Schematic(SchematicCommand::RenameProject {
@@ -11443,6 +11625,24 @@ mod tests {
             }),
         )?;
         ax.settle();
+
+        assert!(ax.app.files.dirty(), "file has unsaved in-memory edits");
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::UnsavedChanges),
+            "dirty edited board before local save must report UnsavedChanges"
+        );
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", None),
+            "@alice · Unsaved changes"
+        );
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", Some("€17.00")),
+            "@alice · €17.00 · Unsaved changes"
+        );
+        ax.find(Role::Button, "@alice · €17.00 · Unsaved changes")?;
+
+        // 2b. Local save WITHOUT upload -> clean file transitions to "Saved locally" (never "Synced" or "Uploaded"!).
         ax.app.files.request(crate::file_ui::Action::Save);
         ax.until("local save finished", |ax| !ax.app.files.dirty())?;
         ax.settle();
@@ -11471,7 +11671,7 @@ mod tests {
             "failed upload must stay SavedLocally"
         );
 
-        // 4. Reopen offline (record hash matches disk, no remote head observed in session) -> StatusUnknown!
+        // 3b. Uploading the saved local file transitions cleanly to Uploaded!
         let hash_v2 = hash_local_file(&file_path)?;
         let rec_v2 = LocalSyncRecord::new_for_board_with_local_hash(
             pref.clone(),
@@ -11484,6 +11684,34 @@ mod tests {
             1_765_000_100,
             false,
         );
+        let epoch = ax.app.project_sync.project_epoch;
+        let (tx_up2, rx_up2) = mpsc::channel();
+        tx_up2.send(JobDone::Uploaded {
+            target_project: pref.clone(),
+            board: main_slug.clone(),
+            opening_epoch: epoch,
+            record: rec_v2.clone(),
+            revisions: Vec::new(),
+            share_url: None,
+            generated_recovery: None,
+            public_fab_zip_error: None,
+            claimed_publisher: None,
+        })?;
+        ax.app.project_sync.job = Some(("Uploading…".into(), rx_up2));
+        ax.app.poll_project_sync(&ax.ctx);
+        ax.settle();
+        assert_eq!(
+            ax.app.active_board_sync_status(),
+            Some(BoardSyncStatus::Uploaded),
+            "successful upload after local save must report Uploaded"
+        );
+        assert_eq!(
+            ax.app.hub_status_chip_label("@alice", Some("€17.00")),
+            "@alice · €17.00 · Uploaded"
+        );
+        ax.find(Role::Button, "@alice · €17.00 · Uploaded")?;
+
+        // 4. Reopen offline (record hash matches disk, no remote head observed in session) -> StatusUnknown!
         ax.app.project_sync.persist_sync_record(&file_path, &rec_v2);
         ax.app.project_sync.reset_for(Some(file_path.clone()));
         ax.app.assistant.account_ai = None;

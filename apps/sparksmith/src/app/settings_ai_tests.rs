@@ -1754,6 +1754,122 @@ fn f4_telemetry_consent_controls_are_separate_default_off_and_disclose_stored_co
     Ok(())
 }
 
+/// F4: Legacy `extended_telemetry: true` must NEVER be inherited into metrics
+/// or full conversation trace consent when `ai-telemetry-consent.json` is
+/// missing, corrupt, or unreadable; users must explicitly opt in under the new
+/// disclosure, and `AssistSettings.extended_telemetry` stays reconciled to
+/// `false` until then.
+#[test]
+fn f4_legacy_extended_telemetry_requires_explicit_reconfirmation() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path();
+
+    // 1. Missing consent file + legacy_extended = true -> both OFF.
+    assert_eq!(
+        read_telemetry_consent(Some(config), true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+    assert_eq!(
+        read_telemetry_consent(None, true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+
+    // 2. Legacy settings.json with extended_telemetry=true and no consent file:
+    //    State::read keeps both switches OFF and reconciles settings.json to false.
+    stored::write(
+        &stored::user_file(config),
+        &AssistSettings {
+            extended_telemetry: true,
+            ..AssistSettings::default()
+        },
+    )?;
+    let mut page = read_page(config);
+    let state = page.state();
+    assert_eq!(
+        state.telemetry_consent,
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+    assert!(
+        !state
+            .settings
+            .as_ref()
+            .map_err(Clone::clone)?
+            .extended_telemetry,
+        "legacy extended_telemetry must be reconciled to false without explicit consent"
+    );
+    let persisted = stored::read(&stored::user_file(config))?;
+    assert!(
+        !persisted.extended_telemetry,
+        "persisted AssistSettings.extended_telemetry must be reconciled to false"
+    );
+
+    // 3. Corrupt JSON in ai-telemetry-consent.json + legacy_extended = true -> both OFF.
+    let consent_path = config.join(TELEMETRY_CONSENT_FILE);
+    std::fs::write(&consent_path, b"{not valid json")?;
+    assert_eq!(
+        read_telemetry_consent(Some(config), true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+
+    // Non-object JSON + legacy_extended = true -> both OFF.
+    std::fs::write(&consent_path, b"true")?;
+    assert_eq!(
+        read_telemetry_consent(Some(config), true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+
+    // 4. Unreadable consent file (directory at file path) + legacy_extended = true -> both OFF.
+    std::fs::remove_file(&consent_path)?;
+    std::fs::create_dir(&consent_path)?;
+    assert_eq!(
+        read_telemetry_consent(Some(config), true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+    std::fs::remove_dir(&consent_path)?;
+
+    // 5. Explicit opt-in persisted in ai-telemetry-consent.json loads accurately.
+    let metrics_only = TelemetryConsent {
+        metrics_only: true,
+        full_trace: false,
+    };
+    write_telemetry_consent(config, metrics_only)?;
+    assert_eq!(read_telemetry_consent(Some(config), false), metrics_only);
+    assert_eq!(read_telemetry_consent(Some(config), true), metrics_only);
+
+    let full_only = TelemetryConsent {
+        metrics_only: false,
+        full_trace: true,
+    };
+    write_telemetry_consent(config, full_only)?;
+    assert_eq!(read_telemetry_consent(Some(config), false), full_only);
+
+    let both_on = TelemetryConsent {
+        metrics_only: true,
+        full_trace: true,
+    };
+    write_telemetry_consent(config, both_on)?;
+    assert_eq!(read_telemetry_consent(Some(config), false), both_on);
+    Ok(())
+}
+
 /// F20: Opening Settings › AI via Home "Set up AI…" presents Sparksmith account
 /// sign-in and Own API key side by side without stealing focus into the API key
 /// box, and remembers explicit provider choices across close/reopen.

@@ -3982,7 +3982,16 @@ fn xr1_e2ee_envelope_version_2_rejects_v1_with_version_error() -> Fallible {
 
 #[test]
 fn f1_guarded_research_doc_upsert_and_delete_wire_contract() -> Fallible {
-    use crate::review::{DeleteDocQuery, DocWriteCondition, UpsertDocRequest};
+    use crate::review::{
+        DeleteDocQuery, DocPrecondition, DocWriteCondition, ResearchDoc, UpsertDocRequest,
+    };
+
+    // 0. ResearchDoc carries monotonic `version` (omitted only in legacy payloads -> 0).
+    let versioned_doc_json = r##"{"id":42,"slug":"power-tree","title":"Power Tree","body_md":"# Rails","author_email":"bob@acme.com","version":3,"created_at":1765200100,"updated_at":1765200200,"assets":[]}"##;
+    let versioned_doc: ResearchDoc = serde_json::from_str(versioned_doc_json)?;
+    assert_eq!(versioned_doc.id, 42);
+    assert_eq!(versioned_doc.version, 3);
+    assert_eq!(serde_json::to_string(&versioned_doc)?, versioned_doc_json);
 
     // 1. Create-only request matches Hub's PutDocRequest wire JSON exactly.
     let create = UpsertDocRequest::create("Power Tree", "# Rails");
@@ -3997,55 +4006,117 @@ fn f1_guarded_research_doc_upsert_and_delete_wire_contract() -> Fallible {
         create
     );
 
-    // 2. Version-guarded update matches Hub's PutDocRequest wire JSON exactly.
-    let update = UpsertDocRequest::update("Power Tree", "# Updated", 1_765_200_200);
+    // 2. Identity + version-guarded update matches Hub's PutDocRequest wire JSON exactly.
+    let update = UpsertDocRequest::update("Power Tree", "# Updated", 42, 3, 1_765_200_200);
     assert_eq!(
         update.check()?,
-        DocWriteCondition::ExpectedUpdatedAt(1_765_200_200)
+        DocWriteCondition::ExpectedDoc {
+            id: 42,
+            version: 3,
+            updated_at: Some(1_765_200_200),
+        }
     );
     let update_json = serde_json::to_string(&update)?;
     assert_eq!(
         update_json,
-        r##"{"title":"Power Tree","body_md":"# Updated","expected_updated_at":1765200200}"##
+        r##"{"title":"Power Tree","body_md":"# Updated","expected_id":42,"expected_version":3,"expected_updated_at":1765200200}"##
     );
     assert_eq!(
         serde_json::from_str::<UpsertDocRequest>(&update_json)?,
         update
     );
 
-    // 3. `expected_version` is accepted as a wire alias on deserialize and normalizes to `expected_updated_at`.
-    let from_alias: UpsertDocRequest = serde_json::from_str(
-        r##"{"title":"Power Tree","body_md":"# Updated","expected_version":1765200200}"##,
+    // 2b. `expected_id` + `expected_version` without `expected_updated_at` is valid;
+    // `expected_version` and `expected_updated_at` are strictly distinct fields.
+    let id_ver_only: UpsertDocRequest = serde_json::from_str(
+        r##"{"title":"Power Tree","body_md":"# Updated","expected_id":42,"expected_version":3}"##,
     )?;
-    assert_eq!(from_alias, update);
+    assert_eq!(
+        id_ver_only.check()?,
+        DocWriteCondition::ExpectedDoc {
+            id: 42,
+            version: 3,
+            updated_at: None,
+        }
+    );
+    assert_eq!(id_ver_only.expected_updated_at, None);
 
-    // 4. Unguarded or contradictory requests are rejected by check().
-    let unguarded: UpsertDocRequest =
-        serde_json::from_str(r##"{"title":"Power Tree","body_md":"# Stale"}"##)?;
-    assert!(matches!(unguarded.check(), Err(Error::Invalid(_))));
-    let both = UpsertDocRequest {
-        title: "Power Tree".into(),
-        body_md: "# Both".into(),
-        create_only: true,
-        expected_updated_at: Some(1_765_200_200),
-    };
-    assert!(matches!(both.check(), Err(Error::Invalid(_))));
+    // 3. Unguarded, timestamp-only, partial, zero, or contradictory requests are rejected.
+    for bad_json in [
+        r##"{"title":"Power Tree","body_md":"# Stale"}"##,
+        r##"{"title":"Power Tree","body_md":"# TsOnly","expected_updated_at":1765200200}"##,
+        r##"{"title":"Power Tree","body_md":"# VerOnly","expected_version":3}"##,
+        r##"{"title":"Power Tree","body_md":"# IdOnly","expected_id":42}"##,
+        r##"{"title":"Power Tree","body_md":"# ZeroId","expected_id":0,"expected_version":3}"##,
+        r##"{"title":"Power Tree","body_md":"# ZeroVer","expected_id":42,"expected_version":0}"##,
+        r##"{"title":"Power Tree","body_md":"# BothId","create_only":true,"expected_id":42}"##,
+        r##"{"title":"Power Tree","body_md":"# BothVer","create_only":true,"expected_version":3}"##,
+        r##"{"title":"Power Tree","body_md":"# BothTs","create_only":true,"expected_updated_at":1765200200}"##,
+    ] {
+        let req: UpsertDocRequest = serde_json::from_str(bad_json)?;
+        assert!(
+            matches!(req.check(), Err(Error::Invalid(_))),
+            "expected Invalid for {bad_json}"
+        );
+    }
     let empty_title = UpsertDocRequest::create("   ", "# Body");
     assert!(matches!(empty_title.check(), Err(Error::Invalid(_))));
 
-    // 5. Version-guarded delete query formats `?expected_updated_at=<u64>` and refuses missing version.
-    let del = DeleteDocQuery::if_updated_at(1_765_200_200);
-    assert_eq!(del.check()?, 1_765_200_200);
+    // 4. Identity + version-guarded delete query formats
+    // `?expected_id=<id>&expected_version=<ver>&expected_updated_at=<ts>` and refuses
+    // missing, zero, or timestamp-only preconditions.
+    let del = DeleteDocQuery::if_doc(42, 3, 1_765_200_200);
+    assert_eq!(
+        del.check()?,
+        DocPrecondition {
+            id: 42,
+            version: 3,
+            updated_at: Some(1_765_200_200),
+        }
+    );
     assert_eq!(
         del.append_to_path("/v1/projects/acme/flight-ctrl/docs/power-tree"),
-        "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200200"
+        "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_id=42&expected_version=3&expected_updated_at=1765200200"
     );
-    assert!(matches!(
-        DeleteDocQuery::default().check(),
-        Err(Error::Invalid(_))
-    ));
-    let del_alias: DeleteDocQuery = serde_json::from_str(r#"{"expected_version":1765200200}"#)?;
-    assert_eq!(del_alias, del);
+    let del_id_ver_only: DeleteDocQuery =
+        serde_json::from_str(r#"{"expected_id":42,"expected_version":3}"#)?;
+    assert_eq!(
+        del_id_ver_only.check()?,
+        DocPrecondition {
+            id: 42,
+            version: 3,
+            updated_at: None,
+        }
+    );
+    assert_eq!(
+        del_id_ver_only.append_to_path("/v1/projects/acme/flight-ctrl/docs/power-tree"),
+        "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_id=42&expected_version=3"
+    );
+    for bad_del in [
+        DeleteDocQuery::default(),
+        DeleteDocQuery {
+            expected_id: None,
+            expected_version: None,
+            expected_updated_at: Some(1_765_200_200),
+        },
+        DeleteDocQuery {
+            expected_id: Some(42),
+            expected_version: None,
+            expected_updated_at: Some(1_765_200_200),
+        },
+        DeleteDocQuery {
+            expected_id: None,
+            expected_version: Some(3),
+            expected_updated_at: Some(1_765_200_200),
+        },
+        DeleteDocQuery::if_doc(0, 3, 1_765_200_200),
+        DeleteDocQuery::if_doc(42, 0, 1_765_200_200),
+    ] {
+        assert!(
+            matches!(bad_del.check(), Err(Error::Invalid(_))),
+            "expected Invalid for {bad_del:?}"
+        );
+    }
 
     Ok(())
 }

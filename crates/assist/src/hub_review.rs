@@ -31,12 +31,12 @@ pub use sparksmith_hub_contract::issues::{
 pub use sparksmith_hub_contract::publish::{EntryId, EntryRef, Page};
 pub use sparksmith_hub_contract::review::{
     CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DeleteDocQuery, DocAsset,
-    DocAssetReply, DocSlug, DocWriteCondition, NoteReply, NoteReplyEnvelope, NoteSeverity,
-    NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView, ProjectNote, ProjectNoteReply,
-    ProjectNotesReply, ProjectReview, ProjectReviewReply, ProjectReviewsQuery, ProjectReviewsReply,
-    ResearchDoc, ResearchDocReply, ResearchDocSummary, ResearchDocsReply, ReviewDecision,
-    ReviewDiscipline, UpdateNoteStatusRequest, UpsertDocRequest, WorkspaceReviewCounts,
-    WorkspaceRole, WorkspaceSummary,
+    DocAssetReply, DocPrecondition, DocSlug, DocWriteCondition, NoteReply, NoteReplyEnvelope,
+    NoteSeverity, NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView, ProjectNote,
+    ProjectNoteReply, ProjectNotesReply, ProjectReview, ProjectReviewReply, ProjectReviewsQuery,
+    ProjectReviewsReply, ResearchDoc, ResearchDocReply, ResearchDocSummary, ResearchDocsReply,
+    ReviewDecision, ReviewDiscipline, UpdateNoteStatusRequest, UpsertDocRequest,
+    WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary,
 };
 
 /// Default silence timeout for Hub workspace/review/org HTTP requests.
@@ -616,7 +616,7 @@ impl HubReviewClient {
     }
 
     /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` (`Editor+`, max 512 KiB)
-    /// guarded by an explicit [`DocWriteCondition`] (`CreateOnly` or `ExpectedUpdatedAt`).
+    /// guarded by an explicit [`DocWriteCondition`] (`CreateOnly` or `ExpectedDoc`).
     pub fn upsert_doc(
         &self,
         project: &ProjectRef,
@@ -663,14 +663,19 @@ impl HubReviewClient {
         self.upsert_doc(project, slug, title, body_md, DocWriteCondition::CreateOnly)
     }
 
-    /// Update an existing research document guarded by its last loaded
-    /// `updated_at` timestamp (refusing concurrent edits with `409 doc.conflict`).
+    /// Update an existing research document guarded by its immutable document
+    /// `expected_id`, monotonic `expected_version`, and `expected_updated_at`
+    /// timestamp (refusing deleted/recreated or concurrent edits with
+    /// `409 doc.conflict`).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_doc(
         &self,
         project: &ProjectRef,
         slug: &DocSlug,
         title: &str,
         body_md: &str,
+        expected_id: u64,
+        expected_version: u64,
         expected_updated_at: u64,
     ) -> Result<ResearchDoc, HubError> {
         self.upsert_doc(
@@ -678,20 +683,28 @@ impl HubReviewClient {
             slug,
             title,
             body_md,
-            DocWriteCondition::ExpectedUpdatedAt(expected_updated_at),
+            DocWriteCondition::ExpectedDoc {
+                id: expected_id,
+                version: expected_version,
+                updated_at: Some(expected_updated_at),
+            },
         )
     }
 
-    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}?expected_updated_at={expected_updated_at}` (`Editor+`)
-    /// guarded by the document's last loaded `updated_at` timestamp.
+    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}?expected_id=...&expected_version=...&expected_updated_at=...`
+    /// (`Editor+`) guarded by the document's immutable `id`, monotonic `version`,
+    /// and `updated_at` timestamp.
     pub fn delete_doc(
         &self,
         project: &ProjectRef,
         slug: &DocSlug,
+        expected_id: u64,
+        expected_version: u64,
         expected_updated_at: u64,
     ) -> Result<(), HubError> {
         let route = Route::DeleteProjectDoc(project.clone(), slug.clone());
-        let query = DeleteDocQuery::if_updated_at(expected_updated_at);
+        let query = DeleteDocQuery::if_doc(expected_id, expected_version, expected_updated_at);
+        query.check().map_err(|e| HubError::Config(e.to_string()))?;
         let target = query.append_to_path(&route.path());
         let _ =
             self.transport
@@ -1182,7 +1195,7 @@ mod tests {
         );
         let docs_list_json = r#"{ "docs": [{ "id": 1, "slug": "power-tree", "title": "Power Tree", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "asset_count": 1 }] }"#;
         let doc_json = format!(
-            r##"{{ "doc": {{ "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "# Rails", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "assets": [{{ "id": 9, "hash": "{SAMPLE_SHA}", "filename": "report.pdf", "content_type": "application/pdf", "bytes": 4, "created_at": 1765200200 }}] }} }}"##
+            r##"{{ "doc": {{ "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "# Rails", "author_email": "bob@acme.com", "version": 2, "created_at": 1765200100, "updated_at": 1765200200, "assets": [{{ "id": 9, "hash": "{SAMPLE_SHA}", "filename": "report.pdf", "content_type": "application/pdf", "bytes": 4, "created_at": 1765200200 }}] }} }}"##
         );
         let asset_created_json = format!(
             r#"{{ "asset": {{ "id": 9, "hash": "{SAMPLE_SHA}", "filename": "report.pdf", "content_type": "application/pdf", "bytes": 4, "created_at": 1765200200 }} }}"#
@@ -1267,13 +1280,18 @@ mod tests {
         assert_eq!(docs.len(), 1);
         let doc = client.get_doc(&pref, &slug)?;
         assert_eq!(doc.assets.len(), 1);
+        assert_eq!(doc.version, 2);
 
         let err = match client.upsert_doc(
             &pref,
             &slug,
             "Power Tree",
             "# Updated",
-            DocWriteCondition::ExpectedUpdatedAt(doc.updated_at),
+            DocWriteCondition::ExpectedDoc {
+                id: doc.id,
+                version: doc.version,
+                updated_at: Some(doc.updated_at),
+            },
         ) {
             Err(e) => e,
             Ok(_) => return Err("expected 403 collab.read_only".into()),
@@ -1285,7 +1303,7 @@ mod tests {
         assert_eq!(asset.id, 9);
         let bytes = client.download_doc_asset(&pref, &slug, 9)?;
         assert_eq!(bytes, b"%PDF");
-        client.delete_doc(&pref, &slug, doc.updated_at)?;
+        client.delete_doc(&pref, &slug, doc.id, doc.version, doc.updated_at)?;
 
         let recorded = handle.join().map_err(|_| "server thread panicked")?;
         assert_eq!(recorded.len(), 14);
@@ -1307,13 +1325,13 @@ mod tests {
         );
         assert_eq!(
             recorded[10].body,
-            br##"{"title":"Power Tree","body_md":"# Updated","expected_updated_at":1765200200}"##
+            br##"{"title":"Power Tree","body_md":"# Updated","expected_id":1,"expected_version":2,"expected_updated_at":1765200200}"##
         );
         assert_eq!(
             (recorded[13].method.as_str(), recorded[13].target.as_str()),
             (
                 "DELETE",
-                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200200"
+                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_id=1&expected_version=2&expected_updated_at=1765200200"
             )
         );
         assert!(
@@ -1503,7 +1521,7 @@ mod tests {
 
     #[test]
     fn guarded_doc_create_update_conflict_and_delete_wire_exact() -> TestResult {
-        let doc_v1 = r##"{ "doc": { "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "v1", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200100, "assets": [] } }"##;
+        let doc_v1 = r##"{ "doc": { "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "v1", "author_email": "bob@acme.com", "version": 1, "created_at": 1765200100, "updated_at": 1765200100, "assets": [] } }"##;
         let slug_exists =
             r#"{ "error": { "code": "doc.slug_exists", "message": "Slug exists." } }"#;
         let doc_conflict =
@@ -1520,8 +1538,10 @@ mod tests {
         let pref = sample_project()?;
         let slug = DocSlug::parse("power-tree").ok_or("slug")?;
 
-        // 1. Create sends create_only: true.
+        // 1. Create sends create_only: true and parses monotonic version.
         let created = client.create_doc(&pref, &slug, "Power Tree", "v1")?;
+        assert_eq!(created.id, 1);
+        assert_eq!(created.version, 1);
         assert_eq!(created.updated_at, 1_765_200_100);
 
         // 2. Duplicate create surfaces 409 doc.slug_exists.
@@ -1531,29 +1551,74 @@ mod tests {
             .ok_or("expected 409 doc.slug_exists")?;
         assert!(dup_err.is_doc_slug_exists());
 
-        // 3. Stale update sends expected_updated_at and surfaces 409 doc.conflict.
+        // 3. Stale update sends expected_id + expected_version + expected_updated_at
+        //    and surfaces 409 doc.conflict.
         let stale_err = client
-            .update_doc(&pref, &slug, "Power Tree", "stale", 1_765_200_099)
+            .update_doc(&pref, &slug, "Power Tree", "stale", 1, 1, 1_765_200_100)
             .err()
             .ok_or("expected 409 doc.conflict")?;
         assert!(stale_err.is_doc_conflict());
 
-        // 4. Stale delete sends ?expected_updated_at=... and surfaces 409 doc.conflict.
+        // 4. Stale delete sends ?expected_id=...&expected_version=...&expected_updated_at=...
+        //    and surfaces 409 doc.conflict.
         let del_err = client
-            .delete_doc(&pref, &slug, 1_765_200_099)
+            .delete_doc(&pref, &slug, 1, 1, 1_765_200_100)
             .err()
             .ok_or("expected 409 doc.conflict on delete")?;
         assert!(del_err.is_doc_conflict());
 
-        // 5. Unguarded UpsertDocRequest is refused client-side before any HTTP call.
-        let unguarded = UpsertDocRequest {
-            title: "Power Tree".into(),
-            body_md: "unguarded".into(),
-            create_only: false,
-            expected_updated_at: None,
-        };
+        // 5. Unguarded, timestamp-only, partial, and zero-id/version UpsertDocRequest
+        //    and DeleteDocQuery payloads are refused client-side before any HTTP call.
+        for bad_req in [
+            UpsertDocRequest {
+                title: "Power Tree".into(),
+                body_md: "unguarded".into(),
+                create_only: false,
+                expected_id: None,
+                expected_version: None,
+                expected_updated_at: None,
+            },
+            UpsertDocRequest {
+                title: "Power Tree".into(),
+                body_md: "timestamp-only".into(),
+                create_only: false,
+                expected_id: None,
+                expected_version: None,
+                expected_updated_at: Some(1_765_200_100),
+            },
+            UpsertDocRequest {
+                title: "Power Tree".into(),
+                body_md: "id-only".into(),
+                create_only: false,
+                expected_id: Some(1),
+                expected_version: None,
+                expected_updated_at: Some(1_765_200_100),
+            },
+            UpsertDocRequest {
+                title: "Power Tree".into(),
+                body_md: "version-only".into(),
+                create_only: false,
+                expected_id: None,
+                expected_version: Some(1),
+                expected_updated_at: Some(1_765_200_100),
+            },
+            UpsertDocRequest::update("Power Tree", "zero-id", 0, 1, 1_765_200_100),
+            UpsertDocRequest::update("Power Tree", "zero-ver", 1, 0, 1_765_200_100),
+        ] {
+            assert!(
+                matches!(
+                    client.upsert_doc_request(&pref, &slug, &bad_req),
+                    Err(HubError::Config(_))
+                ),
+                "expected local Config error for {bad_req:?}"
+            );
+        }
         assert!(matches!(
-            client.upsert_doc_request(&pref, &slug, &unguarded),
+            client.delete_doc(&pref, &slug, 0, 1, 1_765_200_100),
+            Err(HubError::Config(_))
+        ));
+        assert!(matches!(
+            client.delete_doc(&pref, &slug, 1, 0, 1_765_200_100),
             Err(HubError::Config(_))
         ));
 
@@ -1565,13 +1630,13 @@ mod tests {
         );
         assert_eq!(
             recorded[2].body,
-            br#"{"title":"Power Tree","body_md":"stale","expected_updated_at":1765200099}"#
+            br#"{"title":"Power Tree","body_md":"stale","expected_id":1,"expected_version":1,"expected_updated_at":1765200100}"#
         );
         assert_eq!(
             (recorded[3].method.as_str(), recorded[3].target.as_str()),
             (
                 "DELETE",
-                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_updated_at=1765200099"
+                "/v1/projects/acme/flight-ctrl/docs/power-tree?expected_id=1&expected_version=1&expected_updated_at=1765200100"
             )
         );
         Ok(())
