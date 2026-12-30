@@ -1870,6 +1870,238 @@ fn f4_legacy_extended_telemetry_requires_explicit_reconfirmation() -> Fallible {
     Ok(())
 }
 
+/// F4: Every Desktop AI sender (chat turns in `assistant_host` and prompt/plugin
+/// workflow runs in `assistant_run`) MUST read telemetry consent exclusively
+/// from `ai-telemetry-consent.json`, even when legacy `settings.json` still has
+/// `"extended_telemetry": true` on disk and cannot be rewritten (e.g. read-only).
+#[test]
+fn f4_all_senders_ignore_stale_legacy_extended_telemetry_even_when_settings_unwritable() -> Fallible
+{
+    let dir = tempfile::tempdir()?;
+    let config = dir.path();
+    let settings_file = stored::user_file(config);
+
+    // Seed legacy settings.json with extended_telemetry: true and NO consent file.
+    stored::write(
+        &settings_file,
+        &AssistSettings {
+            extended_telemetry: true,
+            ..AssistSettings::default()
+        },
+    )?;
+
+    // Make both settings.json and its parent `assist/` directory read-only so any
+    // best-effort atomic_write reconciliation fails and leaves stale
+    // `"extended_telemetry": true` on disk, while `<config>/ai-telemetry-consent.json`
+    // in the parent `<config>/` folder remains writable.
+    let assist_dir = settings_file
+        .parent()
+        .ok_or("settings_file has parent dir")?
+        .to_path_buf();
+    let mut file_perms = std::fs::metadata(&settings_file)?.permissions();
+    file_perms.set_readonly(true);
+    std::fs::set_permissions(&settings_file, file_perms)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&assist_dir, std::fs::Permissions::from_mode(0o555))?;
+    }
+
+    // Ensure permissions are restored before TempDir cleanup even if an assertion fails.
+    struct RestoreWritable {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+    impl Drop for RestoreWritable {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755));
+                let _ =
+                    std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o644));
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(meta) = std::fs::metadata(&self.file) {
+                    let mut p = meta.permissions();
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&self.file, p);
+                }
+            }
+        }
+    }
+    let _restore = RestoreWritable {
+        dir: assist_dir,
+        file: settings_file.clone(),
+    };
+
+    // Even after State::read runs (and its best-effort rewrite fails), legacy settings.json
+    // still contains extended_telemetry=true on disk, while consent MUST remain OFF.
+    let mut page = read_page(config);
+    assert_eq!(
+        page.state().telemetry_consent,
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+    assert!(
+        stored::read(&settings_file)?.extended_telemetry,
+        "test precondition: read-only legacy settings.json still has extended_telemetry=true"
+    );
+    assert_eq!(
+        read_telemetry_consent(Some(config), true),
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        }
+    );
+
+    // 1. Both assistant_host (chat turns) AND assistant_run (prompt/plugin runs) MUST
+    //    set extended_telemetry = false when ai-telemetry-consent.json is absent.
+    let chat_headers = crate::app::assistant_host::build_chat_harness_headers(
+        Some(config),
+        false,
+        "run-1".into(),
+        1,
+        None,
+        "guided".into(),
+        Some("converged".into()),
+    );
+    assert!(
+        !chat_headers.extended_telemetry,
+        "assistant_host must never send extended_telemetry from stale legacy settings.json"
+    );
+    assert_eq!(chat_headers.stop_reason, None);
+
+    let run_headers = crate::app::assistant_run::build_run_harness_headers(
+        Some(config),
+        false,
+        "run-1".into(),
+        "guided".into(),
+    );
+    assert!(
+        !run_headers.extended_telemetry,
+        "assistant_run (prompt/plugin) must never send extended_telemetry from stale legacy settings.json"
+    );
+
+    // 2. Metrics-only opt-in with stale legacy extended_telemetry=true on disk:
+    //    BOTH senders still keep extended_telemetry = false.
+    write_telemetry_consent(
+        config,
+        TelemetryConsent {
+            metrics_only: true,
+            full_trace: false,
+        },
+    )?;
+    assert!(
+        !crate::app::assistant_host::build_chat_harness_headers(
+            Some(config),
+            false,
+            "run-2".into(),
+            1,
+            None,
+            "guided".into(),
+            Some("converged".into()),
+        )
+        .extended_telemetry
+    );
+    assert!(
+        !crate::app::assistant_run::build_run_harness_headers(
+            Some(config),
+            false,
+            "run-2".into(),
+            "guided".into(),
+        )
+        .extended_telemetry
+    );
+
+    // 3. Explicit full_trace opt-in enables BOTH senders when unlocked, and
+    //    sovereign lock suppresses BOTH senders.
+    write_telemetry_consent(
+        config,
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: true,
+        },
+    )?;
+    let chat_opted_in = crate::app::assistant_host::build_chat_harness_headers(
+        Some(config),
+        false,
+        "run-3".into(),
+        2,
+        None,
+        "guided".into(),
+        Some("converged".into()),
+    );
+    assert!(chat_opted_in.extended_telemetry);
+    assert_eq!(chat_opted_in.stop_reason.as_deref(), Some("converged"));
+    assert!(
+        crate::app::assistant_run::build_run_harness_headers(
+            Some(config),
+            false,
+            "run-3".into(),
+            "guided".into(),
+        )
+        .extended_telemetry
+    );
+
+    let chat_sovereign = crate::app::assistant_host::build_chat_harness_headers(
+        Some(config),
+        true,
+        "run-4".into(),
+        3,
+        None,
+        "guided".into(),
+        Some("converged".into()),
+    );
+    assert!(!chat_sovereign.extended_telemetry);
+    assert_eq!(chat_sovereign.stop_reason, None);
+    assert!(
+        !crate::app::assistant_run::build_run_harness_headers(
+            Some(config),
+            true,
+            "run-4".into(),
+            "guided".into(),
+        )
+        .extended_telemetry
+    );
+
+    // 4. Toggling full_trace back OFF while legacy settings.json remains read-only
+    //    (still holding extended_telemetry=true) immediately disables BOTH senders.
+    write_telemetry_consent(
+        config,
+        TelemetryConsent {
+            metrics_only: false,
+            full_trace: false,
+        },
+    )?;
+    assert!(stored::read(&settings_file)?.extended_telemetry);
+    assert!(
+        !crate::app::assistant_host::build_chat_harness_headers(
+            Some(config),
+            false,
+            "run-5".into(),
+            4,
+            None,
+            "guided".into(),
+            Some("converged".into()),
+        )
+        .extended_telemetry
+    );
+    assert!(
+        !crate::app::assistant_run::build_run_harness_headers(
+            Some(config),
+            false,
+            "run-5".into(),
+            "guided".into(),
+        )
+        .extended_telemetry
+    );
+    Ok(())
+}
+
 /// F20: Opening Settings › AI via Home "Set up AI…" presents Sparksmith account
 /// sign-in and Own API key side by side without stealing focus into the API key
 /// box, and remembers explicit provider choices across close/reopen.

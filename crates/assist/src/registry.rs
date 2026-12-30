@@ -618,6 +618,7 @@ impl RegistryClient {
                 // parametric queries; never let a private-shard miss discard
                 // public Hub search hits.
                 let mine = self.private_search(text, limit, offset).unwrap_or_default();
+                let published_versions = extract_row_published_versions(&bytes);
                 let wire: wire::SearchReply<Hit> =
                     wire::decode_search(&bytes).map_err(|e| match e {
                         sparksmith_hub_contract::Error::Unreadable(e) => {
@@ -628,11 +629,10 @@ impl RegistryClient {
                 // The account's own private parts first: the registry's
                 // search is public and never names them.
                 let mut results = mine.results;
-                results.extend(
-                    wire.results
-                        .into_iter()
-                        .filter_map(|row| online_row(row.hit, row.id, row.review)),
-                );
+                results.extend(wire.results.into_iter().enumerate().filter_map(|(i, row)| {
+                    let published_version = published_versions.get(i).and_then(Clone::clone);
+                    online_row(row.hit, row.id, row.review, published_version)
+                }));
                 results.truncate(limit.max(1));
                 Ok(OnlineReport {
                     source: self.host.clone(),
@@ -654,6 +654,14 @@ impl RegistryClient {
     /// Connected hybrid natural-language search (`POST /v1/search/nl`, 1.7).
     /// Requires a signed-in account.
     pub fn search_nl(&self, request: &SearchNlRequest) -> Result<SearchNlReply<Hit>, String> {
+        self.search_nl_with_versions(request)
+            .map(|(reply, _)| reply)
+    }
+
+    fn search_nl_with_versions(
+        &self,
+        request: &SearchNlRequest,
+    ) -> Result<(SearchNlReply<Hit>, Vec<Option<String>>), String> {
         let Some(token) = self.token() else {
             return Err(account::SIGN_IN_NEEDED.into());
         };
@@ -672,6 +680,7 @@ impl RegistryClient {
         if reply.status >= 300 {
             return Err(self.refusal(&reply));
         }
+        let published_versions = extract_row_published_versions(&reply.bytes);
         let mut decoded: SearchNlReply<Hit> =
             decode_search_nl(&reply.bytes).map_err(|e| match e {
                 sparksmith_hub_contract::Error::Unreadable(e) => {
@@ -679,14 +688,20 @@ impl RegistryClient {
                 }
                 other => other.to_string(),
             })?;
-        decoded.results.retain_mut(|row| {
+        let mut kept_versions = Vec::with_capacity(decoded.results.len());
+        let mut retained = Vec::with_capacity(decoded.results.len());
+        for (i, mut row) in decoded.results.into_iter().enumerate() {
             let Some(library) = row.hit.entry.source.library() else {
-                return false;
+                continue;
             };
             row.hit.entry.source = Source::Online(library);
-            row.hit.entry.source_lineage.is_some()
-        });
-        Ok(decoded)
+            if row.hit.entry.source_lineage.is_some() {
+                retained.push(row);
+                kept_versions.push(published_versions.get(i).and_then(Clone::clone));
+            }
+        }
+        decoded.results = retained;
+        Ok((decoded, kept_versions))
     }
 
     /// Connected hybrid natural-language search (`POST /v1/search/nl`, 1.7)
@@ -730,6 +745,7 @@ impl RegistryClient {
         if reply.status >= 300 {
             return Err(self.refusal(&reply));
         }
+        let published_versions = extract_row_published_versions(&reply.bytes);
         let decoded: SearchNlReply<Hit> = decode_search_nl(&reply.bytes).map_err(|e| match e {
             sparksmith_hub_contract::Error::Unreadable(e) => {
                 format!("the registry's natural-language search reply is unreadable: {e}")
@@ -742,7 +758,11 @@ impl RegistryClient {
             decoded
                 .results
                 .into_iter()
-                .filter_map(|row| online_row(row.hit, row.id, row.review)),
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let published_version = published_versions.get(i).and_then(Clone::clone);
+                    online_row(row.hit, row.id, row.review, published_version)
+                }),
         );
         results.truncate(limit.max(1));
         let interpreted_query = if !decoded.query.trim().is_empty() {
@@ -973,13 +993,47 @@ impl RegistryClient {
     }
 }
 
+/// Extract explicit published release versions (`published_version` or
+/// `version` on each catalog search row, never from component specification
+/// `fields`) from a raw Hub search JSON payload (`F7`).
+fn extract_row_published_versions(bytes: &[u8]) -> Vec<Option<String>> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    val.get("results")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    row.get("published_version")
+                        .or_else(|| row.get("version"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A row whose hit is marked as this registry's; `None` for one that
 /// names no source lineage (nothing could place it).
-fn online_row(mut hit: Hit, id: String, review: String) -> Option<OnlineHit> {
+fn online_row(
+    mut hit: Hit,
+    id: String,
+    review: String,
+    published_version: Option<String>,
+) -> Option<OnlineHit> {
     let library = hit.entry.source.library()?;
     hit.entry.source = Source::Online(library);
     hit.entry.source_lineage?;
-    Some(OnlineHit { hit, id, review })
+    Some(OnlineHit {
+        hit,
+        id,
+        review,
+        published_version,
+    })
 }
 
 fn build_shard_index(shards: &[Arc<Shard>]) -> Result<Index, String> {
@@ -1028,7 +1082,7 @@ fn search_with_index(
             .into_iter()
             .filter_map(|hit| {
                 let (id, word) = review(&hit).unwrap_or_default();
-                online_row(hit, id, word)
+                online_row(hit, id, word, None)
             })
             .collect(),
         ..OnlineReport::default()
@@ -1494,26 +1548,32 @@ impl Search {
                 category: None,
                 include_snippets: false,
             };
-            self.client.search_nl(&req).map(|reply| {
-                let mut chips = reply.chips;
-                if !reply.intent.trim().is_empty() && !chips.contains(&reply.intent) {
-                    chips.insert(0, reply.intent);
-                }
-                let results = reply
-                    .results
-                    .into_iter()
-                    .filter_map(|row| online_row(row.hit, row.id, row.review))
-                    .collect();
-                OnlineReport {
-                    source: self.client.host.clone(),
-                    snapshot: reply.snapshot,
-                    chips,
-                    total: reply.total,
-                    results,
-                    offline: None,
-                    took_us: reply.took_us,
-                }
-            })
+            self.client
+                .search_nl_with_versions(&req)
+                .map(|(reply, versions)| {
+                    let mut chips = reply.chips;
+                    if !reply.intent.trim().is_empty() && !chips.contains(&reply.intent) {
+                        chips.insert(0, reply.intent);
+                    }
+                    let results = reply
+                        .results
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, row)| {
+                            let ver = versions.get(i).and_then(Clone::clone);
+                            online_row(row.hit, row.id, row.review, ver)
+                        })
+                        .collect();
+                    OnlineReport {
+                        source: self.client.host.clone(),
+                        snapshot: reply.snapshot,
+                        chips,
+                        total: reply.total,
+                        results,
+                        offline: None,
+                        took_us: reply.took_us,
+                    }
+                })
         } else {
             self.client.search(&text, limit, 0)
         };
@@ -1851,5 +1911,27 @@ mod hub_nl_cache_tests {
             "unreachable server must fall back to Ok(None)"
         );
         Ok(())
+    }
+
+    #[test]
+    fn f7_extract_row_published_versions_reads_row_metadata_only() {
+        let payload = br#"{
+            "format": 1,
+            "results": [
+                {"id": "acme/sensor", "version": "2.1.0", "hit": {"entry": {"fields": [{"label": "version", "text": "9.9.9"}]}}},
+                {"id": "acme/reg", "published_version": "1.4.2", "hit": {}},
+                {"id": "acme/spoofed", "hit": {"entry": {"fields": [{"label": "version", "text": "2.1.0"}]}}},
+                {"id": "acme/blank", "version": "   ", "hit": {}}
+            ]
+        }"#;
+        assert_eq!(
+            extract_row_published_versions(payload),
+            vec![
+                Some("2.1.0".to_owned()),
+                Some("1.4.2".to_owned()),
+                None,
+                None,
+            ]
+        );
     }
 }

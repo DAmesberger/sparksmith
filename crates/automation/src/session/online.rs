@@ -40,6 +40,11 @@ pub struct OnlineHit {
     /// A review word of the parts contract ([`Review`]).
     #[serde(default)]
     pub review: String,
+    /// Explicit published release version reported by the Hub catalog
+    /// (for example `"2.1.0"`), distinct from generic component specification
+    /// fields and internal numeric revisions (`F7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_version: Option<String>,
 }
 
 impl OnlineHit {
@@ -383,12 +388,18 @@ impl Session {
                     "snapshot": report.snapshot,
                     "total": report.total,
                     "offline": report.offline,
-                    "entries": report.results.iter().map(|r| json!({
-                        "library": r.hit.entry.source.library(),
-                        "lineage": r.hit.entry.source_lineage,
-                        "id": r.id,
-                        "review": r.review_label(),
-                    })).collect::<Vec<_>>(),
+                    "entries": report.results.iter().map(|r| {
+                        let mut entry = json!({
+                            "library": r.hit.entry.source.library(),
+                            "lineage": r.hit.entry.source_lineage,
+                            "id": r.id,
+                            "review": r.review_label(),
+                        });
+                        if let Some(ver) = &r.published_version {
+                            entry["published_version"] = json!(ver);
+                        }
+                        entry
+                    }).collect::<Vec<_>>(),
                     "place": "apply library.place_from_folder {expected_revision, library, lineage, position: [x_mm, y_mm]} (send ALONE — never batch with other ops; library is the 32-hex library ID above; position is [x, y] in mm)",
                 });
                 if let Some(iq) = interpreted_query {
@@ -500,6 +511,7 @@ mod tests {
                     hit: self.hit.clone(),
                     id: "sparksmith/fixture".into(),
                     review: "unreviewed".into(),
+                    published_version: Some("2.1.0".into()),
                 }],
                 ..OnlineReport::default()
             })
@@ -629,6 +641,10 @@ mod tests {
         assert_eq!(
             found["result"]["online"]["entries"][0]["library"],
             json!(REGISTRY)
+        );
+        assert_eq!(
+            found["result"]["online"]["entries"][0]["published_version"],
+            "2.1.0"
         );
         let place_hint = found["result"]["online"]["place"]
             .as_str()

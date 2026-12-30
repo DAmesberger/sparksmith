@@ -44,6 +44,31 @@ fn plugin_run_id(key: u64) -> String {
     format!("{PLUGIN_RUN}{key}")
 }
 
+/// Build `HarnessHeaders` for a prompt or plugin workflow run from the single
+/// authoritative telemetry consent reader (`F4`), never reading legacy
+/// `AssistSettings.extended_telemetry`.
+pub(super) fn build_run_harness_headers(
+    config_dir: Option<&std::path::Path>,
+    locked_sovereign: bool,
+    run_id: String,
+    autonomy: String,
+) -> sparksmith_assist::model::HarnessHeaders {
+    let extended_telemetry =
+        super::settings_ai::resolve_telemetry_consent(config_dir, locked_sovereign).full_trace;
+    sparksmith_assist::model::HarnessHeaders {
+        run_id: Some(run_id),
+        parent_run_id: None,
+        agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
+        turn: Some(0),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        outcome: None,
+        autonomy: Some(autonomy),
+        extended_telemetry,
+        stop_reason: None,
+        ..sparksmith_assist::model::HarnessHeaders::default()
+    }
+}
+
 /// The run's model configuration: the run profile Settings › AI's model
 /// selects (shipped or the person's own), the person's limits as `budget`
 /// (the runner holds a budget the workflow declares within them), and the
@@ -266,36 +291,17 @@ impl App {
                 config.hub_project = hub_project.clone();
                 let guided = self.assistant.conversation.mode.is_guided();
                 let locked_sovereign = self.effective_sovereign_policy().1;
-                let extended_telemetry = !locked_sovereign
-                    && self
-                        .settings_window
-                        .ai
-                        .config_dir()
-                        .and_then(|dir| {
-                            sparksmith_assist::settings::read(
-                                &sparksmith_assist::settings::user_file(&dir),
-                            )
-                            .ok()
-                        })
-                        .is_some_and(|s| s.extended_telemetry);
-                config.harness = sparksmith_assist::model::HarnessHeaders {
-                    run_id: Some(run_id.clone()),
-                    parent_run_id: None,
-                    agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
-                    turn: Some(0),
-                    app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                    outcome: None,
-                    autonomy: Some(
-                        self.assistant
-                            .conversation
-                            .mode
-                            .autonomy_header()
-                            .to_owned(),
-                    ),
-                    extended_telemetry,
-                    stop_reason: None,
-                    ..sparksmith_assist::model::HarnessHeaders::default()
-                };
+                let config_dir = self.settings_window.ai.config_dir();
+                config.harness = build_run_harness_headers(
+                    config_dir.as_deref(),
+                    locked_sovereign,
+                    run_id.clone(),
+                    self.assistant
+                        .conversation
+                        .mode
+                        .autonomy_header()
+                        .to_owned(),
+                );
                 Ok((grant, config, guided))
             })
             .and_then(|(grant, config, guided)| {

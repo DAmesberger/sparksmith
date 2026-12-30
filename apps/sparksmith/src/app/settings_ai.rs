@@ -118,6 +118,17 @@ pub(crate) const fn effective_telemetry_consent(
     }
 }
 
+/// Single authoritative desktop consent reader (`F4`): reads
+/// `ai-telemetry-consent.json` directly (defaulting both flags OFF whenever
+/// missing, corrupt, or unreadable) and enforces NDA / EU Sovereign locks.
+/// Never trusts legacy `AssistSettings.extended_telemetry` from `settings.json`.
+pub(crate) fn resolve_telemetry_consent(
+    config_dir: Option<&Path>,
+    locked_sovereign: bool,
+) -> TelemetryConsent {
+    effective_telemetry_consent(read_telemetry_consent(config_dir, false), locked_sovereign)
+}
+
 /// The system keychain, or a stand-in that never reaches it (tests).
 #[derive(Clone, Copy)]
 pub(crate) struct Keyring {
@@ -736,8 +747,7 @@ impl State {
             Some(c) => stored::read(&stored::user_file(c)).map_err(|e| e.to_string()),
             None => Err("No config folder: set SPARKSMITH_CONFIG_DIR or a home folder".into()),
         };
-        let legacy_extended = settings.as_ref().is_ok_and(|s| s.extended_telemetry);
-        let telemetry_consent = read_telemetry_consent(config.as_deref(), legacy_extended);
+        let telemetry_consent = read_telemetry_consent(config.as_deref(), false);
         if let Ok(ref mut loaded) = settings
             && loaded.extended_telemetry != telemetry_consent.full_trace
         {

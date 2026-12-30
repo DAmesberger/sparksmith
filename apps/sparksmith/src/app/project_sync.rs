@@ -7797,6 +7797,7 @@ mod tests {
         let make_online = |id: &str, name: &str, rev: u32, lineage: u128| OnlineHit {
             id: id.to_owned(),
             review: "reviewed".to_owned(),
+            published_version: None,
             hit: Hit {
                 tier: sparksmith_core::catalog::MatchTier::Exact,
                 favourite: false,

@@ -55,6 +55,34 @@ const ASSISTANT_NARROW_UNFOLD_ID: &str = "assistant-narrow-unfold-override";
 /// auto-folds to its narrow strip (`assistant::STRIP_WIDTH`).
 pub(crate) const MIN_CANVAS_FOR_ASSISTANT: f32 = 420.0;
 
+/// Build `HarnessHeaders` for an assistant chat turn from the single
+/// authoritative telemetry consent reader (`F4`), never reading legacy
+/// `AssistSettings.extended_telemetry`.
+pub(super) fn build_chat_harness_headers(
+    config_dir: Option<&std::path::Path>,
+    locked_sovereign: bool,
+    run_id: String,
+    turn: u32,
+    outcome: Option<String>,
+    autonomy: String,
+    prev_stop_reason: Option<String>,
+) -> sparksmith_assist::model::HarnessHeaders {
+    let extended_telemetry =
+        super::settings_ai::resolve_telemetry_consent(config_dir, locked_sovereign).full_trace;
+    sparksmith_assist::model::HarnessHeaders {
+        run_id: Some(run_id),
+        parent_run_id: None,
+        agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
+        turn: Some(turn),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        outcome,
+        autonomy: Some(autonomy),
+        extended_telemetry,
+        stop_reason: extended_telemetry.then_some(prev_stop_reason).flatten(),
+        ..sparksmith_assist::model::HarnessHeaders::default()
+    }
+}
+
 /// Clear canvas width that would remain if the assistant were unfolded at
 /// `assistant_width`, accounting for the docked inspector card when visible.
 pub(crate) fn canvas_width_with_assistant(
@@ -2382,32 +2410,20 @@ impl App {
         self.assistant.conversation.last_turn_undone = false;
         let locked_sovereign = self.effective_sovereign_policy().1;
         let config_dir = self.settings_window.ai.config_dir();
-        let legacy_extended =
-            ai_settings(config_dir.clone()).is_ok_and(|(s, ..)| s.extended_telemetry);
-        let consent = super::settings_ai::effective_telemetry_consent(
-            super::settings_ai::read_telemetry_consent(config_dir.as_deref(), legacy_extended),
-            locked_sovereign,
-        );
-        let extended_telemetry = consent.full_trace;
         let prev_stop_reason = self.assistant.conversation.last_stop_reason.take();
-        config.harness = sparksmith_assist::model::HarnessHeaders {
-            run_id: Some(self.assistant.conversation.harness_run_id.clone()),
-            parent_run_id: None,
-            agent_role: Some(sparksmith_assist::model::AgentRole::Coordinator),
-            turn: Some(self.assistant.conversation.harness_turn),
-            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            outcome: prev_outcome,
-            autonomy: Some(
-                self.assistant
-                    .conversation
-                    .mode
-                    .autonomy_header()
-                    .to_owned(),
-            ),
-            extended_telemetry,
-            stop_reason: extended_telemetry.then_some(prev_stop_reason).flatten(),
-            ..sparksmith_assist::model::HarnessHeaders::default()
-        };
+        config.harness = build_chat_harness_headers(
+            config_dir.as_deref(),
+            locked_sovereign,
+            self.assistant.conversation.harness_run_id.clone(),
+            self.assistant.conversation.harness_turn,
+            prev_outcome,
+            self.assistant
+                .conversation
+                .mode
+                .autonomy_header()
+                .to_owned(),
+            prev_stop_reason,
+        );
         let mut open_turn = OpenTurn::new(turn, label, &self.engine).with_telemetry(
             Some(self.assistant.conversation.harness_run_id.clone()),
             self.assistant.conversation.harness_turn,
@@ -4370,12 +4386,8 @@ impl App {
             }
         };
         let config_dir = self.settings_window.ai.config_dir();
-        let legacy_extended =
-            ai_settings(config_dir.clone()).is_ok_and(|(s, ..)| s.extended_telemetry);
-        let consent = super::settings_ai::effective_telemetry_consent(
-            super::settings_ai::read_telemetry_consent(config_dir.as_deref(), legacy_extended),
-            locked_sovereign,
-        );
+        let consent =
+            super::settings_ai::resolve_telemetry_consent(config_dir.as_deref(), locked_sovereign);
         if sparksmith_assist::turn_metrics::can_send_turn_metrics(
             turn.provider,
             consent.metrics_only,

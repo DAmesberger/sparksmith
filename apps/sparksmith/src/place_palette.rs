@@ -205,20 +205,22 @@ fn format_target_label(target: &DeepLinkPartTarget) -> String {
     }
 }
 
-fn version_matches_exact(entry: &CatalogEntry, requested: &str) -> bool {
+fn version_matches_exact(
+    entry: &CatalogEntry,
+    published_version: Option<&str>,
+    requested: &str,
+) -> bool {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let stripped = trimmed.trim_start_matches(['v', 'V', 'r', 'R']);
-    if let Ok(wanted_rev) = stripped.parse::<u32>() {
+    if let Some(published) = published_version.map(str::trim).filter(|v| !v.is_empty()) {
+        return published.eq_ignore_ascii_case(trimmed);
+    }
+    if let Ok(wanted_rev) = trimmed.parse::<u32>() {
         return entry.revision.is_some_and(|r| r.0 == wanted_rev);
     }
-    entry.fields.iter().any(|f| {
-        f.label.eq_ignore_ascii_case("version")
-            && (f.text.trim().eq_ignore_ascii_case(trimmed)
-                || f.text.trim().eq_ignore_ascii_case(stripped))
-    })
+    false
 }
 
 fn identity_matches_exact(online_id: Option<&str>, target: &DeepLinkPartTarget) -> bool {
@@ -273,6 +275,7 @@ fn is_related_alternative(
 fn classify_catalog_target(
     entry: &CatalogEntry,
     online_id: Option<&str>,
+    published_version: Option<&str>,
     rows: &RowContext,
     target: &DeepLinkPartTarget,
 ) -> CatalogTargetMatch {
@@ -284,7 +287,7 @@ fn classify_catalog_target(
             .filter(|v| !v.is_empty())
         {
             Some(ver) => {
-                if version_matches_exact(entry, ver) {
+                if version_matches_exact(entry, published_version, ver) {
                     CatalogTargetMatch::Exact
                 } else {
                     CatalogTargetMatch::OtherVersion
@@ -1390,12 +1393,13 @@ impl PlacePalette {
             for (idx, slot) in order.iter().enumerate() {
                 let kind = match *slot {
                     Slot::Hit(i) => hits.get(i).map_or(CatalogTargetMatch::None, |h| {
-                        classify_catalog_target(&h.entry, None, &self.rows, &target)
+                        classify_catalog_target(&h.entry, None, None, &self.rows, &target)
                     }),
                     Slot::Online(i) => online_rows.get(i).map_or(CatalogTargetMatch::None, |o| {
                         classify_catalog_target(
                             &o.hit.entry,
                             Some(o.id.as_str()),
+                            o.published_version.as_deref(),
                             &self.rows,
                             &target,
                         )
@@ -5115,6 +5119,7 @@ mod tests {
                     } else {
                         "unreviewed".into()
                     },
+                    published_version: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -6069,41 +6074,45 @@ mod tests {
         use sparksmith_core::catalog::{CatalogEntry, Hit, MatchTier};
         use sparksmith_core::{DefinitionId, DefinitionKind, LibraryId, Revision, SourceLineageId};
 
-        let make_online = |id: &str, name: &str, rev: u32, lineage: u128| OnlineHit {
-            id: id.to_owned(),
-            review: "reviewed".to_owned(),
-            hit: Hit {
-                tier: MatchTier::Exact,
-                favourite: false,
-                matched: Vec::new(),
-                entry: CatalogEntry {
-                    source: Source::Online(LibraryId(9)),
-                    kind: DefinitionKind::Component,
-                    lineage: DefinitionId(lineage as u64),
-                    revision: Some(Revision(rev)),
-                    name: name.to_owned(),
-                    description: String::new(),
-                    draft: false,
-                    fields: Vec::new(),
-                    packages: vec!["0603".into()],
-                    badges: Default::default(),
-                    used: 0,
-                    manufacturer: None,
-                    mpn: None,
-                    implements: None,
-                    source_lineage: Some(SourceLineageId(lineage)),
-                    update: None,
-                    origin: None,
-                    shapes: Vec::new(),
-                    generated: None,
-                    takes: Vec::new(),
-                    recipe: None,
-                    fits: Vec::new(),
-                    reference_blocks: Vec::new(),
-                    advisory: None,
-                },
-            },
-        };
+        let make_online =
+            |id: &str, name: &str, rev: u32, lineage: u128, published_version: Option<&str>| {
+                OnlineHit {
+                    id: id.to_owned(),
+                    review: "reviewed".to_owned(),
+                    published_version: published_version.map(ToOwned::to_owned),
+                    hit: Hit {
+                        tier: MatchTier::Exact,
+                        favourite: false,
+                        matched: Vec::new(),
+                        entry: CatalogEntry {
+                            source: Source::Online(LibraryId(9)),
+                            kind: DefinitionKind::Component,
+                            lineage: DefinitionId(lineage as u64),
+                            revision: Some(Revision(rev)),
+                            name: name.to_owned(),
+                            description: String::new(),
+                            draft: false,
+                            fields: Vec::new(),
+                            packages: vec!["0603".into()],
+                            badges: Default::default(),
+                            used: 0,
+                            manufacturer: None,
+                            mpn: None,
+                            implements: None,
+                            source_lineage: Some(SourceLineageId(lineage)),
+                            update: None,
+                            origin: None,
+                            shapes: Vec::new(),
+                            generated: None,
+                            takes: Vec::new(),
+                            recipe: None,
+                            fits: Vec::new(),
+                            reference_blocks: Vec::new(),
+                            advisory: None,
+                        },
+                    },
+                }
+            };
 
         let engine = Engine::demo()?;
         let mut palette = PlacePalette::default();
@@ -6118,7 +6127,7 @@ mod tests {
             result: Ok(OnlineReport {
                 source: "Sparksmith Hub".into(),
                 total: 1,
-                results: vec![make_online("acme/buck-reg", "buck-reg", 1, 201)],
+                results: vec![make_online("acme/buck-reg", "buck-reg", 1, 201, None)],
                 ..Default::default()
             }),
         });
@@ -6142,7 +6151,13 @@ mod tests {
             result: Ok(OnlineReport {
                 source: "Sparksmith Hub".into(),
                 total: 1,
-                results: vec![make_online("acme/buck-reg-pro", "buck-reg-pro", 2, 202)],
+                results: vec![make_online(
+                    "acme/buck-reg-pro",
+                    "buck-reg-pro",
+                    2,
+                    202,
+                    None,
+                )],
                 ..Default::default()
             }),
         });
@@ -6167,8 +6182,8 @@ mod tests {
                 source: "Sparksmith Hub".into(),
                 total: 2,
                 results: vec![
-                    make_online("acme/buck-reg", "buck-reg", 1, 201),
-                    make_online("acme/buck-reg", "buck-reg", 2, 203),
+                    make_online("acme/buck-reg", "buck-reg", 1, 201, None),
+                    make_online("acme/buck-reg", "buck-reg", 2, 203, None),
                 ],
                 ..Default::default()
             }),
@@ -6221,6 +6236,7 @@ mod tests {
             classify_catalog_target(
                 &make_entry(Source::Online(LibraryId(1)), 1),
                 Some("acme/sensor"),
+                None,
                 &rows,
                 &sensor_target,
             ),
@@ -6230,6 +6246,7 @@ mod tests {
             classify_catalog_target(
                 &make_entry(Source::Online(LibraryId(1)), 2),
                 Some("acme/sensor"),
+                None,
                 &rows,
                 &sensor_target,
             ),
@@ -6239,6 +6256,7 @@ mod tests {
             classify_catalog_target(
                 &make_entry(Source::Online(LibraryId(1)), 2),
                 Some("other/sensor"),
+                None,
                 &rows,
                 &sensor_target,
             ),
@@ -6248,14 +6266,124 @@ mod tests {
             classify_catalog_target(
                 &make_entry(Source::Library(LibraryId(1)), 2),
                 None,
+                None,
                 &rows,
                 &sensor_target,
             ),
             CatalogTargetMatch::Alternative
         );
         assert_eq!(
-            classify_catalog_target(&make_entry(Source::Project, 2), None, &rows, &sensor_target,),
+            classify_catalog_target(
+                &make_entry(Source::Project, 2),
+                None,
+                None,
+                &rows,
+                &sensor_target,
+            ),
             CatalogTargetMatch::Alternative
+        );
+
+        // 5. F7 explicit published release version vs generic specification fields:
+        //    A generic spec field ("version", "2.1.0") MUST NEVER confirm Exact when
+        //    published_version is absent or differs; ONLY an explicit matching
+        //    published_version ("2.1.0") confirms Exact.
+        let semver_target = DeepLinkPartTarget {
+            folder: "acme".into(),
+            name: "sensor".into(),
+            version: Some("2.1.0".into()),
+        };
+        let generic_version_field = || catalog::EntryField {
+            field: DefinitionId(1),
+            label: "version".into(),
+            value: sparksmith_core::fields::FieldValue::Text("2.1.0".into()),
+            text: "2.1.0".into(),
+            shown: false,
+            meaning: None,
+            rated: None,
+        };
+        let mut with_generic_version = make_entry(Source::Online(LibraryId(1)), 2);
+        with_generic_version.fields.push(generic_version_field());
+        assert_eq!(
+            classify_catalog_target(
+                &with_generic_version,
+                Some("acme/sensor"),
+                None,
+                &rows,
+                &semver_target,
+            ),
+            CatalogTargetMatch::OtherVersion,
+            "generic spec field version=2.1.0 with published_version=None must NOT match Exact"
+        );
+        assert_eq!(
+            classify_catalog_target(
+                &with_generic_version,
+                Some("acme/sensor"),
+                Some("2.0.0"),
+                &rows,
+                &semver_target,
+            ),
+            CatalogTargetMatch::OtherVersion,
+            "generic spec field version=2.1.0 with published_version=2.0.0 must NOT match Exact"
+        );
+        assert_eq!(
+            classify_catalog_target(
+                &make_entry(Source::Online(LibraryId(1)), 2),
+                Some("acme/sensor"),
+                Some("2.1.0"),
+                &rows,
+                &semver_target,
+            ),
+            CatalogTargetMatch::Exact,
+            "explicit published_version=2.1.0 must match Exact"
+        );
+
+        // End-to-end palette flow for semver release target `acme/sensor@2.1.0`:
+        // row with only a generic spec field ("version", "2.1.0") -> honest OtherVersion notice;
+        // row with explicit published_version = Some("2.1.0") -> Selected acme/sensor@2.1.0.
+        let mut spoofed_row = make_online("acme/sensor", "sensor", 2, 204, None);
+        spoofed_row.hit.entry.fields.push(generic_version_field());
+        palette.open_part_target("acme".into(), "sensor".into(), Some("2.1.0".into()));
+        let gen4 = palette.online_generation();
+        palette.set_online_reply(crate::online_library::OnlineSearch {
+            generation: gen4,
+            text: "sensor".into(),
+            result: Ok(OnlineReport {
+                source: "Sparksmith Hub".into(),
+                total: 1,
+                results: vec![spoofed_row],
+                ..Default::default()
+            }),
+        });
+        palette.refresh_now(&engine);
+        let notice = palette.notice().unwrap_or_default();
+        assert!(
+            !notice.starts_with("Selected ") && notice.contains("other available version"),
+            "generic version field must not confirm Selected acme/sensor@2.1.0: {notice:?}"
+        );
+
+        palette.open_part_target("acme".into(), "sensor".into(), Some("2.1.0".into()));
+        let gen5 = palette.online_generation();
+        palette.set_online_reply(crate::online_library::OnlineSearch {
+            generation: gen5,
+            text: "sensor".into(),
+            result: Ok(OnlineReport {
+                source: "Sparksmith Hub".into(),
+                total: 2,
+                results: vec![
+                    make_online("acme/sensor", "sensor", 1, 205, Some("2.0.0")),
+                    make_online("acme/sensor", "sensor", 2, 206, Some("2.1.0")),
+                ],
+                ..Default::default()
+            }),
+        });
+        palette.refresh_now(&engine);
+        assert_eq!(palette.notice(), Some("Selected acme/sensor@2.1.0"));
+        let picked_semver = palette
+            .highlighted_hit()
+            .ok_or("expected exact published_version match highlighted")?;
+        assert_eq!(
+            picked_semver.entry.source_lineage,
+            Some(SourceLineageId(206))
         );
         Ok(())
     }
