@@ -82,4 +82,8 @@ jobs:
       # the committed library/generators/*/*.wasm except on Windows, and
       # their golden cases run natively, under wasmi and under wasm32 wasmi).
       - name: Run workspace tests, parity, wasm and generator checks
+        env:
+          # Cap parallel rustc/linker jobs on 16 GiB hosted runners to avoid OOM kills (exit 143)
+          # when compiling sparksmith + sparksmith-automation test binaries in parallel.
+          CARGO_BUILD_JOBS: 2
         run: cargo xtask ci-tests

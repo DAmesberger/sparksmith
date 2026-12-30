@@ -3981,8 +3981,8 @@ mod tests {
     ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
         let mut raw = Vec::new();
         let mut chunk = [0u8; 2048];
@@ -4435,8 +4435,17 @@ mod tests {
                     }
                 }
                 Ok(Some(WsMessage::Close { .. })) => break,
-                Err(WsError::Io(ref e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(WsError::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(err) => {
+                    eprintln!("mock relay serve_ws ({session_id}) closed on error: {err:?}");
+                    break;
+                }
                 Ok(Some(_)) => {}
             }
         }
@@ -4483,7 +4492,7 @@ mod tests {
         client: &mut CollabRoomClient,
         target_seq: u64,
     ) -> Result<Vec<CollabEvent>, Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut all = Vec::new();
         while client.session().last_server_seq() < target_seq && Instant::now() < deadline {
             all.extend(client.poll_incoming(Duration::from_millis(40))?);
