@@ -174,7 +174,7 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
     );
     assert_eq!(
         summary(&ran),
-        "Made and published Exemplar EXR-6DBVR.",
+        "Made and published Exemplar EXR-6DBVR; marking open.",
         "{result}"
     );
     Ok(())
@@ -278,7 +278,7 @@ fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
     }
     assert_eq!(stage(&ran, "defaults")?.0, "open");
     assert!(
-        summary(&ran).ends_with("; 2 questions open."),
+        summary(&ran).ends_with("; 2 questions open (defaults, marking)."),
         "{}",
         summary(&ran)
     );

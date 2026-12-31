@@ -61,7 +61,10 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
         return Err("the run did not end".into());
     };
     // The run's sentence, and the publishing in its stage's line.
-    assert_eq!(ended.summary, "Made and published Exemplar EXR-6DBVR.");
+    assert_eq!(
+        ended.summary,
+        "Made and published Exemplar EXR-6DBVR; marking open."
+    );
     let publish = card["stages"]
         .as_array()
         .into_iter()

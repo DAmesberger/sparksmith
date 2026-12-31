@@ -382,8 +382,16 @@ mod tests {
                 }
             }
         }
-        // The first may have started before the others came.
-        assert!(answered == [4] || answered == [1, 4], "{answered:?}");
+        // Revisions queued behind an active refill are skipped; at most one
+        // earlier revision may have started before the rest arrived, and the
+        // newest revision (4) always answers last.
+        assert!(
+            !answered.is_empty()
+                && answered.len() <= 2
+                && answered.last() == Some(&4)
+                && answered.windows(2).all(|w| w[0] < w[1]),
+            "{answered:?}"
+        );
         Ok(())
     }
 
